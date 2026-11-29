@@ -27,6 +27,33 @@ diff -ruN '--exclude=.git' mesa-osm/src/gallium/drivers/panfrost/pan_bo.c mesa-i
        mesa_loge("munmap failed: %s", strerror(errno));
        abort();
     }
+diff -ruN '--exclude=.git' mesa-osm/src/gallium/drivers/panfrost/pan_fence.c mesa-ios/src/gallium/drivers/panfrost/pan_fence.c
+--- mesa-osm/src/gallium/drivers/panfrost/pan_fence.c
++++ mesa-ios/src/gallium/drivers/panfrost/pan_fence.c
+@@ -109,6 +109,23 @@
+ panfrost_fence_create(struct panfrost_context *ctx)
+ {
+    struct panfrost_device *dev = pan_device(ctx->base.screen);
++#ifdef __APPLE__
++   struct pipe_fence_handle *af = calloc(1, sizeof(*af));
++   if (!af)
++      return NULL;
++   if (drmSyncobjCreate(panfrost_device_fd(dev), 0, &af->syncobj)) {
++      free(af);
++      return NULL;
++   }
++   if (drmSyncobjTransfer(panfrost_device_fd(dev), af->syncobj, 0, ctx->syncobj, 0, 0)) {
++      mesa_loge("fence transfer failed\n");
++      drmSyncobjDestroy(panfrost_device_fd(dev), af->syncobj);
++      free(af);
++      return NULL;
++   }
++   pipe_reference_init(&af->reference, 1);
++   return af;
++#endif
+    int fd = -1, ret;
+ 
+    /* Snapshot the last rendering out fence. We'd rather have another
 diff -ruN '--exclude=.git' mesa-osm/src/gallium/targets/osmesa/meson.build mesa-ios/src/gallium/targets/osmesa/meson.build
 --- mesa-osm/src/gallium/targets/osmesa/meson.build
 +++ mesa-ios/src/gallium/targets/osmesa/meson.build

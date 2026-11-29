@@ -5,6 +5,7 @@ Run inside the Mesa tree; tools/build-rodin-mesa.sh does, then copies userland/r
   - OSMesa makes a panfrost screen on RodinMaliGPU when it is there (OSMESA_SOFTWARE=1: softpipe)
   - u_endian.h: the iOS SDK has no <endian.h> of glibc's shape (as the HakiOS project's darwin-sdk.patch)
   - panthor only: the JM kmod (panfrost_kmod.c: eventfd, timerfd) is left out
+  - fences without sync files: a sync object of their own, the context's fence transferred into it
 """
 
 
@@ -161,4 +162,32 @@ if host_machine.system() == 'darwin'
   osmesa_link_args += ['-framework', 'IOKit', '-framework', 'CoreFoundation', '-Wl,-dead_strip']
 endif
 ''')
+
+# panfrost's fences: no sync files here (xnu41: "export failed", then glFinish never came back). A fence
+# is a sync object of its own, the context's fence transferred into it (RodinMaliGPU's transfers carry
+# fences, kernel patch 0332).
+edit('src/gallium/drivers/panfrost/pan_fence.c', '''   struct panfrost_device *dev = pan_device(ctx->base.screen);
+   int fd = -1, ret;
+
+   /* Snapshot the last rendering out fence.''', '''   struct panfrost_device *dev = pan_device(ctx->base.screen);
+#ifdef __APPLE__
+   struct pipe_fence_handle *af = calloc(1, sizeof(*af));
+   if (!af)
+      return NULL;
+   if (drmSyncobjCreate(panfrost_device_fd(dev), 0, &af->syncobj)) {
+      free(af);
+      return NULL;
+   }
+   if (drmSyncobjTransfer(panfrost_device_fd(dev), af->syncobj, 0, ctx->syncobj, 0, 0)) {
+      mesa_loge("fence transfer failed\\n");
+      drmSyncobjDestroy(panfrost_device_fd(dev), af->syncobj);
+      free(af);
+      return NULL;
+   }
+   pipe_reference_init(&af->reference, 1);
+   return af;
+#endif
+   int fd = -1, ret;
+
+   /* Snapshot the last rendering out fence.''')
 print('darwin ok')

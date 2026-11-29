@@ -267,7 +267,11 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c "$GITHUB_WORKSPACE/xnu/patches/0329-rodin-mali-first-job.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI: job %s after %u us' > /dev/null
 # 0330 (rodin): RodinMaliGPU: panthor's DRM interface as an IOKit user client (BOs, VMs, groups, submit, sync objects).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0330-rodin-mali-panthor-uapi.patch"
+# 0332 changed 0330's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0330-rodin-mali-panthor-uapi.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: RodinMaliGPU up' > /dev/null
 # 0331 (rodin): renderer RAM disk up to 64 MiB (Mesa 26.2.8 with panfrost is ~25 MiB).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0331-rodin-renderer-disk-64m.patch"
+# 0332 (rodin): RodinMaliGPU fences (transfers carry pending signals), stall report, GPU page faults told.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0332-rodin-mali-fences-stall-report.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: group %u queue %u stalled 2 s' > /dev/null

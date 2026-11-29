@@ -1,0 +1,341 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 56ecff6..08f7bd6 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -8,8 +8,9 @@
+  * groups (one per CSG slot, programmed and started at creation, in kbase's program_csg_slot order),
+  * job submission (the kernel's ring of each queue calls the program's stream, then increments the
+  * queue's sequence number in memory: the shape of panthor's job ring), sync objects signalled when a
+- * job's sequence number is reached (a thread looks every millisecond: no interrupt yet), tiler heaps
+- * (their initial chunks), and the device queries.
++ * job's sequence number is reached (a thread looks every millisecond: no interrupt yet) and fences
++ * carried by transfers (pending signals, see RMPend), tiler heaps (their initial chunks), and the device
++ * queries. A queue that stops making progress, and GPU page faults, are told in the log.
+  *
+  * A request is a call of the user client whose selector is the DRM request number (the low byte of the
+  * ioctl code: 0x40 + DRM_PANTHOR_*, 0x09 GEM_CLOSE, 0xbf.. sync objects); its structure goes in and comes
+@@ -160,6 +161,8 @@ struct RMQueue {
+ 	const volatile uint32_t *cs_out;
+ 	RMJob jobs[kMaxJobs];
+ 	uint32_t job_head, job_count;
++	uint64_t seen_done, progress_at;  /* the stall report: no job done for 2 s */
++	bool stalled;
+ };
+ 
+ struct RMGroup {
+@@ -437,6 +440,107 @@ public:
+ };
+ OSDefineMetaClassAndStructors(RodinMaliUserClient, IOUserClient);
+ 
++/*
++ * Fences. DRM's syncobj transfer copies a fence (a promise); here a sync object is a value, so a transfer
++ * from one not signalled yet leaves a pending signal: dst (binary: this is its fence now; timeline: point
++ * dst_value) signals when the source gets there. A source is a timeline sync object reaching a point, or
++ * a queue's job (its sequence number) done. A binary signalled by a submitted job is one of these too, so
++ * transfers from it can follow. panfrost leans on this: each batch signals the VM timeline at point N and
++ * transfers (VM, N) into the context's binary sync object, which glFinish waits on. The completion thread
++ * settles them every millisecond. All under dev_lock.
++ */
++enum : uint32_t { kMaxPends = 512 };
++struct RMPend {
++	RodinMaliUserClient *owner;     /* NULL: free */
++	uint32_t dst;
++	bool binary;
++	uint64_t dst_value;
++	uint32_t src;                   /* a timeline sync object; 0: the job of group g's queue q */
++	uint32_t g, q;
++	uint64_t point;                 /* src's point, or the job's sequence number */
++};
++static RMPend pends[kMaxPends];
++
++static bool
++pend_reached(const RMPend *p)
++{
++	if (p->src) {
++		RMSync *s = p->owner->sync(p->src);
++		return !s || s->value >= p->point;      /* a source destroyed counts as there: no waiting forever */
++	}
++	const RMGroup *g = &groups[p->g];
++	return !g->used || g->owner != p->owner || g->q[p->q].completed >= p->point || (g->fatal & (1u << p->q));
++}
++
++static RMPend *
++pend_binary(RodinMaliUserClient *owner, uint32_t h)
++{
++	for (uint32_t i = 0; i < kMaxPends; i++) {
++		if (pends[i].owner == owner && pends[i].binary && pends[i].dst == h) {
++			return &pends[i];
++		}
++	}
++	return NULL;
++}
++
++/* a binary sync object's fence is replaced (reset, signal, a new job, a transfer into it) */
++static void
++pend_drop_binary(RodinMaliUserClient *owner, uint32_t h)
++{
++	for (RMPend *p; (p = pend_binary(owner, h)) != NULL;) {
++		p->owner = NULL;
++	}
++}
++
++/* h 0: all of owner's */
++static void
++pend_forget(RodinMaliUserClient *owner, uint32_t h)
++{
++	for (uint32_t i = 0; i < kMaxPends; i++) {
++		if (pends[i].owner == owner && (!h || pends[i].dst == h)) {
++			pends[i].owner = NULL;
++		}
++	}
++}
++
++static bool
++pend_add(RodinMaliUserClient *owner, uint32_t dst, bool binary, uint64_t dst_value, uint32_t src, uint32_t g,
++    uint32_t q, uint64_t point)
++{
++	for (uint32_t i = 0; i < kMaxPends; i++) {
++		if (!pends[i].owner) {
++			pends[i] = RMPend{ owner, dst, binary, dst_value, src, g, q, point };
++			return true;
++		}
++	}
++	IOLog("RODIN MALI GPU: %u pending sync signals: no room\n", kMaxPends);
++	return false;
++}
++
++/* signal what got there (rounds: one pending signal can be another's source) */
++static void
++pend_settle(void)
++{
++	for (uint32_t round = 0; round < 4; round++) {
++		bool any = false;
++		for (uint32_t i = 0; i < kMaxPends; i++) {
++			RMPend *p = &pends[i];
++			if (!p->owner || !pend_reached(p)) {
++				continue;
++			}
++			RMSync *d = p->owner->sync(p->dst);
++			if (d) {
++				d->value = p->binary ? 1 : (d->value > p->dst_value ? d->value : p->dst_value);
++			}
++			p->owner = NULL;
++			any = true;
++		}
++		if (!any) {
++			break;
++		}
++	}
++}
++
+ bool
+ RodinMaliUserClient::initWithTask(task_t task, void *sid, UInt32 type, OSDictionary *props)
+ {
+@@ -485,6 +589,7 @@ RodinMaliUserClient::clientClose()
+ 			IOLockLock(dev_lock);
+ 		}
+ 	}
++	pend_forget(this, 0);
+ 	IOLockUnlock(dev_lock);
+ 	if (!isInactive()) {
+ 		terminate();
+@@ -502,6 +607,9 @@ RodinMaliUserClient::free()
+ 		IOFree(bos, kMaxHandles * sizeof(RMBo));
+ 	}
+ 	if (syncs) {
++		IOLockLock(dev_lock);
++		pend_forget(this, 0);
++		IOLockUnlock(dev_lock);
+ 		IOFree(syncs, kMaxSyncobjs * sizeof(RMSync));
+ 	}
+ 	IOUserClient::free();
+@@ -884,6 +992,7 @@ RodinMaliUserClient::groupDestroy(uint32_t handle)
+ 	bo_release(&g->syncs);
+ 	vms[g->vm_id].groups--;
+ 	g->used = false;
++	pend_settle();                                  /* its jobs' fences signal (as DRM's do, with an error) */
+ 	IOLockUnlock(dev_lock);
+ 	return kIOReturnSuccess;
+ }
+@@ -971,14 +1080,23 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		RMJob *j = &q->jobs[(q->job_head + q->job_count) % kMaxJobs];
+ 		j->seqno = ++q->submitted;
+ 		j->nsig = 0;
+-		for (uint32_t k = 0; k < nops && j->nsig < kMaxSignals; k++) {
+-			if (ops[k].flags & 0x80000000u) {
+-				j->sig[j->nsig].handle = ops[k].handle;
+-				j->sig[j->nsig].value = (ops[k].flags & 0xff) == 1 ? ops[k].timeline_value : 1;
+-				RMSync *so = sync(ops[k].handle);
+-				if (so && (ops[k].flags & 0xff) != 1) {
+-					so->value = 0;          /* a binary sync object waits for this job now */
++		for (uint32_t k = 0; k < nops; k++) {
++			if (!(ops[k].flags & 0x80000000u)) {
++				continue;
++			}
++			bool timeline = (ops[k].flags & 0xff) == 1;
++			RMSync *so = sync(ops[k].handle);
++			if (!timeline && so) {
++				/* a binary sync object's fence is this job now (transfers from it follow the job) */
++				pend_drop_binary(this, ops[k].handle);
++				so->value = 0;
++				if (pend_add(this, ops[k].handle, true, 1, 0, r->group_handle - 1, qs.queue_index, j->seqno)) {
++					continue;
+ 				}
++			}
++			if (j->nsig < kMaxSignals) {
++				j->sig[j->nsig].handle = ops[k].handle;
++				j->sig[j->nsig].value = timeline ? ops[k].timeline_value : 1;
+ 				j->nsig++;
+ 			}
+ 		}
+@@ -998,11 +1116,55 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 	return kIOReturnSuccess;
+ }
+ 
++/*
++ * A queue with jobs and none done for 2 s: its command stream's state, once (the CS output block, the
++ * user output page, the group, the VM's address space faults, the IRQ status registers).
++ */
++static void
++stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done)
++{
++	RMQueue *q = &g->q[i];
++	rodin_mali_gpu_to_cpu(q->uin_pa + 0x1000, 64);  /* the user output page: CS_EXTRACT, CS_ACTIVE */
++	const volatile uint32_t *o = q->cs_out;
++	uint32_t as = vms[g->vm_id].as, a = kAs0 + as * kAsStride;
++	IOLog("RODIN MALI GPU: group %u queue %u stalled 2 s at job %llu of %llu: CS_REQ %08x ACK %08x, INSERT 0x%llx "
++	    "EXTRACT 0x%llx ACTIVE %u, CMD_PTR 0x%llx\n", s + 1, i, done + 1, q->submitted, q->cs_in[0], o[0],
++	    q->insert, *(const volatile uint64_t *)q->uout, q->uout[2],
++	    (uint64_t)o[0x40 / 4] | (uint64_t)o[0x44 / 4] << 32);
++	IOLog("RODIN MALI GPU:   WAIT %08x REQ_RESOURCE %08x SYNC 0x%llx value %08x%08x SCOREBOARDS %08x BLOCKED %08x, "
++	    "FAULT %08x info 0x%llx FATAL %08x info 0x%llx, HEAP vt %08x-%08x frag %08x at 0x%llx\n",
++	    o[0x48 / 4], o[0x4c / 4], (uint64_t)o[0x50 / 4] | (uint64_t)o[0x54 / 4] << 32, o[0x64 / 4], o[0x58 / 4],
++	    o[0x5c / 4], o[0x60 / 4], o[0x80 / 4], (uint64_t)o[0x88 / 4] | (uint64_t)o[0x8c / 4] << 32, o[0x84 / 4],
++	    (uint64_t)o[0x90 / 4] | (uint64_t)o[0x94 / 4] << 32, o[0xc0 / 4], o[0xc4 / 4], o[0xcc / 4],
++	    (uint64_t)o[0xd0 / 4] | (uint64_t)o[0xd4 / 4] << 32);
++	IOLog("RODIN MALI GPU:   CSG_REQ %08x ACK %08x STATE %08x EP %08x/%08x; AS%u FAULTSTATUS %08x at 0x%llx "
++	    "STATUS %08x; GPU_IRQ %08x JOB_IRQ %08x MMU_IRQ %08x GPU_FAULT %08x\n", g->csg_in[0], g->csg_out[0],
++	    g->csg_out[0x18 / 4], g->csg_out[0x10 / 4], g->csg_out[0x14 / 4], as, rd(a + 0x1c),
++	    (uint64_t)rd(a + 0x20) | (uint64_t)rd(a + 0x24) << 32, rd(a + 0x28), rd(kGpuIrqRaw), rd(0x1000), rd(0x2000),
++	    rd(0x3c));
++}
++
+ /* Called every millisecond: jobs whose sequence numbers the GPU reached signal their sync objects. */
+ void
+ rodin_mali_complete(void)
+ {
++	static uint64_t stall_abs, mmu_seen;
++	if (!stall_abs) {
++		nanoseconds_to_absolutetime(2000000000ULL, &stall_abs);
++	}
+ 	IOLockLock(dev_lock);
++	/* GPU page faults and bus errors (MMU_IRQ_RAWSTAT: bit n page fault on AS n, 16 + n bus error): told once */
++	uint32_t mmu = rd(0x2000);
++	if (mmu != mmu_seen) {
++		for (uint32_t as = 1; as <= kMaxVms; as++) {
++			if (mmu & (0x10001u << as) & ~(uint32_t)mmu_seen) {
++				uint32_t a = kAs0 + as * kAsStride;
++				IOLog("RODIN MALI GPU: AS%u fault: MMU_IRQ %08x FAULTSTATUS %08x at 0x%llx EXTRA %08x STATUS %08x\n", as,
++				    mmu, rd(a + 0x1c), (uint64_t)rd(a + 0x20) | (uint64_t)rd(a + 0x24) << 32, rd(a + 0x38), rd(a + 0x28));
++			}
++		}
++		mmu_seen = mmu;
++	}
+ 	for (uint32_t s = 0; s < kMaxGroups; s++) {
+ 		RMGroup *g = &groups[s];
+ 		if (!g->used) {
+@@ -1033,6 +1195,18 @@ rodin_mali_complete(void)
+ 				q->job_head = (q->job_head + 1) % kMaxJobs;
+ 				q->job_count--;
+ 			}
++			uint64_t now = mach_absolute_time();
++			if (!q->job_count) {
++				q->progress_at = 0;
++				q->stalled = false;
++			} else if (!q->progress_at || done != q->seen_done) {
++				q->progress_at = now;
++				q->seen_done = done;
++				q->stalled = false;
++			} else if (!q->stalled && now - q->progress_at > stall_abs) {
++				q->stalled = true;
++				stall_report(g, s, i, done);
++			}
+ 			uint32_t fatal = q->cs_out[0x84 / 4];
+ 			if (fatal && !(g->fatal & (1u << i))) {
+ 				g->fatal |= 1u << i;
+@@ -1042,6 +1216,7 @@ rodin_mali_complete(void)
+ 			}
+ 		}
+ 	}
++	pend_settle();
+ 	IOLockUnlock(dev_lock);
+ }
+ 
+@@ -1240,6 +1415,10 @@ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	case kSyncobjDestroy:
+ 		IOLockLock(dev_lock);
+ 		res = sync(r.sd.handle) ? (syncs[r.sd.handle].used = false, kIOReturnSuccess) : kIOReturnBadArgument;
++		if (res == kIOReturnSuccess) {
++			pend_forget(this, r.sd.handle);         /* its own pending signals go */
++			pend_settle();                          /* those waiting for it signal now, before the handle is reused */
++		}
+ 		IOLockUnlock(dev_lock);
+ 		break;
+ 	case kSyncobjWait:
+@@ -1296,8 +1475,10 @@ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 				break;
+ 			}
+ 			if (selector == kSyncobjReset) {
++				pend_drop_binary(this, h[i]);
+ 				so->value = 0;
+ 			} else if (selector == kSyncobjSignal) {
++				pend_drop_binary(this, h[i]);
+ 				so->value = so->value ? so->value : 1;
+ 			} else if (selector == kSyncobjTimelineSignal) {
+ 				so->value = pt[i] > so->value ? pt[i] : so->value;
+@@ -1314,18 +1495,37 @@ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	case kSyncobjTransfer: {
+ 		IOLockLock(dev_lock);
+ 		RMSync *src = sync(r.st.src_handle), *dst = sync(r.st.dst_handle);
++		res = kIOReturnBadArgument;
+ 		if (src && dst) {
+-			uint64_t v = r.st.src_point ? (src->value >= r.st.src_point) : (src->value != 0);
+-			if (r.st.dst_point) {
+-				if (v && dst->value < r.st.dst_point) {
+-					dst->value = r.st.dst_point;
+-				}
++			/* the source's fence: there already, or what it waits for (none: a binary never signalled) */
++			bool now = false, none = false;
++			RMPend dep = { this, 0, false, 0, 0, 0, 0, 0 };
++			if (r.st.src_point) {
++				now = src->value >= r.st.src_point;
++				dep.src = r.st.src_handle;
++				dep.point = r.st.src_point;
+ 			} else {
+-				dst->value = v ? 1 : 0;
++				RMPend *p = pend_binary(this, r.st.src_handle);
++				if (p) {
++					dep = *p;
++				} else {
++					now = src->value != 0;
++					none = !now;
++				}
+ 			}
+ 			res = kIOReturnSuccess;
+-		} else {
+-			res = kIOReturnBadArgument;
++			if (!r.st.dst_point) {
++				pend_drop_binary(this, r.st.dst_handle);
++				dst->value = now ? 1 : 0;
++				if (!now && !none && !pend_add(this, r.st.dst_handle, true, 1, dep.src, dep.g, dep.q, dep.point)) {
++					res = kIOReturnNoResources;
++				}
++			} else if (now) {
++				dst->value = dst->value > r.st.dst_point ? dst->value : r.st.dst_point;
++			} else if (!none && !pend_add(this, r.st.dst_handle, false, r.st.dst_point, dep.src, dep.g, dep.q,
++			    dep.point)) {
++				res = kIOReturnNoResources;
++			}
+ 		}
+ 		IOLockUnlock(dev_lock);
+ 		break;

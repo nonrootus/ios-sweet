@@ -77,6 +77,7 @@ gltest(void *arg)
 		glVertex2f(1, -1);
 		glVertex2f(-1, 1);
 		glEnd();
+		say("RODIN GLTEST: frame %d: drawn in %.1f ms, glFinish", frame, (now() - t0) * 1000);
 		glFinish();
 		unsigned char *c = buf + ((h - 2) * w + (w - 2)) * 4, *t = buf + (2 * w + 2) * 4;
 		say("RODIN GLTEST: frame %d in %.1f ms: corner %d %d %d %d, triangle %d %d %d %d, glGetError 0x%x", frame,

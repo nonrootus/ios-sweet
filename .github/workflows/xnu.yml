@@ -30,6 +30,10 @@ on:
         description: Build only the ARM64 iOS backboardd launcher
         type: boolean
         default: false
+      malitest_only:
+        description: Build the RodinMaliGPU user-space test (renderer RAM disk image)
+        type: boolean
+        default: false
       compact_only:
         description: Package a prior successful development kernel as XZ
         type: boolean
@@ -44,7 +48,7 @@ on:
       - ".github/workflows/xnu.yml"
 
 concurrency:
-  group: xnu-${{ github.ref }}-${{ inputs.renderer_only && 'renderer' || inputs.wrapper_only && 'wrapper' || inputs.compact_only && 'compact' || 'kernel' }}
+  group: xnu-${{ github.ref }}-${{ inputs.renderer_only && 'renderer' || inputs.malitest_only && 'malitest' || inputs.wrapper_only && 'wrapper' || inputs.compact_only && 'compact' || 'kernel' }}
   cancel-in-progress: true
 
 env:
@@ -56,7 +60,7 @@ env:
 
 jobs:
   build:
-    if: ${{ !inputs.renderer_only && !inputs.wrapper_only && !inputs.compact_only }}
+    if: ${{ !inputs.renderer_only && !inputs.wrapper_only && !inputs.compact_only && !inputs.malitest_only }}
     # Host architecture is independent of the SWEET arm64 kernel target.
     runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 120
@@ -268,6 +272,25 @@ jobs:
             ${{ runner.temp }}/sweet-renderer/Mesa-license.rst
             ${{ runner.temp }}/sweet-renderer/SOURCES.txt
             ${{ runner.temp }}/sweet-renderer/SHA256SUMS
+
+  malitest:
+    if: ${{ inputs.malitest_only && !inputs.compact_only }}
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the RodinMaliGPU test dylib and its HFS+ RAM disk
+        run: bash tools/build-rodin-malitest.sh "$RUNNER_TEMP/rodin-malitest"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rodin-malitest
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/rodin-malitest/rodin-malitest.hfs
+            ${{ runner.temp }}/rodin-malitest/disk/libSweetRendererLoader.dylib
+            ${{ runner.temp }}/rodin-malitest/SHA256SUMS
 
   wrapper:
     if: ${{ inputs.wrapper_only && !inputs.compact_only }}

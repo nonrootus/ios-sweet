@@ -1,0 +1,47 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index c294e3b..8d1d35b 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -166,6 +166,8 @@ struct RMQueue {
+ 	uint32_t job_head, job_count;
+ 	uint64_t seen_done, progress_at;  /* the stall report: no job done for 2 s */
+ 	uint32_t stalled;               /* reports made: 1 at 2 s (then a kick), 2 at 6 s */
++	uint32_t faults_told;           /* CS_FAULT events logged (and acknowledged) */
++	uint64_t err_seen;              /* the sync object's error word last logged */
+ };
+ 
+ struct RMGroup {
+@@ -1311,6 +1313,33 @@ rodin_mali_complete(void)
+ 				stall_report(g, s, i, done);
+ 				q->stalled++;
+ 			}
++			/*
++			 * A CS fault (CS_ACK bit 31 differs from CS_REQ's): the firmware goes on, with the stream's error
++			 * state set, so the RUN_* after it do nothing and the job still "completes" (xnu44: every pixel 0;
++			 * xnu45: Mesa's STORE_STATE ERROR_STATUS word not 0). Logged with its type (bits 7:0) and data,
++			 * FAULT_INFO (the address), then acknowledged (CS_REQ bit 31 = ACK's, the CS kernel doorbell
++			 * through the CSG's), as panthor and kbase do. The sync object's error word (+8) too.
++			 */
++			const uint32_t fbit = 1u << 31;
++			if ((q->cs_out[0] ^ q->cs_in[0]) & fbit) {
++				uint32_t fs = q->cs_out[0x80 / 4];
++				if (q->faults_told < 8) {
++					IOLog("RODIN MALI GPU: group %u queue %u: CS_FAULT %08x (exception 0x%02x, data 0x%06x) info 0x%llx, "
++					    "CS_FATAL %08x, job %llu of %llu, sync error word %016llx\n", s + 1, i, fs, fs & 0xff, fs >> 8,
++					    (uint64_t)q->cs_out[0x88 / 4] | (uint64_t)q->cs_out[0x8c / 4] << 32, q->cs_out[0x84 / 4],
++					    done + 1, q->submitted, seq[2 * i + 1]);
++				}
++				q->faults_told++;
++				q->cs_in[0] = (q->cs_in[0] & ~fbit) | (q->cs_out[0] & fbit);
++				g->csg_in[0x08 / 4] = (g->csg_in[0x08 / 4] & ~(1u << i)) | ((g->csg_out[0x08 / 4] ^ (1u << i)) &
++				    (1u << i));
++				glb_db_ring(g->slot);
++			}
++			if (seq[2 * i + 1] != q->err_seen) {
++				IOLog("RODIN MALI GPU: group %u queue %u: sync error word %016llx -> %016llx at seqno %llu\n", s + 1, i,
++				    q->err_seen, seq[2 * i + 1], done);
++				q->err_seen = seq[2 * i + 1];
++			}
+ 			uint32_t fatal = q->cs_out[0x84 / 4];
+ 			if (fatal && !(g->fatal & (1u << i))) {
+ 				g->fatal |= 1u << i;

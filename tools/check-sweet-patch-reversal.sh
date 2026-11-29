@@ -283,3 +283,6 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0334 (rodin): GLB power-off/progress/idle timers (the firmware powers the cores itself), MCU status changes told.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0334-rodin-mali-glb-timers.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: timers (CNTFRQ %llu)' > /dev/null
+# 0335 (rodin): CS_FAULT events logged and acknowledged, the queue sync object's error word logged.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0335-rodin-mali-cs-faults.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: group %u queue %u: CS_FAULT %08x' > /dev/null

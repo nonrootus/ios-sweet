@@ -273,5 +273,9 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0331 (rodin): renderer RAM disk up to 64 MiB (Mesa 26.2.8 with panfrost is ~25 MiB).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0331-rodin-renderer-disk-64m.patch"
 # 0332 (rodin): RodinMaliGPU fences (transfers carry pending signals), stall report, GPU page faults told.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0332-rodin-mali-fences-stall-report.patch"
-strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: group %u queue %u stalled 2 s' > /dev/null
+# 0333 changed 0332's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0332-rodin-mali-fences-stall-report.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: %u pending sync signals: no room' > /dev/null
+# 0333 (rodin): stall report with a CS status update, the stream around CMD_PTR, the sync word, the job's stream; a kick.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0333-rodin-mali-stall-status.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU:   sync word at 0x%llx' > /dev/null

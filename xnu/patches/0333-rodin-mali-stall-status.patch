@@ -1,0 +1,174 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 08f7bd6..65ae49e 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -46,6 +46,7 @@ void rodin_mali_cpu_to_gpu(uint64_t pa, uint32_t len);
+ void rodin_mali_gpu_to_cpu(uint64_t pa, uint32_t len);
+ kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
+ void thread_deallocate(thread_t thread);
++extern vm_map_address_t phystokv(uint64_t pa);
+ }
+ 
+ /* ---- the UAPI (panthor_drm.h, drm.h) ---- */
+@@ -144,6 +145,8 @@ struct RMVm {
+ struct RMSync;
+ struct RMJob {
+ 	uint64_t seqno;
++	uint64_t stream;                /* the program's stream (the stall report shows it) */
++	uint32_t stream_size;
+ 	uint32_t nsig;
+ 	struct { uint32_t handle; uint64_t value; } sig[kMaxSignals];
+ };
+@@ -162,7 +165,7 @@ struct RMQueue {
+ 	RMJob jobs[kMaxJobs];
+ 	uint32_t job_head, job_count;
+ 	uint64_t seen_done, progress_at;  /* the stall report: no job done for 2 s */
+-	bool stalled;
++	uint32_t stalled;               /* reports made: 1 at 2 s (then a kick), 2 at 6 s */
+ };
+ 
+ struct RMGroup {
+@@ -1079,6 +1082,8 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		}
+ 		RMJob *j = &q->jobs[(q->job_head + q->job_count) % kMaxJobs];
+ 		j->seqno = ++q->submitted;
++		j->stream = qs.stream_addr;
++		j->stream_size = qs.stream_size;
+ 		j->nsig = 0;
+ 		for (uint32_t k = 0; k < nops; k++) {
+ 			if (!(ops[k].flags & 0x80000000u)) {
+@@ -1116,32 +1121,103 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 	return kIOReturnSuccess;
+ }
+ 
++/* a 64-bit word of a VM's memory by GPU VA (false: not mapped) */
++static bool
++vm_read64(RMVm *vm, uint64_t va, uint64_t *v)
++{
++	uint64_t *e = pte(vm, va, false);
++	if (!e || !(*e & 1)) {
++		return false;
++	}
++	uint64_t pa = (*e & kPteAddr) | (va & 0xff8);
++	rodin_mali_gpu_to_cpu(pa & ~63ULL, 64);
++	*v = *(const volatile uint64_t *)phystokv(pa);
++	return true;
++}
++
++/* the firmware writes a group's CS status fields on request: CSG_REQ STATUS_UPDATE (bit 5), its doorbell */
++static bool
++csg_status_update(RMGroup *g)
++{
++	const uint32_t bit = 1u << 5;
++	g->csg_in[0] = (g->csg_in[0] & ~bit) | ((g->csg_out[0] ^ bit) & bit);
++	glb_db_ring(g->slot);
++	for (uint32_t us = 0; us < 20000; us += 50) {
++		sh_from_gpu();
++		if (!((g->csg_out[0] ^ g->csg_in[0]) & bit)) {
++			return true;
++		}
++		IODelay(50);
++	}
++	return false;
++}
++
+ /*
+- * A queue with jobs and none done for 2 s: its command stream's state, once (the CS output block, the
+- * user output page, the group, the VM's address space faults, the IRQ status registers).
++ * A queue with jobs and none done for 2 s (and again at 6 s): its command stream's state (the CS output
++ * block after a status update, the user output page, the stream around CMD_PTR, the word a sync wait
++ * looks at), the group, the VM's address space faults, core power, the IRQ status registers. After the
++ * first report the group's pending events are acknowledged and the queue's doorbell rung again.
+  */
+ static void
+ stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done)
+ {
+ 	RMQueue *q = &g->q[i];
++	bool upd = csg_status_update(g);
+ 	rodin_mali_gpu_to_cpu(q->uin_pa + 0x1000, 64);  /* the user output page: CS_EXTRACT, CS_ACTIVE */
+ 	const volatile uint32_t *o = q->cs_out;
+-	uint32_t as = vms[g->vm_id].as, a = kAs0 + as * kAsStride;
+-	IOLog("RODIN MALI GPU: group %u queue %u stalled 2 s at job %llu of %llu: CS_REQ %08x ACK %08x, INSERT 0x%llx "
+-	    "EXTRACT 0x%llx ACTIVE %u, CMD_PTR 0x%llx\n", s + 1, i, done + 1, q->submitted, q->cs_in[0], o[0],
+-	    q->insert, *(const volatile uint64_t *)q->uout, q->uout[2],
+-	    (uint64_t)o[0x40 / 4] | (uint64_t)o[0x44 / 4] << 32);
++	RMVm *vm = &vms[g->vm_id];
++	uint32_t as = vm->as, a = kAs0 + as * kAsStride;
++	uint64_t cmd = (uint64_t)o[0x40 / 4] | (uint64_t)o[0x44 / 4] << 32;
++	uint64_t syncp = (uint64_t)o[0x50 / 4] | (uint64_t)o[0x54 / 4] << 32;
++	IOLog("RODIN MALI GPU: group %u queue %u stalled %u s at job %llu of %llu (status update %s): CS_REQ %08x ACK "
++	    "%08x, INSERT 0x%llx EXTRACT 0x%llx ACTIVE %u, CMD_PTR 0x%llx\n", s + 1, i, q->stalled ? 6 : 2, done + 1,
++	    q->submitted, upd ? "done" : "NOT DONE", q->cs_in[0], o[0],
++	    q->insert, *(const volatile uint64_t *)q->uout, q->uout[2], cmd);
+ 	IOLog("RODIN MALI GPU:   WAIT %08x REQ_RESOURCE %08x SYNC 0x%llx value %08x%08x SCOREBOARDS %08x BLOCKED %08x, "
+ 	    "FAULT %08x info 0x%llx FATAL %08x info 0x%llx, HEAP vt %08x-%08x frag %08x at 0x%llx\n",
+-	    o[0x48 / 4], o[0x4c / 4], (uint64_t)o[0x50 / 4] | (uint64_t)o[0x54 / 4] << 32, o[0x64 / 4], o[0x58 / 4],
++	    o[0x48 / 4], o[0x4c / 4], syncp, o[0x64 / 4], o[0x58 / 4],
+ 	    o[0x5c / 4], o[0x60 / 4], o[0x80 / 4], (uint64_t)o[0x88 / 4] | (uint64_t)o[0x8c / 4] << 32, o[0x84 / 4],
+ 	    (uint64_t)o[0x90 / 4] | (uint64_t)o[0x94 / 4] << 32, o[0xc0 / 4], o[0xc4 / 4], o[0xcc / 4],
+ 	    (uint64_t)o[0xd0 / 4] | (uint64_t)o[0xd4 / 4] << 32);
+ 	IOLog("RODIN MALI GPU:   CSG_REQ %08x ACK %08x STATE %08x EP %08x/%08x; AS%u FAULTSTATUS %08x at 0x%llx "
+-	    "STATUS %08x; GPU_IRQ %08x JOB_IRQ %08x MMU_IRQ %08x GPU_FAULT %08x\n", g->csg_in[0], g->csg_out[0],
+-	    g->csg_out[0x18 / 4], g->csg_out[0x10 / 4], g->csg_out[0x14 / 4], as, rd(a + 0x1c),
+-	    (uint64_t)rd(a + 0x20) | (uint64_t)rd(a + 0x24) << 32, rd(a + 0x28), rd(kGpuIrqRaw), rd(0x1000), rd(0x2000),
+-	    rd(0x3c));
++	    "STATUS %08x; GPU_IRQ %08x JOB_IRQ %08x MMU_IRQ %08x GPU_FAULT %08x GPU_STATUS %08x; GLB_REQ %08x ACK %08x\n",
++	    g->csg_in[0], g->csg_out[0], g->csg_out[0x18 / 4], g->csg_out[0x10 / 4], g->csg_out[0x14 / 4], as,
++	    rd(a + 0x1c), (uint64_t)rd(a + 0x20) | (uint64_t)rd(a + 0x24) << 32, rd(a + 0x28), rd(kGpuIrqRaw), rd(0x1000),
++	    rd(0x2000), rd(0x3c), rd(0x34), glb_in[0], glb_out[0]);
++	IOLog("RODIN MALI GPU:   power: SHADER ready %08x trans %08x active %08x, TILER ready %08x trans %08x, L2 ready "
++	    "%08x trans %08x\n", rd(0x140), rd(0x200), rd(0x240), rd(0x150), rd(0x210), rd(0x160), rd(0x220));
++	/* the stream around CMD_PTR (opcode = top byte), and what a sync wait looks at */
++	if (cmd) {
++		for (int k = -4; k < 4; k += 2) {
++			uint64_t w0 = 0, w1 = 0;
++			bool ok0 = vm_read64(vm, cmd + k * 8, &w0), ok1 = vm_read64(vm, cmd + (k + 1) * 8, &w1);
++			IOLog("RODIN MALI GPU:   stream 0x%llx: %016llx%s %016llx%s\n", cmd + k * 8, w0, ok0 ? "" : "(unmapped)", w1,
++			    ok1 ? "" : "(unmapped)");
++		}
++	}
++	if (q->job_count) {
++		const RMJob *j = &q->jobs[q->job_head];
++		uint64_t w[6] = { 0 };
++		for (int k = 0; k < 6 && (uint32_t)k * 8 < j->stream_size; k++) {
++			(void)vm_read64(vm, j->stream + k * 8, &w[k]);
++		}
++		IOLog("RODIN MALI GPU:   job %llu: stream 0x%llx + 0x%x: %016llx %016llx %016llx %016llx %016llx %016llx\n",
++		    j->seqno, j->stream, j->stream_size, w[0], w[1], w[2], w[3], w[4], w[5]);
++	}
++	if (syncp) {
++		uint64_t v = 0;
++		bool ok = vm_read64(vm, syncp & ~7ULL, &v);
++		IOLog("RODIN MALI GPU:   sync word at 0x%llx: %016llx%s\n", syncp & ~7ULL, v, ok ? "" : " (unmapped)");
++	}
++	if (!q->stalled) {
++		/* the kick: the group's events acknowledged (IDLE, SYNC_UPDATE, PROGRESS_TIMER...: ACK bits 28-31 into
++		 * REQ), its JOB_IRQ bit cleared, the queue's doorbell again */
++		const uint32_t ev = 0xf0000000u;
++		g->csg_in[0] = (g->csg_in[0] & ~ev) | (g->csg_out[0] & ev);
++		sh_to_gpu();
++		wr(0x1004, 1u << g->slot);
++		wr(kDoorbells + (g->slot + 1) * 0x10000, 1);
++	}
+ }
+ 
+ /* Called every millisecond: jobs whose sequence numbers the GPU reached signal their sync objects. */
+@@ -1198,14 +1274,14 @@ rodin_mali_complete(void)
+ 			uint64_t now = mach_absolute_time();
+ 			if (!q->job_count) {
+ 				q->progress_at = 0;
+-				q->stalled = false;
++				q->stalled = 0;
+ 			} else if (!q->progress_at || done != q->seen_done) {
+ 				q->progress_at = now;
+ 				q->seen_done = done;
+-				q->stalled = false;
+-			} else if (!q->stalled && now - q->progress_at > stall_abs) {
+-				q->stalled = true;
++				q->stalled = 0;
++			} else if (q->stalled < 2 && now - q->progress_at > (q->stalled ? 3 : 1) * stall_abs) {
+ 				stall_report(g, s, i, done);
++				q->stalled++;
+ 			}
+ 			uint32_t fatal = q->cs_out[0x84 / 4];
+ 			if (fatal && !(g->fatal & (1u << i))) {

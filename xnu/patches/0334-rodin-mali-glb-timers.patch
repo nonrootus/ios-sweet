@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
-index 65ae49e..406d0a0 100644
+index 65ae49e..c294e3b 100644
 --- a/iokit/Kernel/arm/RodinMali.cpp
 +++ b/iokit/Kernel/arm/RodinMali.cpp
 @@ -1186,6 +1186,10 @@ stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done)
@@ -13,7 +13,24 @@ index 65ae49e..406d0a0 100644
  	/* the stream around CMD_PTR (opcode = top byte), and what a sync wait looks at */
  	if (cmd) {
  		for (int k = -4; k < 4; k += 2) {
-@@ -1241,6 +1245,20 @@ rodin_mali_complete(void)
+@@ -1216,6 +1220,16 @@ stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done)
+ 		g->csg_in[0] = (g->csg_in[0] & ~ev) | (g->csg_out[0] & ev);
+ 		sh_to_gpu();
+ 		wr(0x1004, 1u << g->slot);
++		if (!rd(0x140) && !rd(0x200)) {
++			/* every shader core off and none in transition: the host powers them and the tiler (as kbase's
++			 * hctl mode does), so the 6 s report says whether the cores were what the CS waited for */
++			wr(0x180, rd(0x100));
++			wr(0x184, rd(0x104));
++			wr(0x190, rd(0x110));
++			IODelay(1000);
++			IOLog("RODIN MALI GPU:   host power-on: SHADER ready %08x trans %08x, TILER ready %08x trans %08x\n",
++			    rd(0x140), rd(0x200), rd(0x150), rd(0x210));
++		}
+ 		wr(kDoorbells + (g->slot + 1) * 0x10000, 1);
+ 	}
+ }
+@@ -1241,6 +1255,20 @@ rodin_mali_complete(void)
  		}
  		mmu_seen = mmu;
  	}
@@ -34,7 +51,7 @@ index 65ae49e..406d0a0 100644
  	for (uint32_t s = 0; s < kMaxGroups; s++) {
  		RMGroup *g = &groups[s];
  		if (!g->used) {
-@@ -1634,6 +1652,49 @@ public:
+@@ -1634,6 +1662,49 @@ public:
  };
  OSDefineMetaClassAndStructors(RodinMaliGPU, IOService);
  
@@ -84,7 +101,7 @@ index 65ae49e..406d0a0 100644
  extern "C" void
  RodinMaliStart(void)
  {
-@@ -1653,6 +1714,7 @@ RodinMaliStart(void)
+@@ -1653,6 +1724,7 @@ RodinMaliStart(void)
  	const volatile uint32_t *gl = (const volatile uint32_t *)sh_va;
  	glb_in = shp(gl[2]);
  	glb_out = shp(gl[3]);

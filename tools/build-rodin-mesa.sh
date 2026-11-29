@@ -64,7 +64,8 @@ meson setup "$work/build" "$mesa" --cross-file "$work/ios-arm64.ini" --wrap-mode
     -Dgles1=disabled -Dgles2=enabled -Dopengl=true -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled \
     -Dshader-cache=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= \
     -Dtools= -Dgallium-va=disabled -Dlmsensors=disabled -Dbuild-tests=false
-ninja -C "$work/build" src/gallium/targets/osmesa/libOSMesa.8.dylib
+# -k 0: every compile error of a run at once
+ninja -k 0 -C "$work/build" src/gallium/targets/osmesa/libOSMesa.8.dylib
 
 disk="$out/disk"
 mkdir -p "$disk"

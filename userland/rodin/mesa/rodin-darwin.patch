@@ -107,16 +107,47 @@ diff -ruN '--exclude=.git' mesa-osm/src/gallium/targets/osmesa/osmesa_target.c m
 diff -ruN '--exclude=.git' mesa-osm/src/panfrost/lib/kmod/meson.build mesa-ios/src/panfrost/lib/kmod/meson.build
 --- mesa-osm/src/panfrost/lib/kmod/meson.build
 +++ mesa-ios/src/panfrost/lib/kmod/meson.build
-@@ -6,6 +6,9 @@
-   'panfrost_kmod.c',
+@@ -3,9 +3,14 @@
+ 
+ libpankmod_lib_files = files(
+   'pan_kmod.c',
+-  'panfrost_kmod.c',
    'panthor_kmod.c',
  )
 +if host_machine.system() == 'darwin'
++  # rodin: panthor only (the JM kmod, panfrost_kmod.c, needs eventfd and timerfd); libdrm is the stand-in
 +  libpankmod_lib_files += files('../../../rodin-drm/rodin_drm.c')
++else
++  libpankmod_lib_files += files('panfrost_kmod.c')
 +endif
  
  libpankmod_lib = static_library(
    'pankmod_lib',
+diff -ruN '--exclude=.git' mesa-osm/src/panfrost/lib/kmod/pan_kmod.c mesa-ios/src/panfrost/lib/kmod/pan_kmod.c
+--- mesa-osm/src/panfrost/lib/kmod/pan_kmod.c
++++ mesa-ios/src/panfrost/lib/kmod/pan_kmod.c
+@@ -12,17 +12,21 @@
+ #include "pan_kmod.h"
+ #include "pan_kmod_backend.h"
+ 
++#if !defined(__APPLE__)
+ extern const struct pan_kmod_ops panfrost_kmod_ops;
++#endif
+ extern const struct pan_kmod_ops panthor_kmod_ops;
+ 
+ static const struct {
+    const char *name;
+    const struct pan_kmod_ops *ops;
+ } drivers[] = {
++#if !defined(__APPLE__)
+    {
+       "panfrost",
+       &panfrost_kmod_ops,
+    },
++#endif
+    {
+       "panthor",
+       &panthor_kmod_ops,
 diff -ruN '--exclude=.git' mesa-osm/src/panfrost/lib/kmod/pan_kmod.h mesa-ios/src/panfrost/lib/kmod/pan_kmod.h
 --- mesa-osm/src/panfrost/lib/kmod/pan_kmod.h
 +++ mesa-ios/src/panfrost/lib/kmod/pan_kmod.h

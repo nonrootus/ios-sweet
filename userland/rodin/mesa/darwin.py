@@ -4,6 +4,7 @@ Run inside the Mesa tree; tools/build-rodin-mesa.sh does, then copies userland/r
   - BO and LATEST_FLUSH_ID mappings through rodin_drm_mmap / rodin_drm_munmap (no mmap() on a device)
   - OSMesa makes a panfrost screen on RodinMaliGPU when it is there (OSMESA_SOFTWARE=1: softpipe)
   - u_endian.h: the iOS SDK has no <endian.h> of glibc's shape (as the HakiOS project's darwin-sdk.patch)
+  - panthor only: the JM kmod (panfrost_kmod.c: eventfd, timerfd) is left out
 """
 
 
@@ -27,13 +28,37 @@ else
   dep_libdrm = null_dep
 endif''')
 
-edit('src/panfrost/lib/kmod/meson.build', '''  'panthor_kmod.c',
+edit('src/panfrost/lib/kmod/meson.build', '''  'pan_kmod.c',
+  'panfrost_kmod.c',
+  'panthor_kmod.c',
 )
-''', '''  'panthor_kmod.c',
+''', '''  'pan_kmod.c',
+  'panthor_kmod.c',
 )
 if host_machine.system() == 'darwin'
+  # rodin: panthor only (the JM kmod, panfrost_kmod.c, needs eventfd and timerfd); libdrm is the stand-in
   libpankmod_lib_files += files('../../../rodin-drm/rodin_drm.c')
+else
+  libpankmod_lib_files += files('panfrost_kmod.c')
 endif
+''')
+edit('src/panfrost/lib/kmod/pan_kmod.c', '''extern const struct pan_kmod_ops panfrost_kmod_ops;
+''', '''#if !defined(__APPLE__)
+extern const struct pan_kmod_ops panfrost_kmod_ops;
+#endif
+''')
+edit('src/panfrost/lib/kmod/pan_kmod.c', '''} drivers[] = {
+   {
+      "panfrost",
+      &panfrost_kmod_ops,
+   },
+''', '''} drivers[] = {
+#if !defined(__APPLE__)
+   {
+      "panfrost",
+      &panfrost_kmod_ops,
+   },
+#endif
 ''')
 
 edit('src/panfrost/lib/kmod/pan_kmod.h', '''#include "util/os_mman.h"

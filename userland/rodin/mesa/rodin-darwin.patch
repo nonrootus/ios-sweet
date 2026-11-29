@@ -1,0 +1,186 @@
+diff -ruN '--exclude=.git' mesa-osm/meson.build mesa-ios/meson.build
+--- mesa-osm/meson.build
++++ mesa-ios/meson.build
+@@ -1936,6 +1936,10 @@
+       'amdgpu' : _libdrm_checks[1][1] ? 'enabled' : 'disabled',
+     },
+   )
++elif host_machine.system() == 'darwin' and with_gallium_panfrost
++  # Darwin (rodin): no DRM; panfrost's requests go to RodinMaliGPU through a stand-in for libdrm
++  # (src/rodin-drm: xf86drm.h, and rodin_drm.c built into panfrost's kmod library)
++  dep_libdrm = declare_dependency(include_directories : include_directories('src/rodin-drm'))
+ else
+   # We should prevent libdrm from being available when the target doesn't have it to avoid transitive
+   # dependencies (such as vk-runtime) linking to it
+diff -ruN '--exclude=.git' mesa-osm/src/gallium/drivers/panfrost/pan_bo.c mesa-ios/src/gallium/drivers/panfrost/pan_bo.c
+--- mesa-osm/src/gallium/drivers/panfrost/pan_bo.c
++++ mesa-ios/src/gallium/drivers/panfrost/pan_bo.c
+@@ -343,7 +343,11 @@
+    if (!bo->ptr.cpu)
+       return;
+ 
++#ifdef __APPLE__
++   if (rodin_drm_munmap((void *)(uintptr_t)bo->ptr.cpu, panfrost_bo_size(bo))) {
++#else
+    if (os_munmap((void *)(uintptr_t)bo->ptr.cpu, panfrost_bo_size(bo))) {
++#endif
+       mesa_loge("munmap failed: %s", strerror(errno));
+       abort();
+    }
+diff -ruN '--exclude=.git' mesa-osm/src/gallium/targets/osmesa/meson.build mesa-ios/src/gallium/targets/osmesa/meson.build
+--- mesa-osm/src/gallium/targets/osmesa/meson.build
++++ mesa-ios/src/gallium/targets/osmesa/meson.build
+@@ -3,6 +3,9 @@
+ 
+ osmesa_link_with = []
+ osmesa_link_args = []
++if host_machine.system() == 'darwin'
++  osmesa_link_args += ['-framework', 'IOKit', '-framework', 'CoreFoundation']
++endif
+ osmesa_link_deps = []
+ 
+ if with_ld_version_script
+@@ -35,7 +38,7 @@
+     libglapi, libmesa, libgallium, libws_null, osmesa_link_with,
+   ],
+   dependencies : [
+-    dep_ws2_32, dep_thread, dep_clock, dep_unwind, driver_swrast, idep_mesautil,
++    dep_ws2_32, dep_thread, dep_clock, dep_unwind, driver_swrast, idep_mesautil, driver_panfrost, idep_xmlconfig,
+   ],
+   name_prefix : host_machine.system() == 'windows' ? '' : [],  # otherwise mingw will create libosmesa.dll
+   soversion : host_machine.system() == 'windows' ? '' : '8',
+diff -ruN '--exclude=.git' mesa-osm/src/gallium/targets/osmesa/osmesa_target.c mesa-ios/src/gallium/targets/osmesa/osmesa_target.c
+--- mesa-osm/src/gallium/targets/osmesa/osmesa_target.c
++++ mesa-ios/src/gallium/targets/osmesa/osmesa_target.c
+@@ -26,6 +26,37 @@
+ 
+ #include "sw/null/null_sw_winsys.h"
+ 
++#if defined(GALLIUM_PANFROST) && defined(__APPLE__)
++#include "panfrost/drm/panfrost_drm_public.h"
++#include "util/driconf.h"
++#include "util/u_debug.h"
++#include "util/xmlconfig.h"
++#include <xf86drm.h>
++
++static const driOptionDescription panfrost_options[] = {
++#include "panfrost/driinfo_panfrost.h"
++};
++
++/* The Mali, where the kernel serves it (RodinMaliGPU); NULL: none, and softpipe draws as before. */
++static struct pipe_screen *
++osmesa_create_gpu_screen(void)
++{
++   static driOptionCache info, cache;
++   static struct pipe_screen_config config;
++
++   if (debug_get_bool_option("OSMESA_SOFTWARE", false))
++      return NULL;
++   int fd = drmOpenWithType("panthor", NULL, DRM_NODE_RENDER);
++   if (fd < 0)
++      return NULL;
++   driParseOptionInfo(&info, panfrost_options, ARRAY_SIZE(panfrost_options));
++   config.options = &cache;
++   config.options_info = &info;
++   struct pipe_screen *screen = panfrost_drm_screen_create(fd, &config);
++   return screen ? debug_screen_wrap(screen) : NULL;
++}
++#endif
++
+ 
+ struct pipe_screen *
+ osmesa_create_screen(void);
+@@ -37,6 +68,12 @@
+    struct sw_winsys *winsys;
+    struct pipe_screen *screen;
+ 
++#if defined(GALLIUM_PANFROST) && defined(__APPLE__)
++   screen = osmesa_create_gpu_screen();
++   if (screen)
++      return screen;
++#endif
++
+    /* We use a null software winsys since we always just render to ordinary
+     * driver resources.
+     */
+diff -ruN '--exclude=.git' mesa-osm/src/panfrost/lib/kmod/meson.build mesa-ios/src/panfrost/lib/kmod/meson.build
+--- mesa-osm/src/panfrost/lib/kmod/meson.build
++++ mesa-ios/src/panfrost/lib/kmod/meson.build
+@@ -6,6 +6,9 @@
+   'panfrost_kmod.c',
+   'panthor_kmod.c',
+ )
++if host_machine.system() == 'darwin'
++  libpankmod_lib_files += files('../../../rodin-drm/rodin_drm.c')
++endif
+ 
+ libpankmod_lib = static_library(
+   'pankmod_lib',
+diff -ruN '--exclude=.git' mesa-osm/src/panfrost/lib/kmod/pan_kmod.h mesa-ios/src/panfrost/lib/kmod/pan_kmod.h
+--- mesa-osm/src/panfrost/lib/kmod/pan_kmod.h
++++ mesa-ios/src/panfrost/lib/kmod/pan_kmod.h
+@@ -32,6 +32,9 @@
+ #include "util/macros.h"
+ #include "util/os_file.h"
+ #include "util/os_mman.h"
++#ifdef __APPLE__
++#include <xf86drm.h>    /* rodin_drm_mmap / rodin_drm_munmap */
++#endif
+ #include "util/ralloc.h"
+ #include "util/simple_mtx.h"
+ #include "util/sparse_array.h"
+@@ -761,8 +764,13 @@
+    if (mmap_offset < 0)
+       return MAP_FAILED;
+ 
++#ifdef __APPLE__
++   host_addr =
++      rodin_drm_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, mmap_offset);
++#else
+    host_addr =
+       os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, mmap_offset);
++#endif
+    if (host_addr == MAP_FAILED)
+       mesa_loge("mmap(..., size=%" PRIu64 ", prot=%d, flags=0x%x) failed: %s",
+                 bo->size, prot, flags, strerror(errno));
+diff -ruN '--exclude=.git' mesa-osm/src/panfrost/lib/kmod/panthor_kmod.c mesa-ios/src/panfrost/lib/kmod/panthor_kmod.c
+--- mesa-osm/src/panfrost/lib/kmod/panthor_kmod.c
++++ mesa-ios/src/panfrost/lib/kmod/panthor_kmod.c
+@@ -301,8 +301,13 @@
+       }
+    }
+ 
++#ifdef __APPLE__
++   panthor_dev->flush_id = rodin_drm_mmap(0, getpagesize(), PROT_READ, MAP_SHARED, fd,
++                                          DRM_PANTHOR_USER_FLUSH_ID_MMIO_OFFSET);
++#else
+    panthor_dev->flush_id = os_mmap(0, getpagesize(), PROT_READ, MAP_SHARED, fd,
+                                    DRM_PANTHOR_USER_FLUSH_ID_MMIO_OFFSET);
++#endif
+    if (panthor_dev->flush_id == MAP_FAILED) {
+       mesa_loge("failed to mmap the LATEST_FLUSH_ID register (err=%d)", errno);
+       goto err_free_dev;
+@@ -348,7 +353,11 @@
+    struct panthor_kmod_dev *panthor_dev =
+       container_of(dev, struct panthor_kmod_dev, base);
+ 
++#ifdef __APPLE__
++   rodin_drm_munmap(panthor_dev->flush_id, getpagesize());
++#else
+    os_munmap(panthor_dev->flush_id, getpagesize());
++#endif
+    pan_kmod_dev_cleanup(dev);
+    pan_kmod_free(dev->allocator, panthor_dev);
+ }
+diff -ruN '--exclude=.git' mesa-osm/src/util/u_endian.h mesa-ios/src/util/u_endian.h
+--- mesa-osm/src/util/u_endian.h
++++ mesa-ios/src/util/u_endian.h
+@@ -27,7 +27,7 @@
+ #ifndef U_ENDIAN_H
+ #define U_ENDIAN_H
+ 
+-#ifdef HAVE_ENDIAN_H
++#if defined(HAVE_ENDIAN_H) && !defined(__APPLE__)
+ #include <endian.h>
+ 
+ /* glibc */

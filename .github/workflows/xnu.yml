@@ -34,6 +34,10 @@ on:
         description: Build the RodinMaliGPU user-space test (renderer RAM disk image)
         type: boolean
         default: false
+      mesa_only:
+        description: Build Mesa (OSMesa + panfrost on RodinMaliGPU) for iOS and the GL test (renderer RAM disk)
+        type: boolean
+        default: false
       compact_only:
         description: Package a prior successful development kernel as XZ
         type: boolean
@@ -48,7 +52,7 @@ on:
       - ".github/workflows/xnu.yml"
 
 concurrency:
-  group: xnu-${{ github.ref }}-${{ inputs.renderer_only && 'renderer' || inputs.malitest_only && 'malitest' || inputs.wrapper_only && 'wrapper' || inputs.compact_only && 'compact' || 'kernel' }}
+  group: xnu-${{ github.ref }}-${{ inputs.renderer_only && 'renderer' || inputs.malitest_only && 'malitest' || inputs.mesa_only && 'mesa' || inputs.wrapper_only && 'wrapper' || inputs.compact_only && 'compact' || 'kernel' }}
   cancel-in-progress: true
 
 env:
@@ -60,7 +64,7 @@ env:
 
 jobs:
   build:
-    if: ${{ !inputs.renderer_only && !inputs.wrapper_only && !inputs.compact_only && !inputs.malitest_only }}
+    if: ${{ !inputs.renderer_only && !inputs.wrapper_only && !inputs.compact_only && !inputs.malitest_only && !inputs.mesa_only }}
     # Host architecture is independent of the SWEET arm64 kernel target.
     runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 120
@@ -291,6 +295,31 @@ jobs:
             ${{ runner.temp }}/rodin-malitest/rodin-malitest.hfs
             ${{ runner.temp }}/rodin-malitest/disk/libSweetRendererLoader.dylib
             ${{ runner.temp }}/rodin-malitest/SHA256SUMS
+
+  mesa:
+    if: ${{ inputs.mesa_only && !inputs.compact_only }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Mesa build tools
+        run: brew install meson ninja bison flex
+      - name: Build Mesa for iOS arm64 with panfrost on RodinMaliGPU
+        run: bash tools/build-rodin-mesa.sh "$RUNNER_TEMP/rodin-mesa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rodin-mesa
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/rodin-mesa/rodin-mesa.hfs
+            ${{ runner.temp }}/rodin-mesa/disk/*.dylib
+            ${{ runner.temp }}/rodin-mesa/Mesa-license.rst
+            ${{ runner.temp }}/rodin-mesa/SHA256SUMS
 
   wrapper:
     if: ${{ inputs.wrapper_only && !inputs.compact_only }}

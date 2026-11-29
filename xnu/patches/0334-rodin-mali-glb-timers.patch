@@ -1,0 +1,94 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 65ae49e..406d0a0 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -1186,6 +1186,10 @@ stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done)
+ 	    rd(0x2000), rd(0x3c), rd(0x34), glb_in[0], glb_out[0]);
+ 	IOLog("RODIN MALI GPU:   power: SHADER ready %08x trans %08x active %08x, TILER ready %08x trans %08x, L2 ready "
+ 	    "%08x trans %08x\n", rd(0x140), rd(0x200), rd(0x240), rd(0x150), rd(0x210), rd(0x160), rd(0x220));
++	IOLog("RODIN MALI GPU:   MCU_STATUS %u; GLB DB %08x/%08x HALT %08x PWROFF %08x PROGRESS %08x; CSG DB %08x/%08x "
++	    "CS_IRQ %08x/%08x; AS0 FAULTSTATUS %08x\n", rd(0x704), glb_in[0x08 / 4], glb_out[0x08 / 4], glb_out[0x10 / 4],
++	    glb_in[0x14 / 4], glb_in[0x10 / 4], g->csg_in[0x08 / 4], g->csg_out[0x08 / 4], g->csg_out[0x0c / 4],
++	    g->csg_in[0x0c / 4], rd(kAs0 + 0x1c));
+ 	/* the stream around CMD_PTR (opcode = top byte), and what a sync wait looks at */
+ 	if (cmd) {
+ 		for (int k = -4; k < 4; k += 2) {
+@@ -1241,6 +1245,20 @@ rodin_mali_complete(void)
+ 		}
+ 		mmu_seen = mmu;
+ 	}
++	/* the MCU's state (MCU_STATUS 0 disabled, 1 enabled, 2 halted, 3 fatal) and GPU_IRQ_RAWSTAT bit 19
++	 * (MCU_STATUS_CHANGED, cleared here) when they change: told up to 16 times */
++	static uint32_t mcu_seen = 1, mcu_told;
++	uint32_t mcu = rd(0x704), gi = rd(kGpuIrqRaw);
++	if ((mcu != mcu_seen || (gi & (1u << 19))) && mcu_told < 16) {
++		sh_from_gpu();
++		IOLog("RODIN MALI GPU: MCU_STATUS %u -> %u, GPU_IRQ %08x; GLB_REQ %08x ACK %08x DB %08x/%08x HALT %08x; "
++		    "JOB_IRQ %08x GPU_FAULT %08x, AS0 FAULTSTATUS %08x at 0x%llx\n", mcu_seen, mcu, gi, glb_in[0], glb_out[0],
++		    glb_in[0x08 / 4], glb_out[0x08 / 4], glb_out[0x10 / 4], rd(0x1000), rd(0x3c), rd(kAs0 + 0x1c),
++		    (uint64_t)rd(kAs0 + 0x20) | (uint64_t)rd(kAs0 + 0x24) << 32);
++		mcu_told++;
++		mcu_seen = mcu;
++		wr(kGpuIrqClear, 1u << 19);
++	}
+ 	for (uint32_t s = 0; s < kMaxGroups; s++) {
+ 		RMGroup *g = &groups[s];
+ 		if (!g->used) {
+@@ -1634,6 +1652,49 @@ public:
+ };
+ OSDefineMetaClassAndStructors(RodinMaliGPU, IOService);
+ 
++/*
++ * The firmware powers the shader cores and the tiler itself only with a non-zero GLB_PWROFF_TIMER (0 means the
++ * host does it: kbase's firmware_hctl_core_pwr; with 0, xnu43's frame waited at REQ_RESOURCE with every core
++ * off). As panthor_fw_init_global_iface: power-off hysteresis 10 ms and idle timer 800 us in system-timer
++ * ticks / 1024 (bit 31 clear: the system timestamp), progress timer (5 * 500 << 20) >> 10 GPU cycles;
++ * CFG_PROGRESS_TIMER (bit 1) and CFG_POWEROFF_TIMER (bit 3) requested, the kernel doorbell.
++ */
++static void
++glb_timers(void)
++{
++	uint64_t f = 0;
++	__asm__ volatile ("mrs %0, CNTFRQ_EL0" : "=r"(f));
++	if (!f) {
++		f = 13000000;
++	}
++	const uint64_t div = 1000000ULL << 10;
++	uint32_t pwroff = (uint32_t)((10000ULL * f + div - 1) / div) & 0x7fffffffu;
++	uint32_t idle = (uint32_t)((800ULL * f + div - 1) / div) & 0x7fffffffu;
++	const uint32_t mask = (1u << 1) | (1u << 3);
++	IOLockLock(dev_lock);
++	sh_from_gpu();
++	glb_in[0x10 / 4] = (uint32_t)((5ULL * 500 * 1024 * 1024) >> 10);
++	glb_in[0x14 / 4] = pwroff;
++	glb_in[0x80 / 4] = idle;
++	uint32_t req = (glb_in[0] & ~mask) | ((glb_out[0] ^ mask) & mask);
++	glb_in[0] = req;
++	sh_to_gpu();
++	wr(kDoorbells, 1);
++	uint32_t us = 0;
++	for (; us < 100000; us += 50) {
++		sh_from_gpu();
++		if (!((glb_out[0] ^ req) & mask)) {
++			break;
++		}
++		IODelay(50);
++	}
++	uint32_t ack = glb_out[0];
++	IOLockUnlock(dev_lock);
++	IOLog("RODIN MALI GPU: timers (CNTFRQ %llu): PWROFF %u, PROGRESS %u, IDLE %u; GLB_REQ %08x ACK %08x after %u us "
++	    "(%s), MCU_STATUS %u\n", f, pwroff, glb_in[0x10 / 4], idle, req, ack, us, ((ack ^ req) & mask) ? "NO ACK" :
++	    "acknowledged", rd(0x704));
++}
++
+ extern "C" void
+ RodinMaliStart(void)
+ {
+@@ -1653,6 +1714,7 @@ RodinMaliStart(void)
+ 	const volatile uint32_t *gl = (const volatile uint32_t *)sh_va;
+ 	glb_in = shp(gl[2]);
+ 	glb_out = shp(gl[3]);
++	glb_timers();
+ 	thread_t th;
+ 	if (kernel_thread_start((thread_continue_t)completion_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);

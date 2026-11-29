@@ -277,5 +277,9 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0331-rodin
 git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0332-rodin-mali-fences-stall-report.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: %u pending sync signals: no room' > /dev/null
 # 0333 (rodin): stall report with a CS status update, the stream around CMD_PTR, the sync word, the job's stream; a kick.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0333-rodin-mali-stall-status.patch"
+# 0334 changed 0333's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0333-rodin-mali-stall-status.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU:   sync word at 0x%llx' > /dev/null
+# 0334 (rodin): GLB power-off/progress/idle timers (the firmware powers the cores itself), MCU status changes told.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0334-rodin-mali-glb-timers.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: timers (CNTFRQ %llu)' > /dev/null

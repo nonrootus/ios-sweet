@@ -254,5 +254,9 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c "$GITHUB_WORKSPACE/xnu/patches/0326-rodin-wifi-dbg-flags.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN WIFI: %s WPDMA dbg %03x' > /dev/null
 # 0327 (rodin): GPU step by step (rodingpu=N): GPUEB state, gpufreq IPI over its mailbox (shared memory, power), Mali ids.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0327-rodin-gpu-gpueb.patch"
+# 0328 changed 0327's rodin_input.c.
+git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c "$GITHUB_WORKSPACE/xnu/patches/0327-rodin-gpu-gpueb.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN GPU: IPI %u reply: %08x' > /dev/null
+# 0328 (rodin): Mali CSF bring-up (rodingpu=4..7): reset, MFG1 power reset, ACE-Lite, L2 hash, L2 on, firmware + AS0, MCU boot, GLB ping.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0328-rodin-mali-csf-boot.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI: GLB_VERSION 0x%08x' > /dev/null

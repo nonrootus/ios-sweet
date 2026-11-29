@@ -1,0 +1,489 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index e2f55a0..e2d986e 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -37,9 +37,14 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void ml_io_unmap(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void sweet_hid_key(int key, int down);
+ extern void sweet_hid_touch_norm(int finger, int down, int32_t nx, int32_t ny, int edge);
+ void rodin_input_init(void);
+@@ -3014,6 +3019,457 @@ rodin_gpu_mali_ids(void)
+ 	}
+ }
+ 
++/*
++ * ---- Mali CSF bring-up (rodingpu >= 4, after step 3 left the GPU on) ----
++ * Facts from Arm's kbase r49p1 as MediaTek ships it for this SoC (vendor/mediatek/kernel_modules/gpu/
++ * gpu_mali/mali_avalon/mali-r49p1: backend/gpu/mali_kbase_pm_driver.c, csf/mali_kbase_csf_firmware.c,
++ * csf/mali_kbase_csf_registers.h, mmu/; read as reference only) and the live DT (/soc/mali@13000000:
++ * l2-hash-values <0xb 0xe 0>, system-coherency 0 = COHERENCY_ACE_LITE in kbase's numbering).
++ *   4  soft reset (GPU_COMMAND 0x101, RESET_COMPLETED), then GPUEB power off + on "to reset MFG1"
++ *      (kbase CONFIG_MALI_MTK_POWER_RESET), coherency ACE-Lite (AMBA_ENABLE protocol 0), the L2 slice
++ *      hash (L2_CONFIG bit 24, ASN_HASH 0..2), L2 on
++ *   5  the firmware (/chosen/memory-map "RodinMaliFW" = the phone's own mali_csffw.bin) into memory of
++ *      ours: its INTERFACE sections at their MCU VAs (protected ones left out, as kbase does without a
++ *      protected allocator), GPU page tables (AArch64 4K; ATE = PA | memattr index << 2 | AP (RW 1 << 6,
++ *      RO 3 << 6) | AF | NX | SH << 8 | 3; cache mode none -> index 5, cached -> 0, coherent -> 6 + outer
++ *      shareable), AS0 TRANSTAB / MEMATTR / TRANSCFG + UPDATE
++ *   6  MCU_CONTROL = AUTO; wait for the global interface IRQ (JOB_IRQ bit 31); MCU_STATUS 1 enabled,
++ *      2 halt, 3 fatal; the firmware's writes; GLB_VERSION and the interface layout
++ *   7  global request PING + CFG_ALLOC_EN (all shader cores), kernel doorbell 0; GLB_ACK == GLB_REQ
++ * If the MCU does not boot, one more try with GPUFREQ ACTIVE_SLEEP_CONTROL (cmd 7) on first (a hint
++ * from a MT6991 bring-up; MT6899's kbase does not call it). Afterwards the MCU is stopped, the GPU reset
++ * and powered off (rodingpukeep=1: left running).
++ */
++#define MALI_PA                 0x13000000u
++#define M_GPU_IRQ_RAW           0x020
++#define M_GPU_IRQ_CLEAR         0x024
++#define M_GPU_IRQ_MASK          0x028
++#define M_GPU_COMMAND           0x030
++#define M_GPU_STATUS            0x034
++#define M_GPU_FAULTSTATUS       0x03c
++#define M_GPU_FAULTADDR         0x040
++#define M_L2_CONFIG             0x048
++#define M_SHADER_READY          0x140
++#define M_TILER_READY           0x150
++#define M_L2_READY              0x160
++#define M_L2_PWRON              0x1a0
++#define M_L2_PWRTRANS           0x220
++#define M_ASN_HASH(n)           (0x2c0 + 4 * (n))
++#define M_AMBA_FEATURES         0x300
++#define M_AMBA_ENABLE           0x304
++#define M_MCU_CONTROL           0x700
++#define M_MCU_STATUS            0x704
++#define M_JOB_IRQ_RAW           0x1000
++#define M_JOB_IRQ_CLEAR         0x1004
++#define M_JOB_IRQ_MASK          0x1008
++#define M_MMU_IRQ_RAW           0x2000
++#define M_MMU_IRQ_CLEAR         0x2004
++#define M_MMU_IRQ_MASK          0x2008
++#define M_AS0                   0x2400
++#define M_DOORBELL0             0x80000
++#define MALI_FW_MAGIC           0xc3f13a6eu
++#define MALI_SHARED_VA          0x04000000u
++#define MALI_MEM_SIZE           (2u << 20)
++#define MALI_MEMATTR            0x00084c8d888d8f88ULL   /* kbase CSF: impl-def, force cache, write-alloc,
++	                                                 * outer impl-def, outer WA, non-cacheable, shared */
++#define MALI_TRANSCFG           (6ULL | 2ULL << 24 | 2ULL << 28 | 1ULL << 30)   /* AArch64 4K, PTW WB,
++	                                                 * outer shareable (coherent), read-allocate */
++
++struct rodin_mali_sec {
++	uint32_t flags, va, va_end, data, data_end, off;        /* off: in our memory */
++};
++
++static struct {
++	const uint8_t *fw;
++	uint32_t fw_size;
++	struct rodin_mali_sec sec[16];
++	uint32_t nsec;
++	vm_offset_t va;                 /* our memory (2 MiB, contiguous): sections, then page tables */
++	uint64_t pa;
++	uint32_t used, tables_at;
++	int shared;                     /* index of the shared section */
++} rm;
++
++static inline uint32_t
++mali_rd(uint32_t off)
++{
++	return rodin_conn_rd(MALI_PA + off);
++}
++
++static inline void
++mali_wr(uint32_t off, uint32_t v)
++{
++	rodin_conn_wr(MALI_PA + off, v);
++}
++
++static inline void
++mali_wr64(uint32_t off, uint64_t v)
++{
++	mali_wr(off, (uint32_t)v);
++	mali_wr(off + 4, (uint32_t)(v >> 32));
++}
++
++static void
++rodin_mali_state(const char *tag)
++{
++	printf("RODIN MALI: [%s] MCU %u, GPU_IRQ 0x%08x JOB_IRQ 0x%08x MMU_IRQ 0x%08x, GPU_STATUS 0x%08x fault 0x%08x @0x%08x%08x, "
++	    "AS0 fault 0x%08x @0x%08x%08x status 0x%08x, L2 %x tiler %x shaders %x\n", tag, mali_rd(M_MCU_STATUS),
++	    mali_rd(M_GPU_IRQ_RAW), mali_rd(M_JOB_IRQ_RAW), mali_rd(M_MMU_IRQ_RAW), mali_rd(M_GPU_STATUS),
++	    mali_rd(M_GPU_FAULTSTATUS), mali_rd(M_GPU_FAULTADDR + 4), mali_rd(M_GPU_FAULTADDR),
++	    mali_rd(M_AS0 + 0x1c), mali_rd(M_AS0 + 0x24), mali_rd(M_AS0 + 0x20), mali_rd(M_AS0 + 0x28),
++	    mali_rd(M_L2_READY), mali_rd(M_TILER_READY), mali_rd(M_SHADER_READY));
++}
++
++/* The firmware from the payload, its INTERFACE sections checked. */
++static int
++rodin_mali_fw_parse(void)
++{
++	DTEntry node;
++	const uint64_t *mm = NULL;
++	unsigned int size = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "RodinMaliFW", (void const **)&mm, &size) != kSuccess || size < 16) {
++		printf("RODIN MALI: no RodinMaliFW in /chosen/memory-map (build the image with RODIN_BLOBS)\n");
++		return ENOENT;
++	}
++	rm.fw = (const uint8_t *)ml_static_ptovirt((vm_offset_t)mm[0]);
++	rm.fw_size = (uint32_t)mm[1];
++	const uint32_t *w = (const uint32_t *)rm.fw;
++	if (!rm.fw || rm.fw_size < 64 || w[0] != MALI_FW_MAGIC || w[4] > rm.fw_size) {
++		printf("RODIN MALI: firmware at 0x%llx (%u bytes): bad header 0x%08x\n", mm[0], rm.fw_size,
++		    rm.fw ? w[0] : 0);
++		return EINVAL;
++	}
++	printf("RODIN MALI: firmware 0x%llx, %u bytes, version %u.%u hash 0x%08x, entries to %u\n", mm[0],
++	    rm.fw_size, rm.fw[5], rm.fw[4], w[2], w[4]);
++	rm.nsec = 0;
++	rm.shared = -1;
++	uint32_t off = 0;
++	for (uint32_t o = 20; o + 4 <= w[4];) {
++		uint32_t h = *(const uint32_t *)(rm.fw + o), type = h & 0xff, sz = (h >> 8) & 0xff;
++		if (sz < 4) {
++			break;
++		}
++		if (type == 0 && sz >= 24) {
++			const uint32_t *e = (const uint32_t *)(rm.fw + o + 4);
++			struct rodin_mali_sec s = { e[0], e[1], e[2], e[3], e[4], 0 };
++			bool prot = (s.flags >> 5) & 1;
++			if (s.va & 0xfff || s.va_end & 0xfff || s.va_end <= s.va || s.data_end < s.data ||
++			    s.data_end > rm.fw_size || s.data_end - s.data > s.va_end - s.va) {
++				printf("RODIN MALI: section at %u: bad (va 0x%x-0x%x data 0x%x-0x%x)\n", o, s.va, s.va_end,
++				    s.data, s.data_end);
++				return EINVAL;
++			}
++			if (!prot && rm.nsec < 16) {
++				s.off = off;
++				off += s.va_end - s.va;
++				if ((s.flags >> 30) & 1) {
++					rm.shared = (int)rm.nsec;
++				}
++				rm.sec[rm.nsec++] = s;
++			}
++			printf("RODIN MALI: section va 0x%08x-0x%08x data 0x%05x-0x%05x flags 0x%08x%s\n", s.va, s.va_end,
++			    s.data, s.data_end, s.flags, prot ? " (protected: left out)" : "");
++		}
++		o += sz;
++	}
++	rm.tables_at = (off + 0xfff) & ~0xfffu;
++	if (rm.shared < 0 || rm.sec[rm.shared].va != MALI_SHARED_VA || rm.tables_at + 16 * 0x1000 > MALI_MEM_SIZE) {
++		printf("RODIN MALI: no shared section at 0x%08x, or %u bytes too many\n", MALI_SHARED_VA, off);
++		return EINVAL;
++	}
++	return 0;
++}
++
++static uint64_t *
++rodin_mali_table(uint64_t *pa)
++{
++	if (rm.used + 0x1000 > MALI_MEM_SIZE) {
++		return NULL;
++	}
++	uint64_t *t = (uint64_t *)(rm.va + rm.used);
++	*pa = rm.pa + rm.used;
++	bzero(t, 0x1000);
++	rm.used += 0x1000;
++	return t;
++}
++
++static int
++rodin_mali_map(uint64_t *l0, uint64_t va, uint64_t pa, uint64_t attrs)
++{
++	uint64_t *t = l0;
++	for (int level = 0; level < 3; level++) {
++		uint32_t i = (uint32_t)(va >> (39 - 9 * level)) & 511;
++		if (!(t[i] & 1)) {
++			uint64_t tpa;
++			if (!rodin_mali_table(&tpa)) {
++				return ENOMEM;
++			}
++			t[i] = tpa | 3;
++		}
++		t = (uint64_t *)(rm.va + ((t[i] & 0x0000fffffffff000ULL) - rm.pa));
++	}
++	t[(va >> 12) & 511] = (pa & 0x0000fffffffff000ULL) | attrs | 3;
++	return 0;
++}
++
++/* Sections copied fresh (data, zeros), page tables built; returns the L0 table's PA or 0. */
++static uint64_t
++rodin_mali_load(void)
++{
++	bzero((void *)rm.va, MALI_MEM_SIZE);
++	for (uint32_t k = 0; k < rm.nsec; k++) {
++		struct rodin_mali_sec *s = &rm.sec[k];
++		bcopy(rm.fw + s->data, (void *)(rm.va + s->off), s->data_end - s->data);
++	}
++	rm.used = rm.tables_at;
++	uint64_t l0pa;
++	uint64_t *l0 = rodin_mali_table(&l0pa);
++	if (!l0) {
++		return 0;
++	}
++	for (uint32_t k = 0; k < rm.nsec; k++) {
++		struct rodin_mali_sec *s = &rm.sec[k];
++		uint32_t cache = (s->flags >> 3) & 3;
++		uint64_t a = (1ULL << 10) | (((s->flags >> 1) & 1) ? 1ULL << 6 : 3ULL << 6);
++		if (!((s->flags >> 2) & 1)) {
++			a |= 1ULL << 54;
++		}
++		if (cache == 0) {
++			a |= 5ULL << 2;
++		} else if (cache == 1) {
++			a |= 0ULL << 2;
++		} else {
++			a |= 6ULL << 2 | 2ULL << 8;     /* coherent modes on ACE-Lite: shared, outer shareable */
++		}
++		for (uint32_t p = 0; p < s->va_end - s->va; p += 0x1000) {
++			if (rodin_mali_map(l0, s->va + p, rm.pa + s->off + p, a)) {
++				printf("RODIN MALI: out of page-table memory\n");
++				return 0;
++			}
++		}
++		printf("RODIN MALI: mapped 0x%08x-0x%08x at PA 0x%llx, ATE attrs 0x%llx\n", s->va, s->va_end,
++		    rm.pa + s->off, a | 3);
++	}
++	flush_dcache64((addr64_t)rm.pa, MALI_MEM_SIZE, TRUE);
++	printf("RODIN MALI: %u page-table pages, L0 at 0x%llx\n", (rm.used - rm.tables_at) / 0x1000, l0pa);
++	return l0pa;
++}
++
++/* Pages of a writable section that differ from what was loaded (the firmware ran and wrote). */
++static uint32_t
++rodin_mali_pages_written(void)
++{
++	uint32_t n = 0;
++	flush_dcache64((addr64_t)rm.pa, rm.tables_at, TRUE);
++	for (uint32_t k = 0; k < rm.nsec; k++) {
++		struct rodin_mali_sec *s = &rm.sec[k];
++		if (!((s->flags >> 1) & 1)) {
++			continue;
++		}
++		uint32_t dlen = s->data_end - s->data;
++		for (uint32_t p = 0; p < s->va_end - s->va; p += 0x1000) {
++			const uint8_t *m = (const uint8_t *)(rm.va + s->off + p);
++			for (uint32_t b = 0; b < 0x1000; b += 4) {
++				uint32_t want = 0;
++				if (p + b + 4 <= dlen) {
++					want = *(const uint32_t *)(rm.fw + s->data + p + b);
++				}
++				if (*(const uint32_t *)(m + b) != want) {
++					n++;
++					break;
++				}
++			}
++		}
++	}
++	return n;
++}
++
++static void
++rodin_mali_stop(void)
++{
++	mali_wr(M_MCU_CONTROL, 0);
++	uint32_t st = 0;
++	(void)rodin_conn_poll(MALI_PA + M_MCU_STATUS, 0xff, 0, 1000, 100, &st);
++	mali_wr(M_GPU_IRQ_CLEAR, 0xffffffffu);
++	mali_wr(M_GPU_COMMAND, 0x101);
++	(void)rodin_conn_poll(MALI_PA + M_GPU_IRQ_RAW, 1u << 8, 1u << 8, 1000, 100, NULL);
++	mali_wr(M_GPU_IRQ_CLEAR, 0xffffffffu);
++	printf("RODIN MALI: MCU stopped (status %u), GPU reset\n", st);
++}
++
++/* One boot of the MCU, from a soft reset on. Returns 0 when the global interface came up. */
++static int
++rodin_mali_try(uint32_t steps, bool active_sleep)
++{
++	uint32_t reply[GPUFREQ_MSG_WORDS] = { 0 }, v, on = 1, off = 0;
++	printf("RODIN MALI: ---- try %s ACTIVE_SLEEP_CONTROL ----\n", active_sleep ? "with" : "without");
++	/* nothing of ours routes the GPU's IRQ lines, but keep them quiet */
++	mali_wr(M_GPU_IRQ_MASK, 0);
++	mali_wr(M_JOB_IRQ_MASK, 0);
++	mali_wr(M_MMU_IRQ_MASK, 0);
++	mali_wr(M_GPU_IRQ_CLEAR, 0xffffffffu);
++	mali_wr(M_GPU_COMMAND, 0x101);
++	bool rst = rodin_conn_poll(MALI_PA + M_GPU_IRQ_RAW, 1u << 8, 1u << 8, 5000, 100, &v);
++	mali_wr(M_GPU_IRQ_CLEAR, 0xffffffffu);
++	printf("RODIN MALI: step 4: soft reset %s (GPU_IRQ 0x%08x)\n", rst ? "completed" : "TIMED OUT", v);
++	int e1 = rodin_gpu_ipi(6, &off, 1, reply);
++	int e2 = rodin_gpu_ipi(6, &on, 1, reply);
++	printf("RODIN MALI: GPUEB power off/on: %d/%d return %d, MFG status 0x%08x\n", e1, e2, (int)reply[4],
++	    rodin_gpu_mfg_status());
++	if (e2 || !(rodin_gpu_mfg_status() & 2)) {
++		return EIO;
++	}
++	if (active_sleep) {
++		int e3 = rodin_gpu_ipi(7, &on, 1, reply);
++		printf("RODIN MALI: ACTIVE_SLEEP_CONTROL on: %d return %d\n", e3, (int)reply[4]);
++	}
++	uint32_t amba = mali_rd(M_AMBA_ENABLE);
++	mali_wr(M_AMBA_ENABLE, amba & ~0x1fu);          /* coherency protocol: ACE-Lite (0) */
++	uint32_t l2c = mali_rd(M_L2_CONFIG);
++	static const uint32_t hash[3] = { 0xb, 0xe, 0x0 };      /* DT l2-hash-values */
++	for (int i = 0; i < 3; i++) {
++		mali_wr(M_ASN_HASH(i), hash[i]);
++	}
++	mali_wr(M_L2_CONFIG, l2c | 1u << 24);
++	printf("RODIN MALI: AMBA features 0x%08x enable 0x%08x -> 0x%08x, L2_CONFIG 0x%08x -> 0x%08x, ASN_HASH %x %x %x\n",
++	    mali_rd(M_AMBA_FEATURES), amba, mali_rd(M_AMBA_ENABLE), l2c, mali_rd(M_L2_CONFIG), mali_rd(M_ASN_HASH(0)),
++	    mali_rd(M_ASN_HASH(1)), mali_rd(M_ASN_HASH(2)));
++	uint32_t l2p = mali_rd(0x120);
++	mali_wr(M_L2_PWRON, l2p);
++	mali_wr(M_L2_PWRON + 4, 0);
++	bool l2 = rodin_conn_poll(MALI_PA + M_L2_READY, l2p, l2p, 1000, 100, &v);
++	printf("RODIN MALI: L2 power on (present 0x%x): %s, ready 0x%x, trans 0x%x\n", l2p, l2 ? "ready" : "NOT READY",
++	    v, mali_rd(M_L2_PWRTRANS));
++	if (!l2 || steps < 5) {
++		return EIO;
++	}
++	/* step 5: the firmware into memory, AS0 */
++	uint64_t l0 = rodin_mali_load();
++	if (!l0) {
++		return ENOMEM;
++	}
++	mali_wr64(M_AS0 + 0x30, MALI_TRANSCFG);
++	mali_wr64(M_AS0 + 0x00, l0);
++	mali_wr64(M_AS0 + 0x08, MALI_MEMATTR);
++	mali_wr(M_AS0 + 0x18, 1);                       /* UPDATE */
++	bool asok = rodin_conn_poll(MALI_PA + M_AS0 + 0x28, 1, 0, 1000, 100, &v);
++	printf("RODIN MALI: step 5: AS0 TRANSTAB 0x%llx TRANSCFG 0x%llx MEMATTR 0x%llx: update %s (status 0x%x)\n", l0,
++	    MALI_TRANSCFG, MALI_MEMATTR, asok ? "done" : "STUCK", v);
++	rodin_mali_state("before the MCU");
++	if (!asok || steps < 6) {
++		return EIO;
++	}
++	/* step 6: the MCU */
++	rodin_wait_ms(2500);                            /* the lines above reach the disk first */
++	mali_wr(M_JOB_IRQ_CLEAR, 0xffffffffu);
++	mali_wr(M_MMU_IRQ_CLEAR, 0xffffffffu);
++	mali_wr(M_GPU_IRQ_CLEAR, 0xffffffffu);
++	uint64_t t0 = mach_absolute_time();
++	mali_wr(M_MCU_CONTROL, 2);                      /* AUTO */
++	uint32_t st = 0, last_st = 0xff, job = 0, us = 0, st_change[4] = { 0 }, nchg = 0;
++	for (; us < 1000000; us += 10) {
++		st = mali_rd(M_MCU_STATUS);
++		job = mali_rd(M_JOB_IRQ_RAW);
++		if (st != last_st && nchg < 4) {
++			st_change[nchg++] = (st << 24) | (us & 0xffffff);
++			last_st = st;
++		}
++		if ((job & 0x80000000u) || st == 3 || mali_rd(M_MMU_IRQ_RAW) || (mali_rd(M_GPU_IRQ_RAW) & 1)) {
++			break;
++		}
++		delay(10);
++	}
++	uint64_t dt = mach_absolute_time() - t0, ns = 0;
++	absolutetime_to_nanoseconds(dt, &ns);
++	printf("RODIN MALI: step 6: MCU AUTO: after %u us (%llu ns): MCU_STATUS %u, JOB_IRQ 0x%08x; status changes "
++	    "%08x %08x %08x %08x (status << 24 | us)\n", us, ns, st, job, st_change[0], st_change[1], st_change[2],
++	    st_change[3]);
++	rodin_mali_state("after AUTO");
++	delay(2000);
++	printf("RODIN MALI: 2 ms later MCU_STATUS %u; firmware-written pages %u\n", mali_rd(M_MCU_STATUS),
++	    rodin_mali_pages_written());
++	if (!(job & 0x80000000u)) {
++		return ETIMEDOUT;
++	}
++	mali_wr(M_JOB_IRQ_CLEAR, 0x80000000u);
++	vm_offset_t sh = rm.va + rm.sec[rm.shared].off;
++	uint32_t shlen = rm.sec[rm.shared].va_end - rm.sec[rm.shared].va;
++	flush_dcache64((addr64_t)(rm.pa + rm.sec[rm.shared].off), shlen, TRUE);
++	const volatile uint32_t *g = (const volatile uint32_t *)sh;
++	printf("RODIN MALI: GLB_VERSION 0x%08x (%u.%u.%u) FEATURES 0x%08x INPUT_VA 0x%08x OUTPUT_VA 0x%08x GROUPS %u "
++	    "stride 0x%x PRFCNT 0x%x INSTR 0x%08x\n", g[0], g[0] >> 24, (g[0] >> 16) & 0xff, g[0] & 0xffff, g[1], g[2],
++	    g[3], g[4], g[5], g[6], g[7]);
++	const volatile uint32_t *cg = (const volatile uint32_t *)(sh + 0x1000);
++	printf("RODIN MALI: group 0: FEATURES 0x%08x INPUT_VA 0x%08x OUTPUT_VA 0x%08x SUSPEND 0x%x PROTM_SUSPEND 0x%x "
++	    "STREAMS %u stride 0x%x\n", cg[0], cg[1], cg[2], cg[3], cg[4], cg[5], cg[6]);
++	if (steps < 7 || g[2] < MALI_SHARED_VA || g[2] + 0x100 > MALI_SHARED_VA + shlen || g[3] < MALI_SHARED_VA ||
++	    g[3] + 0x100 > MALI_SHARED_VA + shlen) {
++		return 0;
++	}
++	/* step 7: a global request: ping + shader allocation */
++	volatile uint32_t *in = (volatile uint32_t *)(sh + (g[2] - MALI_SHARED_VA));
++	const volatile uint32_t *out = (const volatile uint32_t *)(sh + (g[3] - MALI_SHARED_VA));
++	uint32_t mask = (1u << 8) | (1u << 2);
++	in[0x18 / 4] = mali_rd(0x100);                  /* GLB_ALLOC_EN = SHADER_PRESENT */
++	in[0x1c / 4] = mali_rd(0x104);
++	uint32_t req = (in[0] & ~mask) | ((out[0] ^ mask) & mask);
++	in[0] = req;
++	clean_dcache64((addr64_t)(rm.pa + rm.sec[rm.shared].off + (g[2] - MALI_SHARED_VA)), 0x100, TRUE);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	mali_wr(M_DOORBELL0, 1);
++	uint32_t ack = 0;
++	for (us = 0; us < 100000; us += 10) {
++		flush_dcache64((addr64_t)(rm.pa + rm.sec[rm.shared].off + (g[3] - MALI_SHARED_VA)), 0x40, TRUE);
++		ack = out[0];
++		if (!((ack ^ req) & mask)) {
++			break;
++		}
++		delay(10);
++	}
++	printf("RODIN MALI: step 7: GLB_REQ 0x%08x -> GLB_ACK 0x%08x after %u us (%s), DB_ACK 0x%08x FATAL 0x%08x\n", req,
++	    ack, us, ((ack ^ req) & mask) ? "NO ACK" : "acknowledged", out[2], out[4]);
++	rodin_mali_state("after the request");
++	return 0;
++}
++
++static void
++rodin_mali_bringup(uint32_t steps)
++{
++	if (rodin_mali_fw_parse()) {
++		return;
++	}
++	if (kmem_alloc_contig(kernel_map, &rm.va, MALI_MEM_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("RODIN MALI: no contiguous memory\n");
++		return;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)rm.va);
++	if (!pn) {
++		return;
++	}
++	rm.pa = ptoa_64(pn);
++	printf("RODIN MALI: memory 0x%llx + 0x%x (sections %u bytes, tables from +0x%x)\n", rm.pa, MALI_MEM_SIZE,
++	    rm.tables_at, rm.tables_at);
++	int e = rodin_mali_try(steps, false);
++	if (e == ETIMEDOUT) {
++		rodin_mali_stop();
++		rodin_wait_ms(2500);
++		e = rodin_mali_try(steps, true);
++	}
++	int keep = 0;
++	PE_parse_boot_argn("rodingpukeep", &keep, sizeof(keep));
++	if (keep && !e) {
++		printf("RODIN MALI: left running (rodingpukeep=1)\n");
++		return;
++	}
++	rodin_mali_stop();
++	uint32_t reply[GPUFREQ_MSG_WORDS] = { 0 }, off = 0;
++	int pe = rodin_gpu_ipi(6, &off, 1, reply);
++	printf("RODIN MALI: done (%d); GPUEB power off: %d return %d, MFG status 0x%08x\n", e, pe, (int)reply[4],
++	    rodin_gpu_mfg_status());
++}
++
+ static void
+ rodin_gpu_thread(void *arg, wait_result_t result)
+ {
+@@ -3085,6 +3541,11 @@ rodin_gpu_thread(void *arg, wait_result_t result)
+ 	}
+ 	rodin_wait_ms(2500);                    /* if the Mali's bus faults, the log so far is on disk */
+ 	rodin_gpu_mali_ids();
++	if (steps >= 4) {
++		rodin_wait_ms(2500);
++		rodin_mali_bringup(steps);
++		return;
++	}
+ 	int keep = 0;
+ 	PE_parse_boot_argn("rodingpukeep", &keep, sizeof(keep));
+ 	if (keep) {

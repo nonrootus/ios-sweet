@@ -107,6 +107,9 @@ edit('src/gallium/targets/osmesa/osmesa_target.c', '''#include "sw/null/null_sw_
 #include "util/driconf.h"
 #include "util/u_debug.h"
 #include "util/xmlconfig.h"
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
 #include <xf86drm.h>
 
 static const driOptionDescription panfrost_options[] = {
@@ -123,12 +126,17 @@ osmesa_create_gpu_screen(void)
    if (debug_get_bool_option("OSMESA_SOFTWARE", false))
       return NULL;
    int fd = drmOpenWithType("panthor", NULL, DRM_NODE_RENDER);
-   if (fd < 0)
+   if (fd < 0) {
+      fprintf(stderr, "RODIN OSMESA: no GPU (%s): softpipe\\n", strerror(errno));
       return NULL;
+   }
+   /* as pipe_loader does: the option table, then the cache from it (defaults; no XML here) */
    driParseOptionInfo(&info, panfrost_options, ARRAY_SIZE(panfrost_options));
+   driParseConfigFiles(&cache, &info, &(driConfigFileParseParams){ .driverName = "panfrost" });
    config.options = &cache;
    config.options_info = &info;
    struct pipe_screen *screen = panfrost_drm_screen_create(fd, &config);
+   fprintf(stderr, "RODIN OSMESA: panfrost screen on fd %d: %s\\n", fd, screen ? "made" : "failed: softpipe");
    return screen ? debug_screen_wrap(screen) : NULL;
 }
 #endif

@@ -5,15 +5,20 @@
  * that is its handle (BO_MMAP_OFFSET answers handle << 12); panthor's USER_FLUSH_ID page is type
  * 0xffff0001. Sync object timeouts go to the kernel relative (DRM's are absolute, CLOCK_MONOTONIC).
  *
- * panfrost knows its device by a file descriptor: it gets one that means nothing (/dev/null), and there
- * is one GPU connection in a process. The driver answers as panthor 1.5.
+ * panfrost knows its device by a file descriptor: it gets the read end of a pipe of its own, which means
+ * nothing else, and there is one GPU connection in a process. Mesa dups it (panfrost_drm_screen_create:
+ * os_dupfd_cloexec), so a descriptor is ours when it is that same pipe (fstat: device and inode), not by
+ * its number. The driver answers as panthor 1.5. Failed requests are told on stderr (RODIN DRM: ...).
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -28,6 +33,8 @@
 
 static io_connect_t connection;
 static int connection_fd = -1;
+static dev_t connection_dev;
+static ino_t connection_ino;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 static struct {
@@ -49,10 +56,22 @@ drmOpenWithType(const char *name, const char *busid, int type)
 	if (connection_fd < 0) {
 		io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(RODIN_GPU_SERVICE));
 		io_connect_t c = 0;
-		if (service && IOServiceOpen(service, mach_task_self(), 0, &c) == KERN_SUCCESS) {
-			connection = c;
-			connection_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+		kern_return_t r = service ? IOServiceOpen(service, mach_task_self(), 0, &c) : kIOReturnNotFound;
+		int p[2];
+		struct stat st;
+		if (r == KERN_SUCCESS && pipe(p) == 0) {
+			close(p[1]);
+			(void)fcntl(p[0], F_SETFD, FD_CLOEXEC);
+			if (fstat(p[0], &st) == 0) {
+				connection = c;
+				connection_fd = p[0];
+				connection_dev = st.st_dev;
+				connection_ino = st.st_ino;
+			} else {
+				close(p[0]);
+			}
 		}
+		fprintf(stderr, "RODIN DRM: %s: open 0x%x, fd %d\n", RODIN_GPU_SERVICE, r, connection_fd);
 		if (service) {
 			IOObjectRelease(service);
 		}
@@ -63,6 +82,20 @@ drmOpenWithType(const char *name, const char *busid, int type)
 		errno = ENODEV;
 	}
 	return fd;
+}
+
+/* fd is the device: our pipe, under any number (dups included) */
+static bool
+ours(int fd)
+{
+	if (fd < 0 || connection_fd < 0) {
+		return false;
+	}
+	if (fd == connection_fd) {
+		return true;
+	}
+	struct stat st;
+	return fstat(fd, &st) == 0 && st.st_dev == connection_dev && st.st_ino == connection_ino;
 }
 
 static int
@@ -88,6 +121,10 @@ call(unsigned number, void *data, size_t size)
 	kern_return_t r = IOConnectCallStructMethod(connection, number, data, size, data, &out);
 	int e = error_of(r);
 	if (e) {
+		/* sync object waits time out as part of their work: not told */
+		if (!(r == kIOReturnTimeout && (number == 0xc3 || number == 0xca))) {
+			fprintf(stderr, "RODIN DRM: request 0x%02x (%zu bytes) failed: 0x%x\n", number, size, r);
+		}
 		errno = e;
 		return -1;
 	}
@@ -115,7 +152,8 @@ relative(int64_t absolute)
 int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
-	if (fd != connection_fd || fd < 0) {
+	if (!ours(fd)) {
+		fprintf(stderr, "RODIN DRM: ioctl 0x%lx on fd %d: not the GPU\n", request, fd);
 		errno = EBADF;
 		return -1;
 	}
@@ -155,7 +193,8 @@ drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size)
 drmVersionPtr
 drmGetVersion(int fd)
 {
-	if (fd != connection_fd || fd < 0) {
+	if (!ours(fd)) {
+		fprintf(stderr, "RODIN DRM: drmGetVersion on fd %d: not the GPU\n", fd);
 		errno = EBADF;
 		return NULL;
 	}
@@ -203,7 +242,7 @@ drmGetCap(int fd, uint64_t capability, uint64_t *value)
 void *
 rodin_drm_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset)
 {
-	if (fd != connection_fd || fd < 0) {
+	if (!ours(fd)) {
 		return mmap(addr, length, prot, flags, fd, offset);
 	}
 	uint32_t type = (uint64_t)offset == PANTHOR_FLUSH_ID_OFFSET ? RODIN_USER_MMIO : (uint32_t)((uint64_t)offset >> 12);
@@ -211,6 +250,7 @@ rodin_drm_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t o
 	mach_vm_size_t s = 0;
 	kern_return_t r = IOConnectMapMemory64(connection, type, mach_task_self(), &a, &s, kIOMapAnywhere);
 	if (r != KERN_SUCCESS) {
+		fprintf(stderr, "RODIN DRM: map of type 0x%x failed: 0x%x\n", type, r);
 		errno = error_of(r) ? error_of(r) : ENOMEM;
 		return MAP_FAILED;
 	}

@@ -53,7 +53,7 @@ diff -ruN '--exclude=.git' mesa-osm/src/gallium/targets/osmesa/meson.build mesa-
 diff -ruN '--exclude=.git' mesa-osm/src/gallium/targets/osmesa/osmesa_target.c mesa-ios/src/gallium/targets/osmesa/osmesa_target.c
 --- mesa-osm/src/gallium/targets/osmesa/osmesa_target.c
 +++ mesa-ios/src/gallium/targets/osmesa/osmesa_target.c
-@@ -26,6 +26,37 @@
+@@ -26,6 +26,45 @@
  
  #include "sw/null/null_sw_winsys.h"
  
@@ -62,6 +62,9 @@ diff -ruN '--exclude=.git' mesa-osm/src/gallium/targets/osmesa/osmesa_target.c m
 +#include "util/driconf.h"
 +#include "util/u_debug.h"
 +#include "util/xmlconfig.h"
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
 +#include <xf86drm.h>
 +
 +static const driOptionDescription panfrost_options[] = {
@@ -78,12 +81,17 @@ diff -ruN '--exclude=.git' mesa-osm/src/gallium/targets/osmesa/osmesa_target.c m
 +   if (debug_get_bool_option("OSMESA_SOFTWARE", false))
 +      return NULL;
 +   int fd = drmOpenWithType("panthor", NULL, DRM_NODE_RENDER);
-+   if (fd < 0)
++   if (fd < 0) {
++      fprintf(stderr, "RODIN OSMESA: no GPU (%s): softpipe\n", strerror(errno));
 +      return NULL;
++   }
++   /* as pipe_loader does: the option table, then the cache from it (defaults; no XML here) */
 +   driParseOptionInfo(&info, panfrost_options, ARRAY_SIZE(panfrost_options));
++   driParseConfigFiles(&cache, &info, &(driConfigFileParseParams){ .driverName = "panfrost" });
 +   config.options = &cache;
 +   config.options_info = &info;
 +   struct pipe_screen *screen = panfrost_drm_screen_create(fd, &config);
++   fprintf(stderr, "RODIN OSMESA: panfrost screen on fd %d: %s\n", fd, screen ? "made" : "failed: softpipe");
 +   return screen ? debug_screen_wrap(screen) : NULL;
 +}
 +#endif
@@ -91,7 +99,7 @@ diff -ruN '--exclude=.git' mesa-osm/src/gallium/targets/osmesa/osmesa_target.c m
  
  struct pipe_screen *
  osmesa_create_screen(void);
-@@ -37,6 +68,12 @@
+@@ -37,6 +76,12 @@
     struct sw_winsys *winsys;
     struct pipe_screen *screen;
  

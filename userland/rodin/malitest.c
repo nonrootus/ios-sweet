@@ -5,12 +5,15 @@
  *
  * Built as /sweet/lib/libSweetRendererLoader.dylib on a renderer RAM disk (tools/build-rodin-malitest.sh):
  * the GPU root's backboardd wrapper loads it into backboardd (root) when the kernel was booted with
- * sweetcagpu=1. It runs once, in backboardd only, and writes its lines to /dev/console (the kernel's log).
+ * sweetcagpu=1. It runs once, in backboardd only, on a thread of its own that waits (up to 3 minutes) for the
+ * service (the kernel brings the GPU up ~30 s after boot, backboardd starts earlier), and writes its
+ * lines to /dev/console (the kernel's log).
  * The structures are panthor_drm.h's and drm.h's (MIT, Collabora and others), written out.
  */
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -85,11 +88,19 @@ req(uint32_t nr, void *data, size_t size)
 static void
 malitest(void)
 {
-	io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RodinMaliGPU"));
+	io_service_t s = 0;
+	int waited = 0;
+	for (; waited < 180 && !s; waited++) {
+		s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RodinMaliGPU"));
+		if (!s) {
+			sleep(1);
+		}
+	}
 	if (!s) {
-		say("RODIN MALITEST: no RodinMaliGPU service");
+		say("RODIN MALITEST: no RodinMaliGPU service after %d s", waited);
 		return;
 	}
+	say("RODIN MALITEST: RodinMaliGPU found after %d s", waited);
 	kern_return_t kr = IOServiceOpen(s, mach_task_self(), 0, &gpu);
 	IOObjectRelease(s);
 	if (kr) {
@@ -178,6 +189,17 @@ malitest(void)
 	IOServiceClose(gpu);
 }
 
+static void *
+malitest_thread(void *arg)
+{
+	(void)arg;
+	malitest();
+	if (console >= 0) {
+		close(console);
+	}
+	return NULL;
+}
+
 __attribute__((constructor)) static void
 rodin_malitest(void)
 {
@@ -185,9 +207,9 @@ rodin_malitest(void)
 		return;
 	}
 	console = open("/dev/console", O_WRONLY);
-	say("RODIN MALITEST: in %s (pid %d, uid %d)", getprogname(), getpid(), getuid());
-	malitest();
-	if (console >= 0) {
-		close(console);
+	say("RODIN MALITEST: in %s (pid %d, uid %d): waiting for the GPU on a thread", getprogname(), getpid(), getuid());
+	pthread_t t;
+	if (pthread_create(&t, NULL, malitest_thread, NULL) == 0) {
+		pthread_detach(t);
 	}
 }

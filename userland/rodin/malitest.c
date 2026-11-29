@@ -71,8 +71,11 @@ say(const char *fmt, ...)
 		n = sizeof(line) - 2;
 	}
 	line[n++] = '\n';
-	if (console >= 0) {
-		(void)write(console, line, n);
+	/* stderr: backboardd's goes to the console (the root's launchd plist); /dev/console as opened in the
+	 * constructor may be closed by backboardd by the time the thread writes */
+	(void)write(2, line, n);
+	if (console >= 0 && write(console, line, n) < 0) {
+		console = -1;
 	}
 }
 

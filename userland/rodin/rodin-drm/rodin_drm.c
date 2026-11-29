@@ -299,6 +299,14 @@ int drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points, 
 int drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points, uint32_t count) { return syncobj_array(fd, DRM_IOCTL_SYNCOBJ_QUERY, handles, points, count); }
 
 int
+drmSyncobjQuery2(int fd, uint32_t *handles, uint64_t *points, uint32_t count, uint32_t flags)
+{
+	struct drm_syncobj_timeline_array a = { .handles = (uintptr_t)handles, .points = (uintptr_t)points,
+		                                    .count_handles = count, .flags = flags };
+	return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_QUERY, &a);
+}
+
+int
 drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout, unsigned flags, uint32_t *first)
 {
 	struct drm_syncobj_wait w = { .handles = (uintptr_t)handles, .timeout_nsec = timeout, .count_handles = count,

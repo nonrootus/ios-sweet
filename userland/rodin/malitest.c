@@ -137,6 +137,13 @@ malitest(void)
 	if (kr || kr3 || !vc.id) {
 		return;
 	}
+	/* the GPU's USER page: LATEST_FLUSH_ID at 0, passed with each job so its cache flush is not skipped */
+	mach_vm_address_t user = 0;
+	mach_vm_size_t user_len = 0;
+	kr = IOConnectMapMemory64(gpu, 0xffff0001u, mach_task_self(), &user, &user_len, kIOMapAnywhere);
+	volatile uint32_t *flush_id = kr ? NULL : (volatile uint32_t *)user;
+	say("RODIN MALITEST: USER page map 0x%x at 0x%llx + 0x%llx: LATEST_FLUSH_ID 0x%x", kr, user, user_len,
+	    flush_id ? *flush_id : 0);
 	const uint64_t va = 0x10000000;
 	struct vm_bind_op op = { 0 << 28, bc.handle, 0, va, 0x10000, { 0, 0, 0 } };
 	struct vm_bind vb = { vc.id, 0, { sizeof(op), 1, (uint64_t)(uintptr_t)&op } };
@@ -163,7 +170,7 @@ malitest(void)
 		return;
 	}
 	struct sync_op so = { 0x80000000u, sc.handle, 0 };
-	struct queue_submit qs = { 0, 5 * 8, va, 0, 0, { sizeof(so), 1, (uint64_t)(uintptr_t)&so } };
+	struct queue_submit qs = { 0, 5 * 8, va, flush_id ? *flush_id : 0, 0, { sizeof(so), 1, (uint64_t)(uintptr_t)&so } };
 	struct group_submit gs = { gc.group_handle, 0, { sizeof(qs), 1, (uint64_t)(uintptr_t)&qs } };
 	kr = req(0x49, &gs, sizeof(gs));
 	uint32_t h = sc.handle;
@@ -177,14 +184,18 @@ malitest(void)
 	/* a second job on the same queue: the ring wraps around jobs, sequence numbers advance */
 	target[0] = 0;
 	stream[1] = 0x0badbeefULL | 2ULL << 48 | 2ULL << 56;
+	qs.latest_flush = flush_id ? *flush_id : 0;
 	kr = req(0x49, &gs, sizeof(gs));
 	kr2 = req(0xc3, &sw, sizeof(sw));
-	say("RODIN MALITEST: second job: submit 0x%x wait 0x%x target %08x (%s)", kr, kr2, target[0],
-	    target[0] == 0x0badbeefu ? "DONE" : "not seen");
+	say("RODIN MALITEST: second job (flush id 0x%x): submit 0x%x wait 0x%x target %08x (%s)", qs.latest_flush, kr, kr2,
+	    target[0], target[0] == 0x0badbeefu ? "DONE" : "not seen");
 	struct group_destroy gd = { gc.group_handle, 0 };
 	struct gem_close cl = { bc.handle, 0 };
 	struct vm_destroy vd = { vc.id, 0 };
 	kr = req(0x48, &gd, sizeof(gd));
+	if (flush_id) {
+		(void)IOConnectUnmapMemory64(gpu, 0xffff0001u, mach_task_self(), user);
+	}
 	(void)IOConnectUnmapMemory64(gpu, bc.handle, mach_task_self(), cpu);
 	kr2 = req(0x09, &cl, sizeof(cl));
 	kr3 = req(0x42, &vd, sizeof(vd));

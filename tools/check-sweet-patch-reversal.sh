@@ -98,7 +98,8 @@ git -C "$surface_check" apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0
 git -C "$surface_check" apply --reverse --check --include="$memory_file" "$GITHUB_WORKSPACE/xnu/patches/0132-sweet-hfi-normal-nc-memory.patch"
 
 # 0198: the complete Mesa and EAGL replacement fits in the renderer RAM disk.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0198-sweet-mesa-renderer-overlay.patch"
+# 0331 changed 0198's limit (its only line).
+git -C dxb/xnu apply --reverse --check --exclude=bsd/kern/bsd_init.c "$GITHUB_WORKSPACE/xnu/patches/0198-sweet-mesa-renderer-overlay.patch"
 # 0199: the dark-mode preference set aside once (SpringBoard crashed in CoreImage GL).
 git -C dxb/xnu apply --reverse --check --exclude=bsd/kern/bsd_init.c "$GITHUB_WORKSPACE/xnu/patches/0199-sweet-dark-mode-preference-aside.patch"
 # 0200: SpringBoard starts with the renderer loader (CoreImage on the CPU).
@@ -268,3 +269,5 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0330 (rodin): RodinMaliGPU: panthor's DRM interface as an IOKit user client (BOs, VMs, groups, submit, sync objects).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0330-rodin-mali-panthor-uapi.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: RodinMaliGPU up' > /dev/null
+# 0331 (rodin): renderer RAM disk up to 64 MiB (Mesa 26.2.8 with panfrost is ~25 MiB).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0331-rodin-renderer-disk-64m.patch"

@@ -1,0 +1,13 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 2ae1312..7f20754 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -509,7 +509,7 @@ sweet_mount_renderer_disk(void)
+ 	}
+ 	const boot_args *args = PE_state.bootArgs;
+ 	if (args == NULL || disk[0] < args->physBase || disk[0] >= args->topOfKernelData ||
+-	    disk[1] < (1u << 20) || disk[1] > (24u << 20) ||
++	    disk[1] < (1u << 20) || disk[1] > (64u << 20) ||   /* rodin: Mesa 26 with panfrost is ~25 MiB */
+ 	    ((disk[0] | disk[1]) & PAGE_MASK) != 0 || disk[1] > args->topOfKernelData - disk[0] ||
+ 	    firmware[0] >= disk[0] || firmware[1] != disk[0] - firmware[0]) {
+ 		printf("SWEET CA: invalid renderer RAM disk range\n");

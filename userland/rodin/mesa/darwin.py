@@ -124,7 +124,8 @@ edit('src/gallium/targets/osmesa/meson.build', '''    dep_ws2_32, dep_thread, de
 edit('src/gallium/targets/osmesa/meson.build', '''osmesa_link_args = []
 ''', '''osmesa_link_args = []
 if host_machine.system() == 'darwin'
-  osmesa_link_args += ['-framework', 'IOKit', '-framework', 'CoreFoundation']
+  # ld64 has no --gc-sections (Mesa's ld_args_gc_sections stays empty here): dead-strip instead
+  osmesa_link_args += ['-framework', 'IOKit', '-framework', 'CoreFoundation', '-Wl,-dead_strip']
 endif
 ''')
 print('darwin ok')

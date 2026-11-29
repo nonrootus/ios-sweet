@@ -258,5 +258,9 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c "$GITHUB_WORKSPACE/xnu/patches/0327-rodin-gpu-gpueb.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN GPU: IPI %u reply: %08x' > /dev/null
 # 0328 (rodin): Mali CSF bring-up (rodingpu=4..7): reset, MFG1 power reset, ACE-Lite, L2 hash, L2 on, firmware + AS0, MCU boot, GLB ping.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0328-rodin-mali-csf-boot.patch"
+# 0329 changed 0328's rodin_input.c.
+git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c "$GITHUB_WORKSPACE/xnu/patches/0328-rodin-mali-csf-boot.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI: GLB_VERSION 0x%08x' > /dev/null
+# 0329 (rodin): Mali step 8: a command stream group on AS1 with one queue, a first job storing two words.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0329-rodin-mali-first-job.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI: job %s after %u us' > /dev/null

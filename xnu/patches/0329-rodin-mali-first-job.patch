@@ -1,0 +1,250 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index e2d986e..df0e697 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -3074,6 +3074,21 @@ rodin_gpu_mali_ids(void)
+ 	                                                 * outer impl-def, outer WA, non-cacheable, shared */
+ #define MALI_TRANSCFG           (6ULL | 2ULL << 24 | 2ULL << 28 | 1ULL << 30)   /* AArch64 4K, PTW WB,
+ 	                                                 * outer shareable (coherent), read-allocate */
++#define M_AS1                   0x2440
++#define M_DOORBELL1             0x90000                 /* the first user doorbell */
++/*
++ * Step 8's pages: in our memory from +1 MiB, at GPU VA 0x05000000 in AS0 and AS1 (the same tables), within
++ * the MCU's 28-bit reach (the Pixel 8a port found addresses above it cut). Attributes as kbase: the
++ * queue's user input page shared + RO, its output page shared + RW (mcu_shared_reg.c userio), suspend
++ * buffers RW default; ring and target non-cacheable (the CS front end and the store see memory).
++ */
++#define MALI_OURS_OFF           0x100000u
++#define MALI_OURS_VA            0x05000000u
++#define OURS_RING               0x00000u
++#define OURS_TARGET             0x10000u
++#define OURS_USERIO             0x20000u
++#define OURS_SUSPEND            0x30000u
++#define OURS_PMODE              0x40000u
+ 
+ struct rodin_mali_sec {
+ 	uint32_t flags, va, va_end, data, data_end, off;        /* off: in our memory */
+@@ -3086,6 +3101,7 @@ static struct {
+ 	uint32_t nsec;
+ 	vm_offset_t va;                 /* our memory (2 MiB, contiguous): sections, then page tables */
+ 	uint64_t pa;
++	uint64_t l0;                    /* the page tables' root */
+ 	uint32_t used, tables_at;
+ 	int shared;                     /* index of the shared section */
+ } rm;
+@@ -3174,7 +3190,7 @@ rodin_mali_fw_parse(void)
+ 		o += sz;
+ 	}
+ 	rm.tables_at = (off + 0xfff) & ~0xfffu;
+-	if (rm.shared < 0 || rm.sec[rm.shared].va != MALI_SHARED_VA || rm.tables_at + 16 * 0x1000 > MALI_MEM_SIZE) {
++	if (rm.shared < 0 || rm.sec[rm.shared].va != MALI_SHARED_VA || rm.tables_at + 16 * 0x1000 > MALI_OURS_OFF) {
+ 		printf("RODIN MALI: no shared section at 0x%08x, or %u bytes too many\n", MALI_SHARED_VA, off);
+ 		return EINVAL;
+ 	}
+@@ -3184,7 +3200,7 @@ rodin_mali_fw_parse(void)
+ static uint64_t *
+ rodin_mali_table(uint64_t *pa)
+ {
+-	if (rm.used + 0x1000 > MALI_MEM_SIZE) {
++	if (rm.used + 0x1000 > MALI_OURS_OFF) {
+ 		return NULL;
+ 	}
+ 	uint64_t *t = (uint64_t *)(rm.va + rm.used);
+@@ -3251,8 +3267,29 @@ rodin_mali_load(void)
+ 		printf("RODIN MALI: mapped 0x%08x-0x%08x at PA 0x%llx, ATE attrs 0x%llx\n", s->va, s->va_end,
+ 		    rm.pa + s->off, a | 3);
+ 	}
++	static const struct {
++		uint32_t off, len;
++		uint64_t attrs;
++	} ours[] = {
++		{ OURS_RING, 0x1000, 5ULL << 2 | 1ULL << 6 },
++		{ OURS_TARGET, 0x1000, 5ULL << 2 | 1ULL << 6 },
++		{ OURS_USERIO, 0x1000, 6ULL << 2 | 2ULL << 8 | 3ULL << 6 },
++		{ OURS_USERIO + 0x1000, 0x1000, 6ULL << 2 | 2ULL << 8 | 1ULL << 6 },
++		{ OURS_SUSPEND, 0x8000, 0ULL << 2 | 1ULL << 6 },
++		{ OURS_PMODE, 0x8000, 0ULL << 2 | 1ULL << 6 },
++	};
++	for (uint32_t k = 0; k < sizeof(ours) / sizeof(ours[0]); k++) {
++		for (uint32_t p = 0; p < ours[k].len; p += 0x1000) {
++			if (rodin_mali_map(l0, MALI_OURS_VA + ours[k].off + p, rm.pa + MALI_OURS_OFF + ours[k].off + p,
++			    ours[k].attrs | 1ULL << 10 | 1ULL << 54)) {
++				printf("RODIN MALI: out of page-table memory\n");
++				return 0;
++			}
++		}
++	}
+ 	flush_dcache64((addr64_t)rm.pa, MALI_MEM_SIZE, TRUE);
+ 	printf("RODIN MALI: %u page-table pages, L0 at 0x%llx\n", (rm.used - rm.tables_at) / 0x1000, l0pa);
++	rm.l0 = l0pa;
+ 	return l0pa;
+ }
+ 
+@@ -3298,6 +3335,154 @@ rodin_mali_stop(void)
+ 	printf("RODIN MALI: MCU stopped (status %u), GPU reset\n", st);
+ }
+ 
++static inline void
++mali_to_gpu(const volatile void *p, uint32_t len)
++{
++	clean_dcache64((addr64_t)(rm.pa + ((vm_offset_t)p - rm.va)), len, TRUE);
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static inline void
++mali_from_gpu(const volatile void *p, uint32_t len)
++{
++	flush_dcache64((addr64_t)(rm.pa + ((vm_offset_t)p - rm.va)), len, TRUE);
++}
++
++/*
++ * Step 8: a command stream group (slot 0, AS1, the same tables) with one queue (CS 0, user doorbell 1), set
++ * up in kbase's order (scheduler program_cs / program_csg_slot: the CS's base, size, user pages, config,
++ * IRQ mask, idle-notification bits and START; its kernel doorbell bit in CSG_DB_REQ; the group's allowed
++ * endpoints, EP_REQ, config, suspend buffers, IRQ mask, EP_CFG toggle and START; its bit in GLB_DB_REQ and
++ * the kernel doorbell), then a job of five CS instructions (Mesa genxml v12: MOVE48 = 1, MOVE32 = 2,
++ * STORE_MULTIPLE = 21, WAIT = 3) storing two words into our page, then the group terminated.
++ */
++static int
++rodin_mali_job(vm_offset_t sh, uint32_t shlen, volatile uint32_t *gin, const volatile uint32_t *gout)
++{
++	const volatile uint32_t *gc = (const volatile uint32_t *)(sh + 0x1000);        /* group 0's control */
++	const volatile uint32_t *sc = (const volatile uint32_t *)(sh + 0x1000 + 0x40); /* its stream 0 */
++#define MALI_IN_SH(va) ((va) >= MALI_SHARED_VA && (va) + 0x100 <= MALI_SHARED_VA + shlen)
++	printf("RODIN MALI: step 8: stream 0: FEATURES 0x%08x INPUT_VA 0x%08x OUTPUT_VA 0x%08x; DOORBELL_FEATURES 0x%08x\n",
++	    sc[0], sc[1], sc[2], mali_rd(0xc0));
++	if (!MALI_IN_SH(gc[1]) || !MALI_IN_SH(gc[2]) || !MALI_IN_SH(sc[1]) || !MALI_IN_SH(sc[2])) {
++		printf("RODIN MALI: the group's or the stream's blocks are outside the shared section\n");
++		return EINVAL;
++	}
++	volatile uint32_t *csg_in = (volatile uint32_t *)(sh + (gc[1] - MALI_SHARED_VA));
++	const volatile uint32_t *csg_out = (const volatile uint32_t *)(sh + (gc[2] - MALI_SHARED_VA));
++	volatile uint32_t *cs_in = (volatile uint32_t *)(sh + (sc[1] - MALI_SHARED_VA));
++	const volatile uint32_t *cs_out = (const volatile uint32_t *)(sh + (sc[2] - MALI_SHARED_VA));
++	uint32_t v = 0;
++	/* AS1 */
++	mali_wr64(M_AS1 + 0x30, MALI_TRANSCFG);
++	mali_wr64(M_AS1 + 0x00, rm.l0);
++	mali_wr64(M_AS1 + 0x08, MALI_MEMATTR);
++	mali_wr(M_AS1 + 0x18, 1);
++	bool asok = rodin_conn_poll(MALI_PA + M_AS1 + 0x28, 1, 0, 1000, 100, &v);
++	printf("RODIN MALI: AS1 update %s (status 0x%x)\n", asok ? "done" : "STUCK", v);
++	if (!asok) {
++		return EIO;
++	}
++	vm_offset_t ours = rm.va + MALI_OURS_OFF;
++	volatile uint64_t *ring = (volatile uint64_t *)(ours + OURS_RING);
++	volatile uint32_t *target = (volatile uint32_t *)(ours + OURS_TARGET);
++	volatile uint32_t *uin = (volatile uint32_t *)(ours + OURS_USERIO);
++	const volatile uint32_t *uout = (const volatile uint32_t *)(ours + OURS_USERIO + 0x1000);
++	target[0] = 0x11111111u;
++	target[1] = 0x22222222u;
++	mali_to_gpu(target, 64);
++	uin[0] = uin[1] = uin[2] = uin[3] = 0;          /* CS_INSERT, CS_EXTRACT_INIT */
++	mali_to_gpu(uin, 64);
++	mali_from_gpu((const volatile void *)sh, shlen);
++	/* the queue */
++	cs_in[0x10 / 4] = MALI_OURS_VA + OURS_RING;     /* CS_BASE */
++	cs_in[0x14 / 4] = 0;
++	cs_in[0x18 / 4] = 0x1000;                       /* CS_SIZE */
++	cs_in[0x30 / 4] = MALI_OURS_VA + OURS_USERIO;   /* CS_USER_INPUT */
++	cs_in[0x34 / 4] = 0;
++	cs_in[0x38 / 4] = MALI_OURS_VA + OURS_USERIO + 0x1000;  /* CS_USER_OUTPUT */
++	cs_in[0x3c / 4] = 0;
++	cs_in[0x04 / 4] = 1u << 8 | 8;                  /* CS_CONFIG: user doorbell 1, priority 8 */
++	cs_in[0x0c / 4] = ~0u;                          /* CS_ACK_IRQ_MASK */
++	cs_in[0] = (cs_in[0] & ~0x1507u) | 0x1500u | 1u;        /* idle empty / sync wait / shared SB dec, START */
++	csg_in[0x08 / 4] = (csg_in[0x08 / 4] & ~1u) | ((csg_out[0x08 / 4] ^ 1u) & 1u);  /* CSG_DB_REQ bit 0 */
++	/* the group */
++	csg_in[0x20 / 4] = mali_rd(0x100);              /* CSG_ALLOW_COMPUTE = shaders present */
++	csg_in[0x24 / 4] = mali_rd(0x104);
++	csg_in[0x28 / 4] = mali_rd(0x100);              /* CSG_ALLOW_FRAGMENT */
++	csg_in[0x2c / 4] = mali_rd(0x104);
++	csg_in[0x30 / 4] = mali_rd(0x110);              /* CSG_ALLOW_OTHER = tiler present */
++	csg_in[0x34 / 4] = 8u | 8u << 8 | 1u << 16 | 8u << 28; /* EP_REQ: compute 8, fragment 8, tiler 1, prio 8 */
++	csg_in[0x38 / 4] = 0;
++	csg_in[0x40 / 4] = MALI_OURS_VA + OURS_SUSPEND; /* CSG_SUSPEND_BUF */
++	csg_in[0x44 / 4] = 0;
++	csg_in[0x48 / 4] = MALI_OURS_VA + OURS_PMODE;   /* CSG_PROTM_SUSPEND_BUF */
++	csg_in[0x4c / 4] = 0;
++	csg_in[0x50 / 4] = 1;                           /* CSG_CONFIG: AS 1 */
++	csg_in[0x04 / 4] = ~0u;                         /* CSG_ACK_IRQ_MASK */
++	uint32_t creq = (csg_in[0] & ~0x17u) | ((csg_out[0] ^ 0x10u) & 0x10u) | 1u;     /* EP_CFG toggle, START */
++	csg_in[0] = creq;
++	gin[0x08 / 4] = (gin[0x08 / 4] & ~1u) | ((gout[0x08 / 4] ^ 1u) & 1u);          /* GLB_DB_REQ bit 0 */
++	mali_to_gpu((const volatile void *)sh, shlen);
++	mali_wr(M_DOORBELL0, 1);
++	uint32_t us, cst = 0, sst = 0;
++	for (us = 0; us < 200000; us += 20) {
++		mali_from_gpu((const volatile void *)sh, shlen);
++		cst = csg_out[0];
++		sst = cs_out[0];
++		if ((cst & 7) == 1 && (sst & 7) == 1) {
++			break;
++		}
++		delay(20);
++	}
++	printf("RODIN MALI: group start after %u us: CSG_REQ 0x%08x ACK 0x%08x, EP current 0x%08x req 0x%08x; CS_REQ 0x%08x "
++	    "ACK 0x%08x, GLB_DB_ACK 0x%08x\n", us, creq, cst, csg_out[0x10 / 4], csg_out[0x14 / 4], cs_in[0], sst, gout[2]);
++	rodin_mali_state("group started?");
++	if ((cst & 7) != 1 || (sst & 7) != 1) {
++		return EIO;
++	}
++	/* the job */
++	const uint64_t tva = MALI_OURS_VA + OURS_TARGET;
++	ring[0] = tva | 0ULL << 48 | 1ULL << 56;                        /* MOVE48 d0, target */
++	ring[1] = 0xc0ffee01ULL | 2ULL << 48 | 2ULL << 56;              /* MOVE32 r2 */
++	ring[2] = 0x5eed0002ULL | 3ULL << 48 | 2ULL << 56;              /* MOVE32 r3 */
++	ring[3] = 0x3ULL << 16 | 0ULL << 40 | 2ULL << 48 | 21ULL << 56; /* STORE_MULTIPLE r2-r3 -> [d0] */
++	ring[4] = 0x1ULL << 16 | 3ULL << 56;                            /* WAIT scoreboard slot 0 */
++	mali_to_gpu(ring, 64);
++	uin[0] = 5 * 8;                                 /* CS_INSERT */
++	mali_to_gpu(uin, 64);
++	mali_wr(M_DOORBELL1, 1);
++	for (us = 0; us < 200000; us += 20) {
++		mali_from_gpu(target, 64);
++		if (target[0] == 0xc0ffee01u && target[1] == 0x5eed0002u) {
++			break;
++		}
++		delay(20);
++	}
++	mali_from_gpu(uout, 64);
++	mali_from_gpu((const volatile void *)sh, shlen);
++	bool ok = target[0] == 0xc0ffee01u && target[1] == 0x5eed0002u;
++	printf("RODIN MALI: job %s after %u us: target %08x %08x; CS_EXTRACT %u ACTIVE %u; CS_ACK 0x%08x CMD_PTR 0x%08x%08x "
++	    "WAIT 0x%08x BLOCKED 0x%08x FAULT 0x%08x FATAL 0x%08x INFO 0x%08x%08x\n", ok ? "DONE" : "not seen", us,
++	    target[0], target[1], uout[0], uout[2], cs_out[0], cs_out[0x44 / 4], cs_out[0x40 / 4], cs_out[0x48 / 4],
++	    cs_out[0x60 / 4], cs_out[0x80 / 4], cs_out[0x84 / 4], cs_out[0x8c / 4], cs_out[0x88 / 4]);
++	rodin_mali_state("after the job");
++	/* the group terminated */
++	csg_in[0] = (csg_in[0] & ~7u);
++	gin[0x08 / 4] = (gin[0x08 / 4] & ~1u) | ((gout[0x08 / 4] ^ 1u) & 1u);
++	mali_to_gpu((const volatile void *)sh, shlen);
++	mali_wr(M_DOORBELL0, 1);
++	for (us = 0; us < 100000; us += 20) {
++		mali_from_gpu((const volatile void *)sh, shlen);
++		if ((csg_out[0] & 7) == 0) {
++			break;
++		}
++		delay(20);
++	}
++	printf("RODIN MALI: group terminate after %u us: CSG_ACK 0x%08x\n", us, csg_out[0]);
++	return ok ? 0 : EIO;
++}
++
+ /* One boot of the MCU, from a soft reset on. Returns 0 when the global interface came up. */
+ static int
+ rodin_mali_try(uint32_t steps, bool active_sleep)
+@@ -3430,7 +3615,11 @@ rodin_mali_try(uint32_t steps, bool active_sleep)
+ 	printf("RODIN MALI: step 7: GLB_REQ 0x%08x -> GLB_ACK 0x%08x after %u us (%s), DB_ACK 0x%08x FATAL 0x%08x\n", req,
+ 	    ack, us, ((ack ^ req) & mask) ? "NO ACK" : "acknowledged", out[2], out[4]);
+ 	rodin_mali_state("after the request");
+-	return 0;
++	if (steps < 8 || ((ack ^ req) & mask)) {
++		return 0;
++	}
++	rodin_wait_ms(2500);                            /* the lines above reach the disk first */
++	return rodin_mali_job(sh, shlen, in, out);
+ }
+ 
+ static void

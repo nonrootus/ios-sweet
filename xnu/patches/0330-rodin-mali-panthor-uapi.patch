@@ -1,0 +1,1563 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index df0e697..e384fa0 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -3069,7 +3069,7 @@ rodin_gpu_mali_ids(void)
+ #define M_DOORBELL0             0x80000
+ #define MALI_FW_MAGIC           0xc3f13a6eu
+ #define MALI_SHARED_VA          0x04000000u
+-#define MALI_MEM_SIZE           (2u << 20)
++#define MALI_MEM_SIZE           (4u << 20)
+ #define MALI_MEMATTR            0x00084c8d888d8f88ULL   /* kbase CSF: impl-def, force cache, write-alloc,
+ 	                                                 * outer impl-def, outer WA, non-cacheable, shared */
+ #define MALI_TRANSCFG           (6ULL | 2ULL << 24 | 2ULL << 28 | 1ULL << 30)   /* AArch64 4K, PTW WB,
+@@ -3089,6 +3089,16 @@ rodin_gpu_mali_ids(void)
+ #define OURS_USERIO             0x20000u
+ #define OURS_SUSPEND            0x30000u
+ #define OURS_PMODE              0x40000u
++/*
++ * The CSG slots' MCU zone (for RodinMali.cpp): per slot, as kbase's csg_reg (mcu_shared_reg.c), the
++ * normal and protected suspend buffers (32 KiB each; group suspend size 0x6b80) and the user I/O pages
++ * of 8 queues (input then output, 8 KiB each). In our memory from +2 MiB, at MCU VA 0x05200000 + slot *
++ * 0x20000, in AS0 only (the firmware's).
++ */
++#define MALI_ZONE_OFF           0x200000u
++#define MALI_ZONE_VA            0x05200000u
++#define MALI_ZONE_SLOT          0x20000u
++#define MALI_ZONE_USERIO        0x10000u
+ 
+ struct rodin_mali_sec {
+ 	uint32_t flags, va, va_end, data, data_end, off;        /* off: in our memory */
+@@ -3287,6 +3297,24 @@ rodin_mali_load(void)
+ 			}
+ 		}
+ 	}
++	for (uint32_t slot = 0; slot < 8; slot++) {
++		for (uint32_t p = 0; p < MALI_ZONE_SLOT; p += 0x1000) {
++			uint64_t a;
++			if (p < MALI_ZONE_USERIO) {
++				a = 0ULL << 2 | 1ULL << 6;                              /* suspend buffers */
++			} else if (!((p >> 12) & 1)) {
++				a = 6ULL << 2 | 2ULL << 8 | 3ULL << 6;                  /* a queue's input page */
++			} else {
++				a = 6ULL << 2 | 2ULL << 8 | 1ULL << 6;                  /* its output page */
++			}
++			uint32_t off = MALI_ZONE_OFF + slot * MALI_ZONE_SLOT + p;
++			if (rodin_mali_map(l0, MALI_ZONE_VA + slot * MALI_ZONE_SLOT + p, rm.pa + off,
++			    a | 1ULL << 10 | 1ULL << 54)) {
++				printf("RODIN MALI: out of page-table memory\n");
++				return 0;
++			}
++		}
++	}
+ 	flush_dcache64((addr64_t)rm.pa, MALI_MEM_SIZE, TRUE);
+ 	printf("RODIN MALI: %u page-table pages, L0 at 0x%llx\n", (rm.used - rm.tables_at) / 0x1000, l0pa);
+ 	rm.l0 = l0pa;
+@@ -3622,6 +3650,74 @@ rodin_mali_try(uint32_t steps, bool active_sleep)
+ 	return rodin_mali_job(sh, shlen, in, out);
+ }
+ 
++/*
++ * For iokit/Kernel/arm/RodinMali.cpp: the running GPU (rodingpuserve=1) as the IOKit service sees it.
++ * Register offsets are from the Mali's base (0x13000000); the shared section is the firmware's interface
++ * (MCU VA 0x04000000); a slot's zone is MALI_ZONE_SLOT bytes at MCU VA MALI_ZONE_VA + slot * MALI_ZONE_SLOT.
++ */
++static bool rodin_mali_serving;
++extern void RodinMaliStart(void);
++bool rodin_mali_running(void);
++uint32_t rodin_mali_rd32(uint32_t off);
++void rodin_mali_wr32(uint32_t off, uint32_t v);
++vm_offset_t rodin_mali_shared(uint32_t *len, uint64_t *pa);
++vm_offset_t rodin_mali_zone(uint32_t slot, uint32_t *mcu_va, uint64_t *pa);
++void rodin_mali_cpu_to_gpu(uint64_t pa, uint32_t len);
++void rodin_mali_gpu_to_cpu(uint64_t pa, uint32_t len);
++
++bool
++rodin_mali_running(void)
++{
++	return rodin_mali_serving;
++}
++
++uint32_t
++rodin_mali_rd32(uint32_t off)
++{
++	return mali_rd(off);
++}
++
++void
++rodin_mali_wr32(uint32_t off, uint32_t v)
++{
++	mali_wr(off, v);
++}
++
++vm_offset_t
++rodin_mali_shared(uint32_t *len, uint64_t *pa)
++{
++	if (rm.shared < 0) {
++		return 0;
++	}
++	*len = rm.sec[rm.shared].va_end - rm.sec[rm.shared].va;
++	*pa = rm.pa + rm.sec[rm.shared].off;
++	return rm.va + rm.sec[rm.shared].off;
++}
++
++vm_offset_t
++rodin_mali_zone(uint32_t slot, uint32_t *mcu_va, uint64_t *pa)
++{
++	if (slot >= 8) {
++		return 0;
++	}
++	*mcu_va = MALI_ZONE_VA + slot * MALI_ZONE_SLOT;
++	*pa = rm.pa + MALI_ZONE_OFF + slot * MALI_ZONE_SLOT;
++	return rm.va + MALI_ZONE_OFF + slot * MALI_ZONE_SLOT;
++}
++
++void
++rodin_mali_cpu_to_gpu(uint64_t pa, uint32_t len)
++{
++	clean_dcache64((addr64_t)pa, len, TRUE);
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++void
++rodin_mali_gpu_to_cpu(uint64_t pa, uint32_t len)
++{
++	flush_dcache64((addr64_t)pa, len, TRUE);
++}
++
+ static void
+ rodin_mali_bringup(uint32_t steps)
+ {
+@@ -3646,8 +3742,15 @@ rodin_mali_bringup(uint32_t steps)
+ 		rodin_wait_ms(2500);
+ 		e = rodin_mali_try(steps, true);
+ 	}
+-	int keep = 0;
++	int keep = 0, serve = 0;
+ 	PE_parse_boot_argn("rodingpukeep", &keep, sizeof(keep));
++	PE_parse_boot_argn("rodingpuserve", &serve, sizeof(serve));
++	if (serve && !e && steps >= 7) {
++		rodin_mali_serving = true;
++		printf("RODIN MALI: left running for RodinMaliGPU (rodingpuserve=1)\n");
++		RodinMaliStart();
++		return;
++	}
+ 	if (keep && !e) {
+ 		printf("RODIN MALI: left running (rodingpukeep=1)\n");
+ 		return;
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+new file mode 100644
+index 0000000..56ecff6
+--- /dev/null
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -0,0 +1,1398 @@
++/*
++ * RodinMaliGPU: Linux panthor's DRM interface, as Mesa's panfrost speaks it (src/panfrost/lib/kmod
++ * panthor_kmod.c), served by an IOKit user client on the Poco X7 Pro's Mali-G720 (CSF, arch 12.8).
++ *
++ * The GPU is brought up by bsd/dev/rodin_input.c (GPUEB power, the phone's own CSF firmware on the MCU,
++ * AS0, the global interface; rodingpu=7 rodingpuserve=1) and left running; this file adds what programs
++ * need: buffers (BOs), GPU address spaces (VMs: page tables of ours on hardware AS 1..7), command stream
++ * groups (one per CSG slot, programmed and started at creation, in kbase's program_csg_slot order),
++ * job submission (the kernel's ring of each queue calls the program's stream, then increments the
++ * queue's sequence number in memory: the shape of panthor's job ring), sync objects signalled when a
++ * job's sequence number is reached (a thread looks every millisecond: no interrupt yet), tiler heaps
++ * (their initial chunks), and the device queries.
++ *
++ * A request is a call of the user client whose selector is the DRM request number (the low byte of the
++ * ioctl code: 0x40 + DRM_PANTHOR_*, 0x09 GEM_CLOSE, 0xbf.. sync objects); its structure goes in and comes
++ * back. Arrays and query results the structures point to are copied from and to the caller's memory.
++ * A BO's memory is the client memory of the type that is its handle (BO_MMAP_OFFSET answers handle <<
++ * 12); type kUserMMIO is the GPU's USER page (LATEST_FLUSH_ID). Sync object timeouts arrive relative
++ * (nanoseconds from now): the userland side converts DRM's absolute CLOCK_MONOTONIC ones.
++ *
++ * The structures are those of include/uapi/drm/panthor_drm.h and drm.h (MIT, Collabora and others) as
++ * Mesa 26.2.8 carries them, written out here. Hardware facts as in rodin_input.c (Arm kbase r49p1 read
++ * as reference).
++ */
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <libkern/libkern.h>
++#include <sys/systm.h>
++#include <mach/mach_time.h>
++#include <mach/mach_types.h>
++extern "C" {
++#include <arm/caches_internal.h>
++#include <pexpert/pexpert.h>
++bool rodin_mali_running(void);
++uint32_t rodin_mali_rd32(uint32_t off);
++void rodin_mali_wr32(uint32_t off, uint32_t v);
++vm_offset_t rodin_mali_shared(uint32_t *len, uint64_t *pa);
++vm_offset_t rodin_mali_zone(uint32_t slot, uint32_t *mcu_va, uint64_t *pa);
++void rodin_mali_cpu_to_gpu(uint64_t pa, uint32_t len);
++void rodin_mali_gpu_to_cpu(uint64_t pa, uint32_t len);
++kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
++void thread_deallocate(thread_t thread);
++}
++
++/* ---- the UAPI (panthor_drm.h, drm.h) ---- */
++enum : uint32_t {
++	kGemClose = 0x09,
++	kDevQuery = 0x40, kVmCreate, kVmDestroy, kVmBind, kVmGetState, kBoCreate, kBoMmapOffset,
++	kGroupCreate, kGroupDestroy, kGroupSubmit, kGroupGetState, kTilerHeapCreate, kTilerHeapDestroy,
++	kBoSetLabel, kSetUserMmioOffset, kBoSync, kBoQueryInfo,
++	kSyncobjCreate = 0xbf, kSyncobjDestroy = 0xc0, kSyncobjWait = 0xc3, kSyncobjReset = 0xc4,
++	kSyncobjSignal = 0xc5, kSyncobjTimelineWait = 0xca, kSyncobjQuery = 0xcb, kSyncobjTransfer = 0xcc,
++	kSyncobjTimelineSignal = 0xcd,
++	kUserMMIO = 0xffff0001u,
++};
++struct obj_array { uint32_t stride, count; uint64_t array; };
++struct sync_op { uint32_t flags, handle; uint64_t timeline_value; };
++struct gpu_info {
++	uint32_t gpu_id, gpu_rev, csf_id, l2_features, tiler_features, mem_features, mmu_features,
++	    thread_features, max_threads, thread_max_workgroup_size, thread_max_barrier_size,
++	    coherency_features, texture_features[4], as_present, selected_coherency;
++	uint64_t shader_present, l2_present, tiler_present;
++	uint32_t core_features, pad;
++	uint64_t gpu_features;
++};
++struct csif_info { uint32_t csg_slot_count, cs_slot_count, cs_reg_count, scoreboard_slot_count,
++	                   unpreserved_cs_reg_count, pad; };
++struct timestamp_info { uint64_t timestamp_frequency, current_timestamp, timestamp_offset;
++	                        uint32_t flags, duration_nsec; uint64_t cycle_count, cpu_sec, cpu_nsec; };
++struct dev_query { uint32_t type, size; uint64_t pointer; };
++struct vm_create { uint32_t flags, id; uint64_t user_va_range; };
++struct vm_destroy { uint32_t id, pad; };
++struct vm_bind_op { uint32_t flags, bo_handle; uint64_t bo_offset, va, size; obj_array syncs; };
++struct vm_bind { uint32_t vm_id, flags; obj_array ops; };
++struct vm_get_state { uint32_t vm_id, state; };
++struct bo_create { uint64_t size; uint32_t flags, exclusive_vm_id, handle, pad; };
++struct bo_mmap_offset { uint32_t handle, pad; uint64_t offset; };
++struct queue_create { uint8_t priority, pad[3]; uint32_t ringbuf_size; };
++struct group_create { obj_array queues; uint8_t max_compute_cores, max_fragment_cores, max_tiler_cores,
++	                      priority; uint32_t pad; uint64_t compute_core_mask, fragment_core_mask,
++	                      tiler_core_mask; uint32_t vm_id, group_handle; };
++struct group_destroy { uint32_t group_handle, pad; };
++struct queue_submit { uint32_t queue_index, stream_size; uint64_t stream_addr; uint32_t latest_flush,
++	                      pad; obj_array syncs; };
++struct group_submit { uint32_t group_handle, pad; obj_array queue_submits; };
++struct group_get_state { uint32_t group_handle, state, fatal_queues, pad; };
++struct tiler_heap_create { uint32_t vm_id, initial_chunk_count, chunk_size, max_chunks, target_in_flight,
++	                           handle; uint64_t tiler_heap_ctx_gpu_va, first_heap_chunk_gpu_va; };
++struct tiler_heap_destroy { uint32_t handle, pad; };
++struct bo_sync_op { uint32_t handle, type; uint64_t offset, size; };
++struct bo_sync { obj_array ops; };
++struct gem_close { uint32_t handle, pad; };
++struct syncobj_create { uint32_t handle, flags; };
++struct syncobj_destroy { uint32_t handle, pad; };
++struct syncobj_wait { uint64_t handles; int64_t timeout_nsec; uint32_t count_handles, flags,
++	                      first_signaled, pad; uint64_t deadline_nsec; };
++struct syncobj_timeline_wait { uint64_t handles, points; int64_t timeout_nsec; uint32_t count_handles,
++	                               flags, first_signaled, pad; uint64_t deadline_nsec; };
++struct syncobj_array { uint64_t handles; uint32_t count_handles, pad; };
++struct syncobj_timeline_array { uint64_t handles, points; uint32_t count_handles, flags; };
++struct syncobj_transfer { uint32_t src_handle, dst_handle; uint64_t src_point, dst_point; uint32_t flags,
++	                          pad; };
++static_assert(sizeof(gpu_info) == 0x70 && sizeof(group_create) == 0x38 && sizeof(queue_submit) == 0x28);
++static_assert(sizeof(vm_bind_op) == 0x30 && sizeof(tiler_heap_create) == 0x28 && sizeof(syncobj_wait) == 0x28);
++
++/* ---- the hardware ---- */
++enum : uint32_t {
++	kGpuIrqRaw = 0x020, kGpuIrqClear = 0x024, kGpuCommand = 0x030, kAs0 = 0x2400, kAsStride = 0x40,
++	kDoorbells = 0x80000, kUserPage = 0x10000, kMaxVms = 7, kMaxGroups = 8, kMaxQueues = 8,
++	kMaxHandles = 4096, kMaxSyncobjs = 1024, kMaxJobs = 64, kMaxSignals = 8,
++	kRegs = 128, kUnpreserved = 4,
++};
++static constexpr uint64_t kMemattr = 0x00084c8d888d8f88ULL;
++static constexpr uint64_t kTranscfg = 6ULL | 2ULL << 24 | 2ULL << 28 | 1ULL << 30;
++static constexpr uint64_t kPteAddr = 0x0000fffffffff000ULL;
++static constexpr uint64_t kVaTop = 1ULL << 48;
++static constexpr uint64_t kKernelVaSize = 4ULL << 30;   /* rings, sequence numbers, heaps: above the user range */
++static constexpr uint32_t kTablePool = 4u << 20;        /* 1024 page-table pages */
++
++class RodinMaliUserClient;
++
++struct RMBo {
++	IOBufferMemoryDescriptor *mem;
++	uint64_t size;
++	uint32_t flags;
++	RodinMaliUserClient *owner;
++};
++
++struct RMVm {
++	bool used;
++	RodinMaliUserClient *owner;
++	uint32_t as;                    /* 1..7 */
++	uint64_t l0_pa;
++	uint64_t user_range, kva_next;
++	uint32_t groups;
++};
++
++struct RMSync;
++struct RMJob {
++	uint64_t seqno;
++	uint32_t nsig;
++	struct { uint32_t handle; uint64_t value; } sig[kMaxSignals];
++};
++
++struct RMQueue {
++	RMBo ring;
++	uint64_t ring_va;
++	uint32_t ring_size;
++	uint64_t insert, submitted, completed;
++	uint32_t prio;
++	volatile uint32_t *uin;         /* the user I/O pages in the slot's MCU zone */
++	const volatile uint32_t *uout;
++	uint64_t uin_pa;
++	volatile uint32_t *cs_in;
++	const volatile uint32_t *cs_out;
++	RMJob jobs[kMaxJobs];
++	uint32_t job_head, job_count;
++};
++
++struct RMGroup {
++	bool used;
++	RodinMaliUserClient *owner;
++	uint32_t slot, vm_id, nq, state, fatal;
++	RMQueue q[kMaxQueues];
++	RMBo syncs;                     /* a 64-bit sequence number per queue (16 bytes each) */
++	uint64_t syncs_va;
++	volatile uint32_t *csg_in;
++	const volatile uint32_t *csg_out;
++};
++
++struct RMHeap {
++	bool used;
++	uint32_t vm_id;
++	RMBo ctx, chunks;
++};
++
++struct RMSync {
++	bool used;
++	uint64_t value;                 /* binary: 1 signalled; timeline: the point reached */
++};
++
++static IOLock *dev_lock;
++static IOBufferMemoryDescriptor *table_pool;
++static uint64_t table_pa;
++static uint8_t *table_va;
++static uint32_t table_used[kTablePool / 4096 / 32];
++static RMVm vms[kMaxVms + 1];       /* index = AS */
++static RMGroup groups[kMaxGroups];  /* index = CSG slot */
++static vm_offset_t sh_va;
++static uint64_t sh_pa;
++static uint32_t sh_len;
++
++static inline uint32_t rd(uint32_t off) { return rodin_mali_rd32(off); }
++static inline void wr(uint32_t off, uint32_t v) { rodin_mali_wr32(off, v); }
++static inline void wr64(uint32_t off, uint64_t v) { wr(off, (uint32_t)v); wr(off + 4, (uint32_t)(v >> 32)); }
++
++static bool
++poll(uint32_t off, uint32_t mask, uint32_t want, uint32_t us)
++{
++	for (uint32_t i = 0; i <= us; i += 10) {
++		if ((rd(off) & mask) == want) {
++			return true;
++		}
++		IODelay(10);
++	}
++	return false;
++}
++
++/* the shared section's blocks, by MCU VA */
++static inline volatile uint32_t *
++shp(uint32_t mcu_va)
++{
++	return (volatile uint32_t *)(sh_va + (mcu_va - 0x04000000u));
++}
++
++static inline void sh_to_gpu(void) { rodin_mali_cpu_to_gpu(sh_pa, sh_len); }
++static inline void sh_from_gpu(void) { rodin_mali_gpu_to_cpu(sh_pa, sh_len); }
++
++static volatile uint32_t *glb_in, *glb_out;
++
++/* ---- page tables (4 KiB pages from a contiguous pool) ---- */
++static uint64_t
++table_alloc(void)
++{
++	for (uint32_t w = 0; w < sizeof(table_used) / 4; w++) {
++		if (table_used[w] == ~0u) {
++			continue;
++		}
++		uint32_t b = __builtin_ctz(~table_used[w]);
++		table_used[w] |= 1u << b;
++		uint32_t i = w * 32 + b;
++		bzero(table_va + i * 4096u, 4096);
++		rodin_mali_cpu_to_gpu(table_pa + i * 4096u, 4096);
++		return table_pa + i * 4096u;
++	}
++	return 0;
++}
++
++static void
++table_free(uint64_t pa)
++{
++	uint32_t i = (uint32_t)((pa - table_pa) / 4096u);
++	table_used[i / 32] &= ~(1u << (i % 32));
++}
++
++static inline uint64_t *
++table_cpu(uint64_t pa)
++{
++	return (uint64_t *)(table_va + (pa - table_pa));
++}
++
++/* the leaf entry for va, tables made on the way when make */
++static uint64_t *
++pte(RMVm *vm, uint64_t va, bool make)
++{
++	uint64_t t = vm->l0_pa;
++	for (int level = 0; level < 3; level++) {
++		uint64_t *e = table_cpu(t) + ((va >> (39 - 9 * level)) & 511);
++		if (!(*e & 1)) {
++			if (!make) {
++				return NULL;
++			}
++			uint64_t n = table_alloc();
++			if (!n) {
++				return NULL;
++			}
++			*e = n | 3;
++			rodin_mali_cpu_to_gpu(t + ((va >> (39 - 9 * level)) & 511) * 8, 8);
++		}
++		t = *e & kPteAddr;
++	}
++	return table_cpu(t) + ((va >> 12) & 511);
++}
++
++static void
++table_tree_free(uint64_t t, int level)
++{
++	if (level < 3) {
++		uint64_t *e = table_cpu(t);
++		for (int i = 0; i < 512; i++) {
++			if (e[i] & 1) {
++				table_tree_free(e[i] & kPteAddr, level + 1);
++			}
++		}
++	}
++	table_free(t);
++}
++
++/* After page-table changes of an address space in use: lock the range, flush the caches, unlock. */
++static void
++mmu_flush(uint32_t as, uint64_t va, uint64_t size)
++{
++	uint32_t base = kAs0 + as * kAsStride;
++	uint32_t lg = 15;
++	while (lg < 48 && ((va >> lg) != ((va + size - 1) >> lg))) {
++		lg++;
++	}
++	uint64_t lock = (va & ~((1ULL << lg) - 1)) | (lg - 1);
++	(void)poll(base + 0x28, 1, 0, 10000);
++	wr64(base + 0x10, lock);
++	wr(base + 0x18, 2);                             /* LOCK */
++	(void)poll(base + 0x28, 1, 0, 10000);
++	wr(kGpuIrqClear, 1u << 17);
++	wr(kGpuCommand, 0x04 | 0x233u << 8);            /* FLUSH_CACHES: L2 + LSC clean/invalidate, others */
++	(void)poll(kGpuIrqRaw, 1u << 17, 1u << 17, 10000);
++	wr(kGpuIrqClear, 1u << 17);
++	wr(base + 0x18, 3);                             /* UNLOCK */
++	(void)poll(base + 0x28, 1, 0, 10000);
++}
++
++static int
++vm_map(RMVm *vm, uint64_t va, RMBo *bo, uint64_t off, uint64_t size, uint32_t flags)
++{
++	uint64_t attrs = 1ULL << 10 | 3;
++	attrs |= (flags & 1) ? 3ULL << 6 : 1ULL << 6;               /* READONLY */
++	if (flags & 2) {
++		attrs |= 1ULL << 54;                            /* NOEXEC */
++	}
++	attrs |= (flags & 4) ? 5ULL << 2 : (6ULL << 2 | 2ULL << 8); /* UNCACHED, else coherent (ACE-Lite) */
++	for (uint64_t p = 0; p < size; p += 4096) {
++		IOByteCount len = 0;
++		addr64_t pa = bo->mem->getPhysicalSegment(off + p, &len, kIOMemoryMapperNone);
++		uint64_t *e = pte(vm, va + p, true);
++		if (!pa || !e) {
++			return ENOMEM;
++		}
++		*e = (pa & kPteAddr) | attrs;
++		if (((uintptr_t)(e + 1) & 63) == 0 || p + 4096 >= size) {
++			rodin_mali_cpu_to_gpu(table_pa + ((uint8_t *)e - table_va), 8);
++		}
++	}
++	mmu_flush(vm->as, va, size);
++	return 0;
++}
++
++static void
++vm_unmap(RMVm *vm, uint64_t va, uint64_t size)
++{
++	for (uint64_t p = 0; p < size; p += 4096) {
++		uint64_t *e = pte(vm, va + p, false);
++		if (e) {
++			*e = 0;
++			rodin_mali_cpu_to_gpu(table_pa + ((uint8_t *)e - table_va), 8);
++		}
++	}
++	mmu_flush(vm->as, va, size);
++}
++
++static bool
++bo_alloc(RMBo *bo, uint64_t size, RodinMaliUserClient *owner)
++{
++	size = (size + 0x3fff) & ~0x3fffULL;
++	bo->mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, size, 16384);
++	if (!bo->mem) {
++		return false;
++	}
++	if (bo->mem->prepare() != kIOReturnSuccess) {
++		OSSafeReleaseNULL(bo->mem);
++		return false;
++	}
++	bzero(bo->mem->getBytesNoCopy(), size);
++	bo->size = size;
++	bo->owner = owner;
++	return true;
++}
++
++static void
++bo_release(RMBo *bo)
++{
++	if (bo->mem) {
++		bo->mem->complete();
++	}
++	OSSafeReleaseNULL(bo->mem);
++	bo->size = 0;
++}
++
++static inline uint64_t
++bo_pa(RMBo *bo, uint64_t off)
++{
++	IOByteCount len = 0;
++	return bo->mem->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
++}
++
++/* kernel memory of a VM: a fresh BO mapped above the user range */
++static int
++vm_kernel_bo(RMVm *vm, RMBo *bo, uint64_t size, uint32_t flags, uint64_t *va)
++{
++	if (!bo_alloc(bo, size, vm->owner)) {
++		return ENOMEM;
++	}
++	*va = vm->kva_next;
++	vm->kva_next += bo->size + 0x10000;             /* a guard gap */
++	int e = vm_map(vm, *va, bo, 0, bo->size, flags);
++	if (e) {
++		bo_release(bo);
++	}
++	return e;
++}
++
++/* ---- the user client ---- */
++class RodinMaliUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(RodinMaliUserClient);
++	RMBo *bos;                      /* by handle */
++	RMSync *syncs;
++	RMHeap heaps[16];
++	friend void rodin_mali_complete(void);
++	friend struct RMGroupOps;
++public:
++	IOReturn devQuery(dev_query *q);
++	IOReturn vmCreate(vm_create *r);
++	IOReturn vmDestroy(uint32_t id);
++	IOReturn vmBind(vm_bind *r);
++	IOReturn boCreate(bo_create *r);
++	IOReturn gemClose(uint32_t handle);
++	IOReturn groupCreate(group_create *r);
++	IOReturn groupDestroy(uint32_t handle);
++	IOReturn groupSubmit(group_submit *r);
++	IOReturn heapCreate(tiler_heap_create *r);
++	IOReturn heapDestroy(uint32_t handle);
++	IOReturn syncWait(const uint32_t *h, const uint64_t *points, uint32_t n, bool all, int64_t timeout_ns,
++	    uint32_t *first);
++	RMSync *sync(uint32_t h) { return (h && h < kMaxSyncobjs && syncs[h].used) ? &syncs[h] : NULL; }
++	RMBo *bo(uint32_t h) { return (h && h < kMaxHandles && bos[h].mem) ? &bos[h] : NULL; }
++	virtual bool initWithTask(task_t task, void *sid, UInt32 type, OSDictionary *props) APPLE_KEXT_OVERRIDE;
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose() APPLE_KEXT_OVERRIDE;
++	virtual void free() APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++	APPLE_KEXT_OVERRIDE;
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(RodinMaliUserClient, IOUserClient);
++
++bool
++RodinMaliUserClient::initWithTask(task_t task, void *sid, UInt32 type, OSDictionary *props)
++{
++	/* the GPU is any root process's (development: rodingpuopen=1 lets every process in) */
++	int open = 0;
++	PE_parse_boot_argn("rodingpuopen", &open, sizeof(open));
++	if (!open && clientHasPrivilege(task, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
++		return false;
++	}
++	return IOUserClient::initWithTask(task, sid, type, props);
++}
++
++bool
++RodinMaliUserClient::start(IOService *provider)
++{
++	if (!rodin_mali_running() || !IOUserClient::start(provider)) {
++		return false;
++	}
++	bos = (RMBo *)IOMallocZero(kMaxHandles * sizeof(RMBo));
++	syncs = (RMSync *)IOMallocZero(kMaxSyncobjs * sizeof(RMSync));
++	return bos && syncs;
++}
++
++IOReturn
++RodinMaliUserClient::clientClose()
++{
++	IOLockLock(dev_lock);
++	for (uint32_t s = 0; s < kMaxGroups; s++) {
++		if (groups[s].used && groups[s].owner == this) {
++			IOLockUnlock(dev_lock);
++			(void)groupDestroy(s + 1);
++			IOLockLock(dev_lock);
++		}
++	}
++	for (uint32_t i = 0; i < 16; i++) {
++		if (heaps[i].used) {
++			bo_release(&heaps[i].ctx);
++			bo_release(&heaps[i].chunks);
++			heaps[i].used = false;
++		}
++	}
++	for (uint32_t a = 1; a <= kMaxVms; a++) {
++		if (vms[a].used && vms[a].owner == this) {
++			IOLockUnlock(dev_lock);
++			(void)vmDestroy(a);
++			IOLockLock(dev_lock);
++		}
++	}
++	IOLockUnlock(dev_lock);
++	if (!isInactive()) {
++		terminate();
++	}
++	return kIOReturnSuccess;
++}
++
++void
++RodinMaliUserClient::free()
++{
++	if (bos) {
++		for (uint32_t h = 0; h < kMaxHandles; h++) {
++			bo_release(&bos[h]);
++		}
++		IOFree(bos, kMaxHandles * sizeof(RMBo));
++	}
++	if (syncs) {
++		IOFree(syncs, kMaxSyncobjs * sizeof(RMSync));
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++RodinMaliUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	if (type == kUserMMIO) {
++		*memory = IOMemoryDescriptor::withPhysicalAddress(0x13000000ULL + kUserPage, 4096, kIODirectionIn);
++		*options = kIOMapReadOnly | kIOMapInhibitCache;
++		return *memory ? kIOReturnSuccess : kIOReturnNoMemory;
++	}
++	IOLockLock(dev_lock);
++	RMBo *b = bo(type);
++	if (b) {
++		b->mem->retain();
++		*memory = b->mem;
++		*options = 0;
++	}
++	IOLockUnlock(dev_lock);
++	return b ? kIOReturnSuccess : kIOReturnBadArgument;
++}
++
++IOReturn
++RodinMaliUserClient::devQuery(dev_query *q)
++{
++	union {
++		gpu_info g;
++		csif_info c;
++		timestamp_info t;
++		uint8_t prio[4];
++		uint64_t mmu;
++	} u;
++	bzero(&u, sizeof(u));
++	uint32_t size;
++	switch (q->type) {
++	case 0: {
++		gpu_info &g = u.g;
++		size = sizeof(g);
++		g.gpu_id = rd(0x000);
++		g.gpu_rev = rd(0x280);
++		g.csf_id = rd(0x01c);
++		g.l2_features = rd(0x004);
++		g.tiler_features = rd(0x00c);
++		g.mem_features = rd(0x010);
++		g.mmu_features = rd(0x014);
++		g.thread_features = rd(0x0ac);
++		g.max_threads = rd(0x0a0);
++		g.thread_max_workgroup_size = rd(0x0a4);
++		g.thread_max_barrier_size = rd(0x0a8);
++		g.coherency_features = rd(0x300);
++		for (int i = 0; i < 4; i++) {
++			g.texture_features[i] = rd(0x0b0 + 4 * i);
++		}
++		g.as_present = rd(0x018);
++		g.selected_coherency = 0;               /* ACE-Lite */
++		g.shader_present = rd(0x100) | (uint64_t)rd(0x104) << 32;
++		g.l2_present = rd(0x120) | (uint64_t)rd(0x124) << 32;
++		g.tiler_present = rd(0x110) | (uint64_t)rd(0x114) << 32;
++		g.core_features = rd(0x008);
++		g.gpu_features = rd(0x060) | (uint64_t)rd(0x064) << 32;
++		break;
++	}
++	case 1: {
++		const volatile uint32_t *gc = (const volatile uint32_t *)(sh_va + 0x1000);
++		const volatile uint32_t *sc = (const volatile uint32_t *)(sh_va + 0x1000 + 0x40);
++		u.c.csg_slot_count = ((const volatile uint32_t *)sh_va)[4];
++		u.c.cs_slot_count = gc[5];
++		u.c.cs_reg_count = (sc[0] & 0xff) + 1;
++		u.c.scoreboard_slot_count = (sc[0] >> 8) & 0xff;
++		u.c.unpreserved_cs_reg_count = kUnpreserved;
++		size = sizeof(u.c);
++		break;
++	}
++	case 2: {
++		u.t.timestamp_frequency = 13000000;     /* the system counter */
++		u.t.current_timestamp = rd(0x098) | (uint64_t)rd(0x09c) << 32;
++		u.t.timestamp_offset = rd(0x088) | (uint64_t)rd(0x08c) << 32;
++		size = sizeof(u.t);
++		break;
++	}
++	case 3:
++		u.prio[0] = 0x0f;
++		size = 4;
++		break;
++	case 4:
++		u.mmu = 1ULL << 12;
++		size = 8;
++		break;
++	default:
++		return kIOReturnBadArgument;
++	}
++	if (!q->pointer) {
++		q->size = size;
++		return kIOReturnSuccess;
++	}
++	uint32_t n = q->size < size ? q->size : size;
++	if (copyout(&u, (user_addr_t)q->pointer, n)) {
++		return kIOReturnVMError;
++	}
++	q->size = n;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++RodinMaliUserClient::vmCreate(vm_create *r)
++{
++	IOLockLock(dev_lock);
++	uint32_t a = 1;
++	while (a <= kMaxVms && vms[a].used) {
++		a++;
++	}
++	uint64_t l0 = a <= kMaxVms ? table_alloc() : 0;
++	if (!l0) {
++		IOLockUnlock(dev_lock);
++		return kIOReturnNoResources;
++	}
++	RMVm *vm = &vms[a];
++	bzero(vm, sizeof(*vm));
++	vm->used = true;
++	vm->owner = this;
++	vm->as = a;
++	vm->l0_pa = l0;
++	uint64_t range = r->user_va_range;
++	if (!range || range > kVaTop - kKernelVaSize) {
++		range = kVaTop - kKernelVaSize;
++	}
++	vm->user_range = range;
++	vm->kva_next = (range + 0x1fffff) & ~0x1fffffULL;
++	uint32_t base = kAs0 + a * kAsStride;
++	(void)poll(base + 0x28, 1, 0, 10000);
++	wr64(base + 0x30, kTranscfg);
++	wr64(base + 0x00, l0);
++	wr64(base + 0x08, kMemattr);
++	wr(base + 0x18, 1);                             /* UPDATE */
++	bool ok = poll(base + 0x28, 1, 0, 10000);
++	IOLockUnlock(dev_lock);
++	r->id = a;
++	IOLog("RODIN MALI GPU: VM %u (AS %u) user range 0x%llx, update %s\n", a, a, range, ok ? "done" : "STUCK");
++	return kIOReturnSuccess;
++}
++
++IOReturn
++RodinMaliUserClient::vmDestroy(uint32_t id)
++{
++	IOLockLock(dev_lock);
++	if (!id || id > kMaxVms || !vms[id].used || vms[id].owner != this || vms[id].groups) {
++		IOLockUnlock(dev_lock);
++		return kIOReturnBadArgument;
++	}
++	RMVm *vm = &vms[id];
++	uint32_t base = kAs0 + id * kAsStride;
++	(void)poll(base + 0x28, 1, 0, 10000);
++	wr64(base + 0x30, 1);                           /* unmapped */
++	wr(base + 0x18, 1);
++	(void)poll(base + 0x28, 1, 0, 10000);
++	table_tree_free(vm->l0_pa, 0);
++	vm->used = false;
++	IOLockUnlock(dev_lock);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++RodinMaliUserClient::vmBind(vm_bind *r)
++{
++	if (r->vm_id == 0 || r->vm_id > kMaxVms || r->ops.count > 1024 || r->ops.stride < sizeof(vm_bind_op)) {
++		return kIOReturnBadArgument;
++	}
++	for (uint32_t i = 0; i < r->ops.count; i++) {
++		vm_bind_op op;
++		if (copyin((user_addr_t)(r->ops.array + (uint64_t)i * r->ops.stride), &op, sizeof(op))) {
++			return kIOReturnVMError;
++		}
++		IOLockLock(dev_lock);
++		RMVm *vm = &vms[r->vm_id];
++		IOReturn res = kIOReturnSuccess;
++		uint32_t type = op.flags >> 28;
++		if (!vm->used || vm->owner != this || (op.va | op.size | op.bo_offset) & 0xfff ||
++		    op.va + op.size > vm->user_range) {
++			res = kIOReturnBadArgument;
++		} else if (type == 0) {
++			RMBo *b = bo(op.bo_handle);
++			if (!b || op.bo_offset + op.size > b->size) {
++				res = kIOReturnBadArgument;
++			} else if (vm_map(vm, op.va, b, op.bo_offset, op.size, op.flags & 0xf)) {
++				res = kIOReturnNoMemory;
++			}
++		} else if (type == 1) {
++			vm_unmap(vm, op.va, op.size);
++		}
++		IOLockUnlock(dev_lock);
++		if (res != kIOReturnSuccess) {
++			return res;
++		}
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++RodinMaliUserClient::boCreate(bo_create *r)
++{
++	if (!r->size || r->size > (1ULL << 30)) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(dev_lock);
++	uint32_t h = 1;
++	while (h < kMaxHandles && bos[h].mem) {
++		h++;
++	}
++	bool ok = h < kMaxHandles && bo_alloc(&bos[h], r->size, this);
++	if (ok) {
++		bos[h].flags = r->flags;
++		r->size = bos[h].size;
++		r->handle = h;
++	}
++	IOLockUnlock(dev_lock);
++	return ok ? kIOReturnSuccess : kIOReturnNoMemory;
++}
++
++IOReturn
++RodinMaliUserClient::gemClose(uint32_t handle)
++{
++	IOLockLock(dev_lock);
++	RMBo *b = bo(handle);
++	if (b) {
++		bo_release(b);
++	}
++	IOLockUnlock(dev_lock);
++	return b ? kIOReturnSuccess : kIOReturnBadArgument;
++}
++
++/* ---- groups ---- */
++static void
++glb_db_ring(uint32_t slot)
++{
++	sh_from_gpu();
++	glb_in[0x08 / 4] = (glb_in[0x08 / 4] & ~(1u << slot)) | ((glb_out[0x08 / 4] ^ (1u << slot)) & (1u << slot));
++	sh_to_gpu();
++	wr(kDoorbells, 1);
++}
++
++IOReturn
++RodinMaliUserClient::groupCreate(group_create *r)
++{
++	if (!r->queues.count || r->queues.count > kMaxQueues || r->queues.stride < sizeof(queue_create) ||
++	    !r->vm_id || r->vm_id > kMaxVms) {
++		return kIOReturnBadArgument;
++	}
++	queue_create qc[kMaxQueues];
++	for (uint32_t i = 0; i < r->queues.count; i++) {
++		if (copyin((user_addr_t)(r->queues.array + (uint64_t)i * r->queues.stride), &qc[i], sizeof(qc[i]))) {
++			return kIOReturnVMError;
++		}
++		if (qc[i].ringbuf_size < 4096 || (qc[i].ringbuf_size & (qc[i].ringbuf_size - 1)) ||
++		    qc[i].ringbuf_size > (1u << 20)) {
++			return kIOReturnBadArgument;
++		}
++	}
++	IOLockLock(dev_lock);
++	RMVm *vm = &vms[r->vm_id];
++	uint32_t slot = 0;
++	while (slot < kMaxGroups && groups[slot].used) {
++		slot++;
++	}
++	if (!vm->used || vm->owner != this || slot == kMaxGroups) {
++		IOLockUnlock(dev_lock);
++		return kIOReturnNoResources;
++	}
++	RMGroup *g = &groups[slot];
++	bzero(g, sizeof(*g));
++	g->used = true;
++	g->owner = this;
++	g->slot = slot;
++	g->vm_id = r->vm_id;
++	g->nq = r->queues.count;
++	vm->groups++;
++	uint32_t zmcu = 0;
++	uint64_t zpa = 0;
++	vm_offset_t zva = rodin_mali_zone(slot, &zmcu, &zpa);
++	bzero((void *)zva, 0x20000);
++	rodin_mali_cpu_to_gpu(zpa, 0x20000);
++	int e = vm_kernel_bo(vm, &g->syncs, 16 * kMaxQueues, 2, &g->syncs_va);
++	const volatile uint32_t *gl = (const volatile uint32_t *)sh_va;
++	const volatile uint32_t *gc = (const volatile uint32_t *)(sh_va + 0x1000 + slot * gl[5]);
++	g->csg_in = shp(gc[1]);
++	g->csg_out = shp(gc[2]);
++	sh_from_gpu();
++	for (uint32_t i = 0; !e && i < g->nq; i++) {
++		RMQueue *q = &g->q[i];
++		const volatile uint32_t *sc = gc + (0x40 + i * gc[6]) / 4;
++		q->cs_in = shp(sc[1]);
++		q->cs_out = shp(sc[2]);
++		q->ring_size = qc[i].ringbuf_size;
++		q->prio = qc[i].priority;
++		e = vm_kernel_bo(vm, &q->ring, q->ring_size, 2, &q->ring_va);
++		q->uin = (volatile uint32_t *)(zva + 0x10000 + i * 0x2000);
++		q->uout = (const volatile uint32_t *)(zva + 0x11000 + i * 0x2000);
++		q->uin_pa = zpa + 0x10000 + i * 0x2000;
++		if (e) {
++			break;
++		}
++		q->cs_in[0x10 / 4] = (uint32_t)q->ring_va;
++		q->cs_in[0x14 / 4] = (uint32_t)(q->ring_va >> 32);
++		q->cs_in[0x18 / 4] = q->ring_size;
++		q->cs_in[0x30 / 4] = zmcu + 0x10000 + i * 0x2000;
++		q->cs_in[0x34 / 4] = 0;
++		q->cs_in[0x38 / 4] = zmcu + 0x11000 + i * 0x2000;
++		q->cs_in[0x3c / 4] = 0;
++		q->cs_in[0x04 / 4] = (slot + 1) << 8 | (q->prio & 0xf);
++		q->cs_in[0x0c / 4] = ~0u;
++		q->cs_in[0] = (q->cs_in[0] & ~0x1507u) | 0x1500u | 1u;
++		g->csg_in[0x08 / 4] = (g->csg_in[0x08 / 4] & ~(1u << i)) | ((g->csg_out[0x08 / 4] ^ (1u << i)) & (1u << i));
++	}
++	if (e) {
++		for (uint32_t i = 0; i < g->nq; i++) {
++			bo_release(&g->q[i].ring);
++		}
++		bo_release(&g->syncs);
++		vm->groups--;
++		g->used = false;
++		IOLockUnlock(dev_lock);
++		return kIOReturnNoMemory;
++	}
++	uint64_t shaders = rd(0x100) | (uint64_t)rd(0x104) << 32, tiler = rd(0x110);
++	uint64_t cm = r->compute_core_mask & shaders, fm = r->fragment_core_mask & shaders;
++	g->csg_in[0x20 / 4] = (uint32_t)cm;
++	g->csg_in[0x24 / 4] = (uint32_t)(cm >> 32);
++	g->csg_in[0x28 / 4] = (uint32_t)fm;
++	g->csg_in[0x2c / 4] = (uint32_t)(fm >> 32);
++	g->csg_in[0x30 / 4] = (uint32_t)(r->tiler_core_mask & tiler);
++	g->csg_in[0x34 / 4] = r->max_compute_cores | r->max_fragment_cores << 8 | (r->max_tiler_cores & 0xf) << 16 |
++	    (uint32_t)((r->priority & 3) * 4 + 3) << 28;
++	g->csg_in[0x38 / 4] = 0;
++	g->csg_in[0x40 / 4] = zmcu;                     /* normal suspend buffer */
++	g->csg_in[0x44 / 4] = 0;
++	g->csg_in[0x48 / 4] = zmcu + 0x8000;            /* protected */
++	g->csg_in[0x4c / 4] = 0;
++	g->csg_in[0x50 / 4] = vm->as;
++	g->csg_in[0x04 / 4] = ~0u;
++	g->csg_in[0] = (g->csg_in[0] & ~0x17u) | ((g->csg_out[0] ^ 0x10u) & 0x10u) | 1u;
++	glb_db_ring(slot);
++	bool started = false;
++	for (uint32_t us = 0; us < 200000; us += 50) {
++		sh_from_gpu();
++		if ((g->csg_out[0] & 7) == 1) {
++			started = true;
++			break;
++		}
++		IODelay(50);
++	}
++	IOLockUnlock(dev_lock);
++	IOLog("RODIN MALI GPU: group %u (slot %u, VM %u, %u queues) %s, CSG_ACK 0x%08x\n", slot + 1, slot, r->vm_id,
++	    g->nq, started ? "started" : "NOT STARTED", g->csg_out[0]);
++	r->group_handle = slot + 1;
++	return started ? kIOReturnSuccess : kIOReturnTimeout;
++}
++
++IOReturn
++RodinMaliUserClient::groupDestroy(uint32_t handle)
++{
++	IOLockLock(dev_lock);
++	if (!handle || handle > kMaxGroups || !groups[handle - 1].used || groups[handle - 1].owner != this) {
++		IOLockUnlock(dev_lock);
++		return kIOReturnBadArgument;
++	}
++	RMGroup *g = &groups[handle - 1];
++	g->csg_in[0] &= ~7u;                            /* TERMINATE */
++	glb_db_ring(g->slot);
++	for (uint32_t us = 0; us < 100000; us += 50) {
++		sh_from_gpu();
++		if ((g->csg_out[0] & 7) == 0) {
++			break;
++		}
++		IODelay(50);
++	}
++	for (uint32_t i = 0; i < g->nq; i++) {
++		bo_release(&g->q[i].ring);
++	}
++	bo_release(&g->syncs);
++	vms[g->vm_id].groups--;
++	g->used = false;
++	IOLockUnlock(dev_lock);
++	return kIOReturnSuccess;
++}
++
++/*
++ * The kernel's part of a job, in the queue's ring (registers r124-r127, the unpreserved ones: the
++ * shape of panthor's prepare_job): caches flushed as of the program's latest flush ID, the program's
++ * stream called, every scoreboard waited for, the queue's sequence number incremented (system scope),
++ * an error barrier.
++ */
++static uint32_t
++ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t flush_id)
++{
++	const uint64_t A = kRegs - 4, V = kRegs - 2;
++	uint64_t ins[] = {
++		(uint64_t)flush_id | V << 48 | 2ULL << 56,                              /* MOVE32 r126 = flush id */
++		3 | 3 << 4 | 2 << 8 | V << 40 | 0ULL << 48 | 36ULL << 56,                /* FLUSH_CACHE2 -> slot 0 */
++		(stream & 0xffffffffffffULL) | A << 48 | 1ULL << 56,                    /* MOVE48 d124 = stream */
++		(uint64_t)size | V << 48 | 2ULL << 56,                                  /* MOVE32 r126 = size */
++		1ULL << 16 | 3ULL << 56,                                                /* WAIT slot 0 */
++		size ? (V << 32 | A << 40 | 32ULL << 56) : 0,                           /* CALL d124, r126 (or NOP) */
++		(sync_va & 0xffffffffffffULL) | A << 48 | 1ULL << 56,                   /* MOVE48 d124 = seqno */
++		1ULL | V << 48 | 1ULL << 56,                                            /* MOVE48 d126 = 1 */
++		0xffffULL << 16 | 3ULL << 56,                                           /* WAIT all */
++		1 | 0 << 1 | V << 32 | A << 40 | 51ULL << 56,                           /* SYNC_ADD64 [d124] += d126 */
++		47ULL << 56,                                                            /* ERROR_BARRIER */
++	};
++	uint8_t *ring = (uint8_t *)q->ring.mem->getBytesNoCopy();
++	for (uint32_t i = 0; i < sizeof(ins) / 8; i++) {
++		*(uint64_t *)(ring + ((q->insert + i * 8) & (q->ring_size - 1))) = ins[i];
++	}
++	rodin_mali_cpu_to_gpu(bo_pa(&q->ring, 0), q->ring_size);
++	return sizeof(ins);
++}
++
++IOReturn
++RodinMaliUserClient::groupSubmit(group_submit *r)
++{
++	if (!r->group_handle || r->group_handle > kMaxGroups || r->queue_submits.count > kMaxQueues ||
++	    r->queue_submits.stride < sizeof(queue_submit)) {
++		return kIOReturnBadArgument;
++	}
++	for (uint32_t i = 0; i < r->queue_submits.count; i++) {
++		queue_submit qs;
++		if (copyin((user_addr_t)(r->queue_submits.array + (uint64_t)i * r->queue_submits.stride), &qs, sizeof(qs))) {
++			return kIOReturnVMError;
++		}
++		sync_op ops[kMaxSignals * 2];
++		uint32_t nops = qs.syncs.count;
++		if (nops > kMaxSignals * 2 || (nops && qs.syncs.stride < sizeof(sync_op))) {
++			return kIOReturnBadArgument;
++		}
++		for (uint32_t k = 0; k < nops; k++) {
++			if (copyin((user_addr_t)(qs.syncs.array + (uint64_t)k * qs.syncs.stride), &ops[k], sizeof(sync_op))) {
++				return kIOReturnVMError;
++			}
++		}
++		/* waits first, here (the jobs they wait for were submitted before) */
++		for (uint32_t k = 0; k < nops; k++) {
++			if (!(ops[k].flags & 0x80000000u)) {
++				uint64_t pt = (ops[k].flags & 0xff) == 1 ? ops[k].timeline_value : 1;
++				(void)syncWait(&ops[k].handle, &pt, 1, true, 5000000000LL, NULL);
++			}
++		}
++		IOLockLock(dev_lock);
++		RMGroup *g = &groups[r->group_handle - 1];
++		if (!g->used || g->owner != this || qs.queue_index >= g->nq || (qs.stream_size & 7)) {
++			IOLockUnlock(dev_lock);
++			return kIOReturnBadArgument;
++		}
++		RMQueue *q = &g->q[qs.queue_index];
++		uint32_t room = q->ring_size / 88 - 1;          /* a job is 11 instructions */
++		if (room > kMaxJobs) {
++			room = kMaxJobs;
++		}
++		for (uint32_t tries = 0; q->job_count >= room && tries < 5000; tries++) {
++			IOLockUnlock(dev_lock);
++			IOSleep(1);
++			IOLockLock(dev_lock);
++		}
++		if (q->job_count >= room) {
++			IOLockUnlock(dev_lock);
++			return kIOReturnBusy;
++		}
++		RMJob *j = &q->jobs[(q->job_head + q->job_count) % kMaxJobs];
++		j->seqno = ++q->submitted;
++		j->nsig = 0;
++		for (uint32_t k = 0; k < nops && j->nsig < kMaxSignals; k++) {
++			if (ops[k].flags & 0x80000000u) {
++				j->sig[j->nsig].handle = ops[k].handle;
++				j->sig[j->nsig].value = (ops[k].flags & 0xff) == 1 ? ops[k].timeline_value : 1;
++				RMSync *so = sync(ops[k].handle);
++				if (so && (ops[k].flags & 0xff) != 1) {
++					so->value = 0;          /* a binary sync object waits for this job now */
++				}
++				j->nsig++;
++			}
++		}
++		q->job_count++;
++		if (qs.stream_size) {
++			q->insert += ring_job(q, g->syncs_va + 16 * qs.queue_index, qs.stream_addr, qs.stream_size,
++			    qs.latest_flush);
++		} else {
++			/* nothing to run: only the sequence number (the signals then follow the queue's order) */
++			q->insert += ring_job(q, g->syncs_va + 16 * qs.queue_index, 0, 0, qs.latest_flush);
++		}
++		*(volatile uint64_t *)q->uin = q->insert;       /* CS_INSERT */
++		rodin_mali_cpu_to_gpu(q->uin_pa, 64);
++		wr(kDoorbells + (g->slot + 1) * 0x10000, 1);
++		IOLockUnlock(dev_lock);
++	}
++	return kIOReturnSuccess;
++}
++
++/* Called every millisecond: jobs whose sequence numbers the GPU reached signal their sync objects. */
++void
++rodin_mali_complete(void)
++{
++	IOLockLock(dev_lock);
++	for (uint32_t s = 0; s < kMaxGroups; s++) {
++		RMGroup *g = &groups[s];
++		if (!g->used) {
++			continue;
++		}
++		bool pending = false;
++		for (uint32_t i = 0; i < g->nq; i++) {
++			pending |= g->q[i].job_count != 0;
++		}
++		if (!pending) {
++			continue;
++		}
++		rodin_mali_gpu_to_cpu(bo_pa(&g->syncs, 0), 16 * kMaxQueues);
++		sh_from_gpu();
++		const volatile uint64_t *seq = (const volatile uint64_t *)g->syncs.mem->getBytesNoCopy();
++		for (uint32_t i = 0; i < g->nq; i++) {
++			RMQueue *q = &g->q[i];
++			uint64_t done = seq[2 * i];
++			while (q->job_count && q->jobs[q->job_head].seqno <= done) {
++				RMJob *j = &q->jobs[q->job_head];
++				for (uint32_t k = 0; k < j->nsig; k++) {
++					RMSync *so = g->owner->sync(j->sig[k].handle);
++					if (so && so->value < j->sig[k].value) {
++						so->value = j->sig[k].value;
++					}
++				}
++				q->completed = j->seqno;
++				q->job_head = (q->job_head + 1) % kMaxJobs;
++				q->job_count--;
++			}
++			uint32_t fatal = q->cs_out[0x84 / 4];
++			if (fatal && !(g->fatal & (1u << i))) {
++				g->fatal |= 1u << i;
++				g->state |= 2;                  /* FATAL_FAULT */
++				IOLog("RODIN MALI GPU: group %u queue %u: CS_FATAL 0x%08x FAULT 0x%08x\n", s + 1, i, fatal,
++				    q->cs_out[0x80 / 4]);
++			}
++		}
++	}
++	IOLockUnlock(dev_lock);
++}
++
++static void
++completion_thread(void *, wait_result_t)
++{
++	for (;;) {
++		rodin_mali_complete();
++		IOSleep(1);
++	}
++}
++
++IOReturn
++RodinMaliUserClient::syncWait(const uint32_t *h, const uint64_t *points, uint32_t n, bool all, int64_t timeout_ns,
++    uint32_t *first)
++{
++	uint64_t start = mach_absolute_time(), now = start, ns = 0;
++	for (;;) {
++		IOLockLock(dev_lock);
++		uint32_t done = 0, firstdone = n;
++		for (uint32_t i = 0; i < n; i++) {
++			RMSync *so = sync(h[i]);
++			if (!so) {
++				IOLockUnlock(dev_lock);
++				return kIOReturnBadArgument;
++			}
++			if (so->value >= points[i]) {
++				done++;
++				if (firstdone == n) {
++					firstdone = i;
++				}
++			}
++		}
++		IOLockUnlock(dev_lock);
++		if (all ? done == n : done > 0) {
++			if (first) {
++				*first = firstdone;
++			}
++			return kIOReturnSuccess;
++		}
++		now = mach_absolute_time();
++		absolutetime_to_nanoseconds(now - start, &ns);
++		if (timeout_ns <= 0 || (int64_t)ns >= timeout_ns) {
++			return kIOReturnTimeout;
++		}
++		IOSleep(1);
++	}
++}
++
++IOReturn
++RodinMaliUserClient::heapCreate(tiler_heap_create *r)
++{
++	if (!r->vm_id || r->vm_id > kMaxVms || !r->initial_chunk_count || r->initial_chunk_count > 64 ||
++	    r->chunk_size < (256u << 10) || (r->chunk_size & 0xfff)) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(dev_lock);
++	RMVm *vm = &vms[r->vm_id];
++	uint32_t i = 0;
++	while (i < 16 && heaps[i].used) {
++		i++;
++	}
++	if (!vm->used || vm->owner != this || i == 16) {
++		IOLockUnlock(dev_lock);
++		return kIOReturnNoResources;
++	}
++	RMHeap *hp = &heaps[i];
++	uint64_t ctx_va = 0, chunks_va = 0;
++	int e = vm_kernel_bo(vm, &hp->ctx, 4096, 2, &ctx_va);
++	if (!e) {
++		e = vm_kernel_bo(vm, &hp->chunks, (uint64_t)r->chunk_size * r->initial_chunk_count, 2, &chunks_va);
++	}
++	if (e) {
++		bo_release(&hp->ctx);
++		IOLockUnlock(dev_lock);
++		return kIOReturnNoMemory;
++	}
++	/* chunk headers: each chunk's first word points at the next one (VA | size in 4 KiB), the last at 0 */
++	uint8_t *c = (uint8_t *)hp->chunks.mem->getBytesNoCopy();
++	for (uint32_t k = 0; k + 1 < r->initial_chunk_count; k++) {
++		*(uint64_t *)(c + (uint64_t)k * r->chunk_size) = (chunks_va + (uint64_t)(k + 1) * r->chunk_size) |
++		    (r->chunk_size >> 12);
++	}
++	rodin_mali_cpu_to_gpu(bo_pa(&hp->chunks, 0), 64);
++	for (uint32_t k = 0; k < r->initial_chunk_count; k++) {
++		rodin_mali_cpu_to_gpu(bo_pa(&hp->chunks, (uint64_t)k * r->chunk_size), 64);
++	}
++	hp->used = true;
++	hp->vm_id = r->vm_id;
++	IOLockUnlock(dev_lock);
++	r->handle = i + 1;
++	r->tiler_heap_ctx_gpu_va = ctx_va;
++	r->first_heap_chunk_gpu_va = chunks_va;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++RodinMaliUserClient::heapDestroy(uint32_t handle)
++{
++	IOLockLock(dev_lock);
++	if (!handle || handle > 16 || !heaps[handle - 1].used) {
++		IOLockUnlock(dev_lock);
++		return kIOReturnBadArgument;
++	}
++	RMHeap *hp = &heaps[handle - 1];
++	bo_release(&hp->ctx);
++	bo_release(&hp->chunks);
++	hp->used = false;
++	IOLockUnlock(dev_lock);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *, OSObject *, void *)
++{
++	union {
++		dev_query dq;
++		vm_create vc;
++		vm_destroy vd;
++		vm_bind vb;
++		vm_get_state vs;
++		bo_create bc;
++		bo_mmap_offset bm;
++		group_create gc;
++		group_destroy gd;
++		group_submit gs;
++		group_get_state gg;
++		tiler_heap_create hc;
++		tiler_heap_destroy hd;
++		bo_sync bs;
++		gem_close cl;
++		syncobj_create sc;
++		syncobj_destroy sd;
++		syncobj_wait sw;
++		syncobj_timeline_wait stw;
++		syncobj_array sa;
++		syncobj_timeline_array sta;
++		syncobj_transfer st;
++		uint8_t raw[64];
++	} r;
++	if (!args->structureInput || args->structureInputSize > sizeof(r)) {
++		return kIOReturnBadArgument;
++	}
++	bzero(&r, sizeof(r));
++	memcpy(&r, args->structureInput, args->structureInputSize);
++	IOReturn res = kIOReturnUnsupported;
++	switch (selector) {
++	case kDevQuery: res = devQuery(&r.dq); break;
++	case kVmCreate: res = vmCreate(&r.vc); break;
++	case kVmDestroy: res = vmDestroy(r.vd.id); break;
++	case kVmBind: res = vmBind(&r.vb); break;
++	case kVmGetState: r.vs.state = 0; res = kIOReturnSuccess; break;
++	case kBoCreate: res = boCreate(&r.bc); break;
++	case kBoMmapOffset:
++		IOLockLock(dev_lock);
++		res = bo(r.bm.handle) ? kIOReturnSuccess : kIOReturnBadArgument;
++		IOLockUnlock(dev_lock);
++		r.bm.offset = (uint64_t)r.bm.handle << 12;
++		break;
++	case kGroupCreate: res = groupCreate(&r.gc); break;
++	case kGroupDestroy: res = groupDestroy(r.gd.group_handle); break;
++	case kGroupSubmit: res = groupSubmit(&r.gs); break;
++	case kGroupGetState:
++		if (r.gg.group_handle && r.gg.group_handle <= kMaxGroups && groups[r.gg.group_handle - 1].used) {
++			r.gg.state = groups[r.gg.group_handle - 1].state;
++			r.gg.fatal_queues = groups[r.gg.group_handle - 1].fatal;
++			res = kIOReturnSuccess;
++		} else {
++			res = kIOReturnBadArgument;
++		}
++		break;
++	case kTilerHeapCreate: res = heapCreate(&r.hc); break;
++	case kTilerHeapDestroy: res = heapDestroy(r.hd.handle); break;
++	case kBoSetLabel: case kSetUserMmioOffset: res = kIOReturnSuccess; break;
++	case kBoSync: res = kIOReturnSuccess; break;     /* memory is coherent (ACE-Lite) */
++	case kBoQueryInfo: res = kIOReturnSuccess; break;
++	case kGemClose: res = gemClose(r.cl.handle); break;
++	case kSyncobjCreate: {
++		IOLockLock(dev_lock);
++		uint32_t h = 1;
++		while (h < kMaxSyncobjs && syncs[h].used) {
++			h++;
++		}
++		if (h < kMaxSyncobjs) {
++			syncs[h].used = true;
++			syncs[h].value = (r.sc.flags & 1) ? 1 : 0;
++			r.sc.handle = h;
++			res = kIOReturnSuccess;
++		} else {
++			res = kIOReturnNoResources;
++		}
++		IOLockUnlock(dev_lock);
++		break;
++	}
++	case kSyncobjDestroy:
++		IOLockLock(dev_lock);
++		res = sync(r.sd.handle) ? (syncs[r.sd.handle].used = false, kIOReturnSuccess) : kIOReturnBadArgument;
++		IOLockUnlock(dev_lock);
++		break;
++	case kSyncobjWait:
++	case kSyncobjTimelineWait: {
++		bool tl = selector == kSyncobjTimelineWait;
++		uint32_t n = tl ? r.stw.count_handles : r.sw.count_handles;
++		uint32_t h[64];
++		uint64_t pt[64];
++		if (!n || n > 64 || copyin((user_addr_t)(tl ? r.stw.handles : r.sw.handles), h, n * 4)) {
++			res = kIOReturnBadArgument;
++			break;
++		}
++		for (uint32_t i = 0; i < n; i++) {
++			pt[i] = 1;
++		}
++		if (tl && copyin((user_addr_t)r.stw.points, pt, n * 8)) {
++			res = kIOReturnBadArgument;
++			break;
++		}
++		if (tl) {
++			for (uint32_t i = 0; i < n; i++) {
++				pt[i] = pt[i] ? pt[i] : 1;
++			}
++		}
++		uint32_t first = 0;
++		res = syncWait(h, pt, n, ((tl ? r.stw.flags : r.sw.flags) & 1) != 0, tl ? r.stw.timeout_nsec : r.sw.timeout_nsec,
++		    &first);
++		if (tl) {
++			r.stw.first_signaled = first;
++		} else {
++			r.sw.first_signaled = first;
++		}
++		break;
++	}
++	case kSyncobjReset:
++	case kSyncobjSignal:
++	case kSyncobjTimelineSignal:
++	case kSyncobjQuery: {
++		bool tl = selector == kSyncobjTimelineSignal || selector == kSyncobjQuery;
++		uint32_t n = tl ? r.sta.count_handles : r.sa.count_handles;
++		uint32_t h[64];
++		uint64_t pt[64];
++		if (!n || n > 64 || copyin((user_addr_t)(tl ? r.sta.handles : r.sa.handles), h, n * 4) ||
++		    (tl && copyin((user_addr_t)r.sta.points, pt, n * 8))) {
++			res = kIOReturnBadArgument;
++			break;
++		}
++		IOLockLock(dev_lock);
++		res = kIOReturnSuccess;
++		for (uint32_t i = 0; i < n; i++) {
++			RMSync *so = sync(h[i]);
++			if (!so) {
++				res = kIOReturnBadArgument;
++				break;
++			}
++			if (selector == kSyncobjReset) {
++				so->value = 0;
++			} else if (selector == kSyncobjSignal) {
++				so->value = so->value ? so->value : 1;
++			} else if (selector == kSyncobjTimelineSignal) {
++				so->value = pt[i] > so->value ? pt[i] : so->value;
++			} else {
++				pt[i] = so->value;
++			}
++		}
++		IOLockUnlock(dev_lock);
++		if (res == kIOReturnSuccess && selector == kSyncobjQuery && copyout(pt, (user_addr_t)r.sta.points, n * 8)) {
++			res = kIOReturnVMError;
++		}
++		break;
++	}
++	case kSyncobjTransfer: {
++		IOLockLock(dev_lock);
++		RMSync *src = sync(r.st.src_handle), *dst = sync(r.st.dst_handle);
++		if (src && dst) {
++			uint64_t v = r.st.src_point ? (src->value >= r.st.src_point) : (src->value != 0);
++			if (r.st.dst_point) {
++				if (v && dst->value < r.st.dst_point) {
++					dst->value = r.st.dst_point;
++				}
++			} else {
++				dst->value = v ? 1 : 0;
++			}
++			res = kIOReturnSuccess;
++		} else {
++			res = kIOReturnBadArgument;
++		}
++		IOLockUnlock(dev_lock);
++		break;
++	}
++	default:
++		break;
++	}
++	if (args->structureOutput) {
++		uint32_t n = args->structureOutputSize < args->structureInputSize ? args->structureOutputSize :
++		    args->structureInputSize;
++		memcpy(args->structureOutput, &r, n);
++		args->structureOutputSize = n;
++	}
++	return res;
++}
++
++/* ---- the service ---- */
++class RodinMaliGPU : public IOService {
++	OSDeclareDefaultStructors(RodinMaliGPU);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
++		if (!IOService::start(provider)) {
++			return false;
++		}
++		setProperty(kIOUserClientClassKey, "RodinMaliUserClient");
++		setName("RodinMaliGPU");
++		registerService();
++		return true;
++	}
++};
++OSDefineMetaClassAndStructors(RodinMaliGPU, IOService);
++
++extern "C" void
++RodinMaliStart(void)
++{
++	if (!rodin_mali_running() || dev_lock) {
++		return;
++	}
++	dev_lock = IOLockAlloc();
++	sh_va = rodin_mali_shared(&sh_len, &sh_pa);
++	table_pool = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, kTablePool, 0x000000fffffff000ULL);
++	if (!dev_lock || !sh_va || !table_pool) {
++		IOLog("RODIN MALI GPU: no lock, shared section or page-table pool: no service\n");
++		return;
++	}
++	table_va = (uint8_t *)table_pool->getBytesNoCopy();
++	table_pa = table_pool->getPhysicalAddress();
++	const volatile uint32_t *gl = (const volatile uint32_t *)sh_va;
++	glb_in = shp(gl[2]);
++	glb_out = shp(gl[3]);
++	thread_t th;
++	if (kernel_thread_start((thread_continue_t)completion_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++	IOService *platform = IOService::getPlatform();
++	RodinMaliGPU *service = OSTypeAlloc(RodinMaliGPU);
++	if (!platform || !service || !service->init() || !service->attach(platform)) {
++		OSSafeReleaseNULL(service);
++		IOLog("RODIN MALI GPU: service unavailable\n");
++		return;
++	}
++	if (!service->start(platform)) {
++		service->detach(platform);
++		IOLog("RODIN MALI GPU: service start failed\n");
++	}
++	service->release();
++	IOLog("RODIN MALI GPU: RodinMaliGPU up: page tables 0x%llx + %u MiB, shared 0x%llx, %u groups x %u queues\n",
++	    table_pa, kTablePool >> 20, sh_pa, gl[4], ((const volatile uint32_t *)(sh_va + 0x1000))[5]);
++}
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 1286b76..aeeeff6 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -24,6 +24,7 @@ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitc
+ iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp
+ iokit/Kernel/arm/sweet_gpu_memory.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetAdreno.cpp                                  optional iokitcpp
++iokit/Kernel/arm/RodinMali.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/sweet_gpu_hfi_memory.cpp                        optional iokitcpp
+ iokit/Kernel/arm/sweet_gmu_memory.cpp                            optional iokitcpp
+ iokit/Kernel/arm/sweet_gpu_memory_probe.cpp                      optional iokitcpp

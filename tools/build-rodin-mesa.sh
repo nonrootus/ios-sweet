@@ -56,7 +56,7 @@ old = 'strstr(renderer, "llvmpipe") != NULL;'
 assert s.count(old) == 1
 p.write_text(s.replace(old, 'strstr(renderer, "llvmpipe") != NULL ||\n\t\t    strstr(renderer, "Panfrost") != NULL;'))
 PY
-patch -d "$mesa" -p1 --batch < "$stage/userland/mesa/osmesa-es-profile.patch"
+# experiment (branch codex/rodin-x7pro-noes): the ES-profile patch left out
 
 mkdir -p "$work/libpan" "$work/bin"
 tar -xzf "$here/mesa/libpan-26.2.8.tar.gz" -C "$work/libpan"

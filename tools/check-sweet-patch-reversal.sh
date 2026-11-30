@@ -301,3 +301,6 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # not 6 (the firmware's "shared" type): rodingpuattr=N picks the index, rodingpuwc=1 maps BOs write-combined.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0338-rodin-mali-coherent-user-memory.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: user BOs at MEMATTR index %u' > /dev/null
+# 0339 (rodin): the queues' sync objects and rings uncached on the GPU side (panthor's way; cached, the
+# GPU's sequence number writes stayed in its L2 under 0338).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0339-rodin-mali-uncached-syncs-ring.patch"

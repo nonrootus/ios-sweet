@@ -1,0 +1,24 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 842617c..25bc6eb 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -957,7 +957,9 @@ RodinMaliUserClient::groupCreate(group_create *r)
+ 	vm_offset_t zva = rodin_mali_zone(slot, &zmcu, &zpa);
+ 	bzero((void *)zva, 0x20000);
+ 	rodin_mali_cpu_to_gpu(zpa, 0x20000);
+-	int e = vm_kernel_bo(vm, &g->syncs, 16 * kMaxQueues, 2, &g->syncs_va);
++	/* the queues' sequence numbers and the ring are the CPU's too: uncached on the GPU side, as panthor maps its
++	 * queue syncobjs and ring buffers (0339: cached at index 0, the GPU's SYNC_ADD64 stayed in its L2) */
++	int e = vm_kernel_bo(vm, &g->syncs, 16 * kMaxQueues, 2 | 4, &g->syncs_va);
+ 	const volatile uint32_t *gl = (const volatile uint32_t *)sh_va;
+ 	const volatile uint32_t *gc = (const volatile uint32_t *)(sh_va + 0x1000 + slot * gl[5]);
+ 	g->csg_in = shp(gc[1]);
+@@ -970,7 +972,7 @@ RodinMaliUserClient::groupCreate(group_create *r)
+ 		q->cs_out = shp(sc[2]);
+ 		q->ring_size = qc[i].ringbuf_size;
+ 		q->prio = qc[i].priority;
+-		e = vm_kernel_bo(vm, &q->ring, q->ring_size, 2, &q->ring_va);
++		e = vm_kernel_bo(vm, &q->ring, q->ring_size, 2 | 4, &q->ring_va);
+ 		q->uin = (volatile uint32_t *)(zva + 0x10000 + i * 0x2000);
+ 		q->uout = (const volatile uint32_t *)(zva + 0x11000 + i * 0x2000);
+ 		q->uin_pa = zpa + 0x10000 + i * 0x2000;

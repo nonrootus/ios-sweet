@@ -90,6 +90,13 @@ endian = 'little'
 needs_exe_wrapper = true
 EOF
 
+disk="$out/disk"
+mkdir -p "$disk"
+if [ -n "${RODIN_MESA_FROM:-}" ]; then
+    # quick path: libOSMesa.8.dylib of an earlier run (its artifact's disk/), only EAGL, the loader and the test anew
+    cp "$RODIN_MESA_FROM/libOSMesa.8.dylib" "$disk/libOSMesa.8.dylib"
+    echo "libOSMesa.8.dylib from $RODIN_MESA_FROM: $(shasum -a 256 "$disk/libOSMesa.8.dylib")"
+else
 meson setup "$work/build" "$mesa" --cross-file "$work/ios-arm64.ini" --wrap-mode=nofallback \
     --prefix=/sweet --libdir=lib --buildtype=release -Db_ndebug=true \
     -Dplatforms= -Dgallium-drivers=softpipe,panfrost -Dvulkan-drivers= -Dglx=disabled -Degl=disabled \
@@ -99,11 +106,9 @@ meson setup "$work/build" "$mesa" --cross-file "$work/ios-arm64.ini" --wrap-mode
     -Dtools= -Dgallium-va=disabled -Dlmsensors=disabled -Dbuild-tests=false
 # -k 0: every compile error of a run at once
 ninja -k 0 -C "$work/build" src/gallium/targets/osmesa/libOSMesa.8.dylib
-
-disk="$out/disk"
-mkdir -p "$disk"
 xcrun strip -x -o "$disk/libOSMesa.8.dylib" "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib"
 xcrun install_name_tool -id /sweet/lib/libOSMesa.8.dylib "$disk/libOSMesa.8.dylib"
+fi
 target=(-target arm64-apple-ios16.0 -isysroot "$sdk" -O2 -dynamiclib)
 # EAGL: the function table from the GL functions libOSMesa exports; sweet_k6a's direct panel output off
 # (its panel geometry; rodin's kernel shows the frames), the GPU-call timing of SweetAdreno stubbed out

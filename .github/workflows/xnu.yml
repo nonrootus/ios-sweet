@@ -43,7 +43,7 @@ on:
         type: boolean
         default: false
       source_run:
-        description: Successful XNU build run to package
+        description: Successful XNU build run to package (mesa_only - a run whose rodin-mesa libOSMesa to reuse)
         default: "0"
   push:
     branches: [main]
@@ -302,6 +302,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -309,8 +310,23 @@ jobs:
           python-version: '3.12'
       - name: Install Mesa build tools
         run: brew install meson ninja bison flex
+      - name: libOSMesa of an earlier run (source_run, quick path)
+        if: ${{ inputs.source_run != '0' && inputs.source_run != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: rodin-mesa
+          run-id: ${{ inputs.source_run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/prev-mesa
       - name: Build Mesa for iOS arm64 with panfrost on RodinMaliGPU
-        run: bash tools/build-rodin-mesa.sh "$RUNNER_TEMP/rodin-mesa"
+        env:
+          SOURCE_RUN: ${{ inputs.source_run }}
+        run: |
+          if [ "$SOURCE_RUN" != "0" ] && [ -n "$SOURCE_RUN" ]; then
+            export RODIN_MESA_FROM="$RUNNER_TEMP/prev-mesa/disk"
+            ls -l "$RODIN_MESA_FROM"
+          fi
+          bash tools/build-rodin-mesa.sh "$RUNNER_TEMP/rodin-mesa"
       - uses: actions/upload-artifact@v4
         with:
           name: rodin-mesa

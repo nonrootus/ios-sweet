@@ -299,7 +299,8 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp 
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: dump group %u job %llu 0x%llx' > /dev/null
 # 0338 (rodin): user BOs mapped at MEMATTR index 0 + outer shareable (kbase's coherent ACE-Lite memory),
 # not 6 (the firmware's "shared" type): rodingpuattr=N picks the index, rodingpuwc=1 maps BOs write-combined.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0338-rodin-mali-coherent-user-memory.patch"
+# 0341 changed 0338's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0338-rodin-mali-coherent-user-memory.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: user BOs at MEMATTR index %u' > /dev/null
 # 0339 (rodin): the queues' sync objects and rings uncached on the GPU side (panthor's way; cached, the
 # GPU's sequence number writes stayed in its L2 under 0338).
@@ -307,3 +308,6 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0339-rodin
 # 0340 (rodin): a new BO's zeros flushed out of the CPU cache (dirty lines were written back over the GPU's
 # writes: xnu54's lost sequence number).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0340-rodin-mali-bo-cache-flush.patch"
+# 0341 (rodin): GPU caches flushed (GPU_COMMAND) before every job, whatever the flush ID; user BO mappings
+# write-combined and GPU attribute index 6 by default (hakios-klimt's way).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0341-rodin-mali-flush-at-submit-wc.patch"

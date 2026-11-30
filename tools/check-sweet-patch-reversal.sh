@@ -304,3 +304,6 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0339 (rodin): the queues' sync objects and rings uncached on the GPU side (panthor's way; cached, the
 # GPU's sequence number writes stayed in its L2 under 0338).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0339-rodin-mali-uncached-syncs-ring.patch"
+# 0340 (rodin): a new BO's zeros flushed out of the CPU cache (dirty lines were written back over the GPU's
+# writes: xnu54's lost sequence number).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0340-rodin-mali-bo-cache-flush.patch"

@@ -1,0 +1,29 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 25bc6eb..1d82179 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -425,6 +425,24 @@ bo_alloc(RMBo *bo, uint64_t size, RodinMaliUserClient *owner)
+ 		return false;
+ 	}
+ 	bzero(bo->mem->getBytesNoCopy(), size);
++	/*
++	 * The zeros out of the CPU's cache, cleaned and the lines dropped (0340): left dirty they are written back
++	 * whenever the CPU evicts them, over what the GPU (or a write-combined user mapping) has put in memory
++	 * since. xnu54: the kernel's first read of a queue's sync object (uncached for the GPU) wrote its zero
++	 * back over the GPU's sequence number, and the job never completed.
++	 */
++	for (uint64_t off = 0; off < size;) {
++		IOByteCount len = 0;
++		addr64_t pa = bo->mem->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
++		if (!pa || !len) {
++			break;
++		}
++		if (len > size - off) {
++			len = size - off;
++		}
++		rodin_mali_gpu_to_cpu(pa, (uint32_t)len);
++		off += len;
++	}
+ 	bo->size = size;
+ 	bo->owner = owner;
+ 	return true;

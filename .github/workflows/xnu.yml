@@ -298,7 +298,7 @@ jobs:
 
   mesa:
     if: ${{ inputs.mesa_only && !inputs.compact_only }}
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -319,6 +319,8 @@ jobs:
             ${{ runner.temp }}/rodin-mesa/rodin-mesa.hfs
             ${{ runner.temp }}/rodin-mesa/disk/*.dylib
             ${{ runner.temp }}/rodin-mesa/Mesa-license.rst
+            ${{ runner.temp }}/rodin-mesa/CREDITS-topaz.md
+            ${{ runner.temp }}/rodin-mesa/SOURCES.txt
             ${{ runner.temp }}/rodin-mesa/SHA256SUMS
 
   wrapper:

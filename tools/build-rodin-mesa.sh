@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# macOS CI: Mesa 26.2.8 for iOS arm64 with OSMesa (carried over from 25.0.7) and panfrost on the panthor kmod
-# over RodinMaliGPU (rodin-drm), plus the GL test; packed into an HFS+ renderer RAM disk (/sweet/lib).
+# macOS CI: Mesa 26.2.8 for iOS arm64 with OSMesa (carried over from 25.0.7, with topaz's OpenGL ES profile) and
+# panfrost on the panthor kmod over RodinMaliGPU (rodin-drm); sweet's EAGL renderer on it (libSweetEAGL: Mesa
+# behind CoreAnimation's OpenGL ES renderer), the rodin loader, the GL test; packed into an HFS+ renderer RAM
+# disk (/sweet/lib).
 #   usage: bash tools/build-rodin-mesa.sh OUTPUT_DIRECTORY
 # No LLVM: Panfrost's precompiled libpan kernels come prebuilt (userland/rodin/mesa/libpan-26.2.8.tar.gz)
 # through stand-in mesa_clc / panfrost_compile / vtn_bindgen2.
@@ -24,6 +26,37 @@ mesa="$work/mesa-$mesa_version"
 patch -d "$mesa" -p1 --batch < "$here/mesa/mesa-26.2.8-osmesa.patch"
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-darwin.patch"
 cp -R "$here/rodin-drm" "$mesa/src/rodin-drm"
+
+# EAGL, assembled as tools/build-sweet-renderer.sh does it: topaz's EAGL over OSMesa and OSMesa's OpenGL ES
+# profile, hakios' function-table generator, sweet's EAGL patches, the b3a8 header of 0177.
+topaz=e4772911e116ab4ab6c4ac1f38e6106fefe8b483
+hakios=63fc2b4633bac3af8e57dadab9f5a8d4cb940438
+stage="$work/eagl"
+fetch() {
+    mkdir -p "$(dirname "$2")"
+    curl --fail --silent --show-error --location --retry 3 "$1" -o "$2"
+}
+for path in CREDITS.md userland/gpu/{eagl.c,gl_osmesa.c,redwood_gl.h} userland/mesa/osmesa-es-profile.patch; do
+    fetch "https://raw.githubusercontent.com/MakrSas/ios-topaz/$topaz/$path" "$stage/$path"
+done
+for path in userland/mkeagl.py userland/src/eagl_slots.txt; do
+    fetch "https://raw.githubusercontent.com/oosexgang/hakios-xnu-kernel/$hakios/$path" "$stage/$path"
+done
+for p in b3a8 xr-surfaces ca-uniforms readback-probe texture-budget bgra-display share-textures gmem; do
+    git -C "$stage" apply "$repo/userland/gpu/eagl-$p.patch"
+done
+git -C "$stage" apply --include=iokit/Kernel/arm/sweet_b3a8.h "$repo/xnu/patches/0177-sweet-b3a8-framebuffer.patch"
+cp "$stage/iokit/Kernel/arm/sweet_b3a8.h" "$stage/userland/gpu/"
+# Panfrost takes no IOSurface as an EGL image (that import was topaz's freedreno-darwin.patch): EAGL reads back.
+python3 - "$stage/userland/gpu/gl_osmesa.c" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = 'strstr(renderer, "llvmpipe") != NULL;'
+assert s.count(old) == 1
+p.write_text(s.replace(old, 'strstr(renderer, "llvmpipe") != NULL ||\n\t\t    strstr(renderer, "Panfrost") != NULL;'))
+PY
+patch -d "$mesa" -p1 --batch < "$stage/userland/mesa/osmesa-es-profile.patch"
 
 mkdir -p "$work/libpan" "$work/bin"
 tar -xzf "$here/mesa/libpan-26.2.8.tar.gz" -C "$work/libpan"
@@ -71,15 +104,30 @@ disk="$out/disk"
 mkdir -p "$disk"
 xcrun strip -x -o "$disk/libOSMesa.8.dylib" "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib"
 xcrun install_name_tool -id /sweet/lib/libOSMesa.8.dylib "$disk/libOSMesa.8.dylib"
-"$cc" -target arm64-apple-ios16.0 -isysroot "$sdk" -O2 -dynamiclib -Wall -I "$mesa/include" \
-    "$here/mesa/gltest.c" "$disk/libOSMesa.8.dylib" -framework IOKit -framework CoreFoundation \
+target=(-target arm64-apple-ios16.0 -isysroot "$sdk" -O2 -dynamiclib)
+# EAGL: the function table from the GL functions libOSMesa exports; sweet_k6a's direct panel output off
+# (its panel geometry; rodin's kernel shows the frames), the GPU-call timing of SweetAdreno stubbed out
+xcrun nm -gU "$disk/libOSMesa.8.dylib" | awk '$3 ~ /^_gl/ { print substr($3, 2) }' > "$work/exported-gl.txt"
+gpu="$stage/userland/gpu"
+python3 "$stage/userland/mkeagl.py" "$stage/userland/src/eagl_slots.txt" "$mesa/src/mesa/glapi/glapi/registry/gl.xml" \
+    "$work/exported-gl.txt" "$gpu/eagl.c" > "$work/eagl_gen.h"
+"$cc" "${target[@]}" -Wno-deprecated-declarations -DSWEET_DIRECT_PANEL_FRAMES=0 -DSWEET_DIRECT_CHECKS=0 \
+    -I "$work" -I "$repo/userland/gpu" -I "$gpu" \
+    "$gpu/eagl.c" "$gpu/gl_osmesa.c" "$repo/userland/gpu/sweet-ca-uniforms.c" "$here/mesa/rodin-gpu-calls-stub.c" \
+    "$disk/libOSMesa.8.dylib" -lobjc -framework IOSurface -framework CoreFoundation -framework OpenGLES \
+    -framework IOKit -install_name /sweet/lib/libSweetEAGL.dylib -o "$disk/libSweetEAGL.dylib"
+"$cc" "${target[@]}" -Wall -framework IOKit -framework CoreFoundation -lobjc "$here/mesa/rodin-renderer-loader.c" \
     -install_name /sweet/lib/libSweetRendererLoader.dylib -o "$disk/libSweetRendererLoader.dylib"
+"$cc" "${target[@]}" -Wall -I "$mesa/include" \
+    "$here/mesa/gltest.c" "$disk/libOSMesa.8.dylib" -framework IOKit -framework CoreFoundation \
+    -install_name /sweet/lib/libRodinGLTest.dylib -o "$disk/libRodinGLTest.dylib"
 for f in "$disk"/*.dylib; do
     codesign --force --sign - --timestamp=none "$f"
     codesign --verify "$f"
     [ "$(xcrun lipo -archs "$f")" = arm64 ]
 done
-xcrun otool -L "$disk/libSweetRendererLoader.dylib" | grep -F /sweet/lib/libOSMesa.8.dylib
+xcrun otool -L "$disk/libSweetEAGL.dylib" | grep -F /sweet/lib/libOSMesa.8.dylib
+xcrun otool -L "$disk/libRodinGLTest.dylib" | grep -F /sweet/lib/libOSMesa.8.dylib
 ls -l "$disk"
 mb=$(( ($(du -sk "$disk" | cut -f1) / 1024) + 4 ))
 hdiutil create -size "${mb}m" -fs HFS+ -volname RodinMesa -layout NONE -srcfolder "$disk" -ov "$out/rodin-mesa"
@@ -90,4 +138,6 @@ pad=$(( (16384 - size % 16384) % 16384 ))
 [ "$pad" -eq 0 ] || dd if=/dev/zero bs=1 count="$pad" >> "$out/rodin-mesa.hfs" 2>/dev/null
 echo "rodin-mesa.hfs: $(stat -f %z "$out/rodin-mesa.hfs") bytes"
 cp "$mesa/docs/license.rst" "$out/Mesa-license.rst"
-(cd "$out" && shasum -a 256 rodin-mesa.hfs disk/libOSMesa.8.dylib disk/libSweetRendererLoader.dylib > SHA256SUMS)
+cp "$stage/CREDITS.md" "$out/CREDITS-topaz.md"
+printf 'ios-topaz %s\nhakios %s\nMesa %s %s\n' "$topaz" "$hakios" "$mesa_version" "$mesa_sha" > "$out/SOURCES.txt"
+(cd "$out" && shasum -a 256 rodin-mesa.hfs disk/*.dylib > SHA256SUMS)

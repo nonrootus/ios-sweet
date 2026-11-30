@@ -1,9 +1,9 @@
 /*
  * OpenGL on the Mali through Mesa's panfrost (OSMesa, RodinMaliGPU): a context, a clear, a triangle, the
- * pixels read back. Built as /sweet/lib/libSweetRendererLoader.dylib next to libOSMesa.8.dylib on a
- * renderer RAM disk (tools/build-rodin-mesa.sh); the GPU root's backboardd wrapper injects it into
- * backboardd when booted with sweetcagpu=1. It waits for RodinMaliGPU on a thread of its own and writes
- * to stderr (backboardd's goes to the console).
+ * pixels read back. Built as /sweet/lib/libRodinGLTest.dylib next to libOSMesa.8.dylib on a renderer RAM
+ * disk (tools/build-rodin-mesa.sh); the renderer loader (rodin-renderer-loader.c, which the GPU root's
+ * backboardd wrapper injects with sweetcagpu=1) loads it instead of EAGL when booted with rodingltest=1.
+ * It waits for RodinMaliGPU on a thread of its own and writes to stderr (backboardd's goes to the console).
  * Boot-args read from kern.bootargs, so an experiment needs only a new image, not a Mesa build:
  *   gltestenv=NAME:VALUE/NAME:VALUE  environment for Mesa, set before the context ('+' in a value is ','),
  *                                    e.g. gltestenv=PAN_MESA_DEBUG:linear+sync/PANDECODE_DUMP_FILE:stderr

@@ -121,7 +121,9 @@ python3 "$stage/userland/mkeagl.py" "$stage/userland/src/eagl_slots.txt" "$mesa/
     "$gpu/eagl.c" "$gpu/gl_osmesa.c" "$repo/userland/gpu/sweet-ca-uniforms.c" "$here/mesa/rodin-gpu-calls-stub.c" \
     "$disk/libOSMesa.8.dylib" -lobjc -framework IOSurface -framework CoreFoundation -framework OpenGLES \
     -framework IOKit -install_name /sweet/lib/libSweetEAGL.dylib -o "$disk/libSweetEAGL.dylib"
-"$cc" "${target[@]}" -Wall -framework IOKit -framework CoreFoundation -lobjc "$here/mesa/rodin-renderer-loader.c" \
+# experiment (branch codex/rodin-x7pro-gltestloader): the GL test itself as the injected loader, as up to mesa45
+"$cc" "${target[@]}" -Wall -I "$mesa/include" \
+    "$here/mesa/gltest.c" "$disk/libOSMesa.8.dylib" -framework IOKit -framework CoreFoundation \
     -install_name /sweet/lib/libSweetRendererLoader.dylib -o "$disk/libSweetRendererLoader.dylib"
 "$cc" "${target[@]}" -Wall -I "$mesa/include" \
     "$here/mesa/gltest.c" "$disk/libOSMesa.8.dylib" -framework IOKit -framework CoreFoundation \

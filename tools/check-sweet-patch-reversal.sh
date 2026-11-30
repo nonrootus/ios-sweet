@@ -286,3 +286,7 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0335 (rodin): CS_FAULT events logged and acknowledged, the queue sync object's error word logged.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0335-rodin-mali-cs-faults.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: group %u queue %u: CS_FAULT %08x' > /dev/null
+# 0336 (rodin): event log (submits, jobs done, waits, transfers, signals, pending signals fired); the ring's
+# FLUSH_CACHE2 uses LATEST_FLUSH_ID as of the submit.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0336-rodin-mali-event-log-flush-id.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: %llu us: submit group %u queue %u job %llu' > /dev/null

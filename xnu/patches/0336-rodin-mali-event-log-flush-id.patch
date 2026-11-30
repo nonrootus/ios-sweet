@@ -1,0 +1,145 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 8d1d35b..6531475 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -231,6 +231,35 @@ static inline void sh_from_gpu(void) { rodin_mali_gpu_to_cpu(sh_pa, sh_len); }
+ 
+ static volatile uint32_t *glb_in, *glb_out;
+ 
++/* ---- the event log (0336): submits, jobs done, waits, transfers, signals; the first kDbgLines ---- */
++static constexpr uint32_t kDbgLines = 120;
++static uint32_t dbg_left = kDbgLines;
++static uint64_t dbg_t0;
++
++static uint64_t
++dbg_us(void)
++{
++	uint64_t now = mach_absolute_time(), ns = 0;
++	if (!dbg_t0) {
++		dbg_t0 = now;
++	}
++	absolutetime_to_nanoseconds(now - dbg_t0, &ns);
++	return ns / 1000;
++}
++
++/* sync op k as " W/S h<handle>:<point>" (wait or signal; point 0 = binary), "" past the end */
++static const char *
++dbg_op(const sync_op *ops, uint32_t n, uint32_t k)
++{
++	static char buf[4][40];
++	if (k >= n) {
++		return "";
++	}
++	snprintf(buf[k], sizeof(buf[k]), " %c h%u:%llu", (ops[k].flags & 0x80000000u) ? 'S' : 'W', ops[k].handle,
++	    (ops[k].flags & 0xff) == 1 ? ops[k].timeline_value : 0ULL);
++	return buf[k];
++}
++
+ /* ---- page tables (4 KiB pages from a contiguous pool) ---- */
+ static uint64_t
+ table_alloc(void)
+@@ -537,6 +566,11 @@ pend_settle(void)
+ 			if (d) {
+ 				d->value = p->binary ? 1 : (d->value > p->dst_value ? d->value : p->dst_value);
+ 			}
++			if (dbg_left) {
++				dbg_left--;
++				IOLog("RODIN MALI GPU: %llu us: pending signal h%u:%llu fired (source h%u:%llu / group %u queue %u job %llu)\n",
++				    dbg_us(), p->dst, p->binary ? 0ULL : p->dst_value, p->src, p->point, p->g + 1, p->q, p->point);
++			}
+ 			p->owner = NULL;
+ 			any = true;
+ 		}
+@@ -1108,12 +1142,21 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 			}
+ 		}
+ 		q->job_count++;
++		/* the flush ID as of now (after the CPU wrote the job's memory), not Mesa's earlier read of the USER
++		 * page: FLUSH_CACHE2 then cleans and invalidates the GPU caches unless a flush came after this */
++		uint32_t flush = rd(kUserPage);
++		if (dbg_left) {
++			dbg_left--;
++			IOLog("RODIN MALI GPU: %llu us: submit group %u queue %u job %llu, stream 0x%llx + 0x%x, flush ID %u (Mesa "
++			    "%u), %u sync ops:%s%s%s%s\n", dbg_us(), r->group_handle, qs.queue_index, j->seqno, qs.stream_addr,
++			    qs.stream_size, flush, qs.latest_flush, nops, dbg_op(ops, nops, 0), dbg_op(ops, nops, 1),
++			    dbg_op(ops, nops, 2), dbg_op(ops, nops, 3));
++		}
+ 		if (qs.stream_size) {
+-			q->insert += ring_job(q, g->syncs_va + 16 * qs.queue_index, qs.stream_addr, qs.stream_size,
+-			    qs.latest_flush);
++			q->insert += ring_job(q, g->syncs_va + 16 * qs.queue_index, qs.stream_addr, qs.stream_size, flush);
+ 		} else {
+ 			/* nothing to run: only the sequence number (the signals then follow the queue's order) */
+-			q->insert += ring_job(q, g->syncs_va + 16 * qs.queue_index, 0, 0, qs.latest_flush);
++			q->insert += ring_job(q, g->syncs_va + 16 * qs.queue_index, 0, 0, flush);
+ 		}
+ 		*(volatile uint64_t *)q->uin = q->insert;       /* CS_INSERT */
+ 		rodin_mali_cpu_to_gpu(q->uin_pa, 64);
+@@ -1298,6 +1341,11 @@ rodin_mali_complete(void)
+ 					}
+ 				}
+ 				q->completed = j->seqno;
++				if (dbg_left) {
++					dbg_left--;
++					IOLog("RODIN MALI GPU: %llu us: done group %u queue %u job %llu (seqno %llu, error word %llx)\n",
++					    dbg_us(), s + 1, i, j->seqno, done, seq[2 * i + 1]);
++				}
+ 				q->job_head = (q->job_head + 1) % kMaxJobs;
+ 				q->job_count--;
+ 			}
+@@ -1577,8 +1625,19 @@ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			}
+ 		}
+ 		uint32_t first = 0;
++		uint64_t t_in = dbg_us(), v_in = 0;
++		IOLockLock(dev_lock);
++		RMSync *s0 = sync(h[0]);
++		v_in = s0 ? s0->value : ~0ULL;
++		IOLockUnlock(dev_lock);
+ 		res = syncWait(h, pt, n, ((tl ? r.stw.flags : r.sw.flags) & 1) != 0, tl ? r.stw.timeout_nsec : r.sw.timeout_nsec,
+ 		    &first);
++		if (dbg_left) {
++			dbg_left--;
++			IOLog("RODIN MALI GPU: %llu us: wait%s %u objects (h%u:%llu, value %llu at entry), flags %x, timeout %lld ns: "
++			    "0x%x after %llu us\n", t_in, tl ? " (timeline)" : "", n, h[0], pt[0], v_in, tl ? r.stw.flags : r.sw.flags,
++			    tl ? r.stw.timeout_nsec : r.sw.timeout_nsec, res, dbg_us() - t_in);
++		}
+ 		if (tl) {
+ 			r.stw.first_signaled = first;
+ 		} else {
+@@ -1607,6 +1666,11 @@ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 				res = kIOReturnBadArgument;
+ 				break;
+ 			}
++			if (dbg_left && selector != kSyncobjQuery) {
++				dbg_left--;
++				IOLog("RODIN MALI GPU: %llu us: %s h%u:%llu (value %llu)\n", dbg_us(), selector == kSyncobjReset ? "reset" :
++				    selector == kSyncobjSignal ? "signal" : "timeline signal", h[i], tl ? pt[i] : 0ULL, so->value);
++			}
+ 			if (selector == kSyncobjReset) {
+ 				pend_drop_binary(this, h[i]);
+ 				so->value = 0;
+@@ -1616,6 +1680,10 @@ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			} else if (selector == kSyncobjTimelineSignal) {
+ 				so->value = pt[i] > so->value ? pt[i] : so->value;
+ 			} else {
++				if (dbg_left) {
++					dbg_left--;
++					IOLog("RODIN MALI GPU: %llu us: query h%u: value %llu\n", dbg_us(), h[i], so->value);
++				}
+ 				pt[i] = so->value;
+ 			}
+ 		}
+@@ -1659,6 +1727,12 @@ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			    dep.point)) {
+ 				res = kIOReturnNoResources;
+ 			}
++			if (dbg_left) {
++				dbg_left--;
++				IOLog("RODIN MALI GPU: %llu us: transfer h%u:%llu (value %llu) -> h%u:%llu: %s, dst value %llu\n", dbg_us(),
++				    r.st.src_handle, r.st.src_point, src->value, r.st.dst_handle, r.st.dst_point,
++				    now ? "now" : none ? "none" : "pending", dst->value);
++			}
+ 		}
+ 		IOLockUnlock(dev_lock);
+ 		break;

@@ -1,0 +1,54 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 53ec95c..842617c 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -362,6 +362,17 @@ mmu_flush(uint32_t as, uint64_t va, uint64_t size)
+ 	(void)poll(base + 0x28, 1, 0, 10000);
+ }
+ 
++/*
++ * The MEMATTR index of cached GPU mappings (0338). kbase on an ACE-Lite system maps memory that is to be
++ * coherent with the CPU at index 0 (or 3: both 0x88, write-back, outer implementation-defined) with the PTE's
++ * outer-shareable bits; index 6 (0x08, "shared between MCU and host") is for the firmware interface, which
++ * the host keeps by hand. Up to 0337 user BOs were at 6: the GPU neither saw the CPU's cached writes nor
++ * cleared the CPU's lines with its own (xnu49: CoreAnimation's vertices garbage; xnu50: Mesa's batch state
++ * word still ~0 after a clean job). Boot-arg rodingpuattr=N picks another index for experiments.
++ */
++static uint32_t user_attr_index = 0;
++static int user_wc;                     /* rodingpuwc=1: user BO mappings write-combined (clientMemoryForType) */
++
+ static int
+ vm_map(RMVm *vm, uint64_t va, RMBo *bo, uint64_t off, uint64_t size, uint32_t flags)
+ {
+@@ -370,7 +381,8 @@ vm_map(RMVm *vm, uint64_t va, RMBo *bo, uint64_t off, uint64_t size, uint32_t fl
+ 	if (flags & 2) {
+ 		attrs |= 1ULL << 54;                            /* NOEXEC */
+ 	}
+-	attrs |= (flags & 4) ? 5ULL << 2 : (6ULL << 2 | 2ULL << 8); /* UNCACHED, else coherent (ACE-Lite) */
++	/* UNCACHED, else coherent (ACE-Lite: write-back, outer shareable) */
++	attrs |= (flags & 4) ? 5ULL << 2 : ((uint64_t)(user_attr_index & 7) << 2 | 2ULL << 8);
+ 	for (uint64_t p = 0; p < size; p += 4096) {
+ 		IOByteCount len = 0;
+ 		addr64_t pa = bo->mem->getPhysicalSegment(off + p, &len, kIOMemoryMapperNone);
+@@ -679,7 +691,9 @@ RodinMaliUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOM
+ 	if (b) {
+ 		b->mem->retain();
+ 		*memory = b->mem;
+-		*options = 0;
++		/* rodingpuwc=1 (0338): user mappings write-combined (uncached), as Linux maps BOs of a GPU that is not
++		 * coherent: right whatever the interconnect does, slow for the CPU's reads */
++		*options = user_wc ? kIOMapWriteCombineCache : 0;
+ 	}
+ 	IOLockUnlock(dev_lock);
+ 	return b ? kIOReturnSuccess : kIOReturnBadArgument;
+@@ -1928,6 +1942,10 @@ RodinMaliStart(void)
+ 	glb_out = shp(gl[3]);
+ 	glb_timers();
+ 	dump_setup();
++	(void)PE_parse_boot_argn("rodingpuattr", &user_attr_index, sizeof(user_attr_index));
++	(void)PE_parse_boot_argn("rodingpuwc", &user_wc, sizeof(user_wc));
++	IOLog("RODIN MALI GPU: user BOs at MEMATTR index %u (0x%02llx), outer shareable; user mappings %s\n",
++	    user_attr_index & 7, (kMemattr >> (8 * (user_attr_index & 7))) & 0xff, user_wc ? "write-combined" : "cached");
+ 	thread_t th;
+ 	if (kernel_thread_start((thread_continue_t)completion_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);

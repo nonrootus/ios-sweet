@@ -294,5 +294,10 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp 
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: %llu us: submit group %u queue %u job %llu' > /dev/null
 # 0337 (rodin): sync objects created SIGNALED signal point 0 only (the VM timeline's point 1 passed early);
 # GPU memory dumps after chosen jobs (rodingpudump=VA:LEN,..., rodingpudumpjobs=mask).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0337-rodin-mali-sync-point0-dumps.patch"
+# 0338 changed 0337's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0337-rodin-mali-sync-point0-dumps.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: dump group %u job %llu 0x%llx' > /dev/null
+# 0338 (rodin): user BOs mapped at MEMATTR index 0 + outer shareable (kbase's coherent ACE-Lite memory),
+# not 6 (the firmware's "shared" type): rodingpuattr=N picks the index, rodingpuwc=1 maps BOs write-combined.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0338-rodin-mali-coherent-user-memory.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: user BOs at MEMATTR index %u' > /dev/null

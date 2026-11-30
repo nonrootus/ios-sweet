@@ -281,12 +281,18 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0333-rodin-mali-stall-status.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU:   sync word at 0x%llx' > /dev/null
 # 0334 (rodin): GLB power-off/progress/idle timers (the firmware powers the cores itself), MCU status changes told.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0334-rodin-mali-glb-timers.patch"
+# 0337 changed 0334's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0334-rodin-mali-glb-timers.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: timers (CNTFRQ %llu)' > /dev/null
 # 0335 (rodin): CS_FAULT events logged and acknowledged, the queue sync object's error word logged.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0335-rodin-mali-cs-faults.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: group %u queue %u: CS_FAULT %08x' > /dev/null
 # 0336 (rodin): event log (submits, jobs done, waits, transfers, signals, pending signals fired); the ring's
 # FLUSH_CACHE2 uses LATEST_FLUSH_ID as of the submit.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0336-rodin-mali-event-log-flush-id.patch"
+# 0337 changed 0336's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0336-rodin-mali-event-log-flush-id.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: %llu us: submit group %u queue %u job %llu' > /dev/null
+# 0337 (rodin): sync objects created SIGNALED signal point 0 only (the VM timeline's point 1 passed early);
+# GPU memory dumps after chosen jobs (rodingpudump=VA:LEN,..., rodingpudumpjobs=mask).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0337-rodin-mali-sync-point0-dumps.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: dump group %u job %llu 0x%llx' > /dev/null

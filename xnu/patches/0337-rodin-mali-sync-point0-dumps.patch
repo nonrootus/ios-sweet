@@ -1,0 +1,222 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 6531475..53ec95c 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -189,9 +189,21 @@ struct RMHeap {
+ 
+ struct RMSync {
+ 	bool used;
++	bool stub;                      /* created signalled: point 0's fence is there, the timeline still at 0 */
+ 	uint64_t value;                 /* binary: 1 signalled; timeline: the point reached */
+ };
+ 
++/*
++ * Point 0 is the binary fence (DRM: a binary wait, or a timeline wait for point 0): signalled once the value is
++ * not 0, or since a SIGNALED creation. Points 1... are the timeline's. (xnu47: Mesa creates the VM timeline
++ * SIGNALED, and taking that as value 1 let the wait for the first frame's point 1 pass before the GPU ran it.)
++ */
++static inline bool
++sync_reached(const RMSync *so, uint64_t point)
++{
++	return point ? so->value >= point : (so->value != 0 || so->stub);
++}
++
+ static IOLock *dev_lock;
+ static IOBufferMemoryDescriptor *table_pool;
+ static uint64_t table_pa;
+@@ -1092,7 +1104,7 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		/* waits first, here (the jobs they wait for were submitted before) */
+ 		for (uint32_t k = 0; k < nops; k++) {
+ 			if (!(ops[k].flags & 0x80000000u)) {
+-				uint64_t pt = (ops[k].flags & 0xff) == 1 ? ops[k].timeline_value : 1;
++				uint64_t pt = (ops[k].flags & 0xff) == 1 ? ops[k].timeline_value : 0;
+ 				(void)syncWait(&ops[k].handle, &pt, 1, true, 5000000000LL, NULL);
+ 			}
+ 		}
+@@ -1131,6 +1143,7 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 				/* a binary sync object's fence is this job now (transfers from it follow the job) */
+ 				pend_drop_binary(this, ops[k].handle);
+ 				so->value = 0;
++				so->stub = false;
+ 				if (pend_add(this, ops[k].handle, true, 1, 0, r->group_handle - 1, qs.queue_index, j->seqno)) {
+ 					continue;
+ 				}
+@@ -1197,6 +1210,91 @@ csg_status_update(RMGroup *g)
+ 	return false;
+ }
+ 
++/*
++ * GPU memory dumps (0337), for looking at what a job left behind without a new kernel: boot-arg
++ * rodingpudump=VA:LEN,VA:LEN,... (hex GPU VAs of the job's VM, hex byte counts up to 0x200, up to 8 ranges),
++ * dumped after each job whose sequence number's bit is set in rodingpudumpjobs (default 0x8: job 3).
++ */
++struct RMDump { uint64_t va; uint32_t len; };
++static RMDump dumps[8];
++static uint32_t ndumps;
++static uint64_t dump_jobs;
++
++static uint64_t
++hexnum(const char **p)
++{
++	const char *s = *p;
++	uint64_t v = 0;
++	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
++		s += 2;
++	}
++	for (;; s++) {
++		char c = *s;
++		uint32_t d;
++		if (c >= '0' && c <= '9') {
++			d = (uint32_t)(c - '0');
++		} else if (c >= 'a' && c <= 'f') {
++			d = (uint32_t)(c - 'a' + 10);
++		} else if (c >= 'A' && c <= 'F') {
++			d = (uint32_t)(c - 'A' + 10);
++		} else {
++			break;
++		}
++		v = v << 4 | d;
++	}
++	*p = s;
++	return v;
++}
++
++static void
++dump_setup(void)
++{
++	char buf[256];
++	bzero(buf, sizeof(buf));
++	if (!PE_parse_boot_arg_str("rodingpudump", buf, sizeof(buf) - 1)) {
++		return;
++	}
++	uint32_t jobs = 0x8;
++	PE_parse_boot_argn("rodingpudumpjobs", &jobs, sizeof(jobs));
++	dump_jobs = jobs;
++	const char *p = buf;
++	while (*p && ndumps < 8) {
++		uint64_t va = hexnum(&p);
++		uint32_t len = 0x40;
++		if (*p == ':') {
++			p++;
++			len = (uint32_t)hexnum(&p);
++		}
++		len = len > 0x200 ? 0x200 : len;
++		dumps[ndumps].va = va & ~7ULL;
++		dumps[ndumps].len = (len + 7) & ~7u;
++		ndumps++;
++		while (*p && *p != ',') {
++			p++;
++		}
++		if (*p == ',') {
++			p++;
++		}
++	}
++	IOLog("RODIN MALI GPU: %u memory dumps after jobs 0x%llx\n", ndumps, dump_jobs);
++}
++
++static void
++dump_job(RMVm *vm, uint32_t group, uint64_t seqno)
++{
++	for (uint32_t d = 0; d < ndumps; d++) {
++		for (uint32_t off = 0; off < dumps[d].len; off += 32) {
++			uint64_t w[4] = { 0 };
++			bool bad = false;
++			for (uint32_t k = 0; k < 4 && off + 8 * k < dumps[d].len; k++) {
++				bad |= !vm_read64(vm, dumps[d].va + off + 8 * k, &w[k]);
++			}
++			IOLog("RODIN MALI GPU: dump group %u job %llu 0x%llx: %016llx %016llx %016llx %016llx%s\n", group, seqno,
++			    dumps[d].va + off, w[0], w[1], w[2], w[3], bad ? " (part unmapped)" : "");
++		}
++	}
++}
++
+ /*
+  * A queue with jobs and none done for 2 s (and again at 6 s): its command stream's state (the CS output
+  * block after a status update, the user output page, the stream around CMD_PTR, the word a sync wait
+@@ -1346,6 +1444,9 @@ rodin_mali_complete(void)
+ 					IOLog("RODIN MALI GPU: %llu us: done group %u queue %u job %llu (seqno %llu, error word %llx)\n",
+ 					    dbg_us(), s + 1, i, j->seqno, done, seq[2 * i + 1]);
+ 				}
++				if (j->seqno < 64 && (dump_jobs & (1ULL << j->seqno))) {
++					dump_job(&vms[g->vm_id], s + 1, j->seqno);
++				}
+ 				q->job_head = (q->job_head + 1) % kMaxJobs;
+ 				q->job_count--;
+ 			}
+@@ -1424,7 +1525,7 @@ RodinMaliUserClient::syncWait(const uint32_t *h, const uint64_t *points, uint32_
+ 				IOLockUnlock(dev_lock);
+ 				return kIOReturnBadArgument;
+ 			}
+-			if (so->value >= points[i]) {
++			if (sync_reached(so, points[i])) {
+ 				done++;
+ 				if (firstdone == n) {
+ 					firstdone = i;
+@@ -1584,7 +1685,8 @@ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		}
+ 		if (h < kMaxSyncobjs) {
+ 			syncs[h].used = true;
+-			syncs[h].value = (r.sc.flags & 1) ? 1 : 0;
++			syncs[h].value = 0;
++			syncs[h].stub = (r.sc.flags & 1) != 0;
+ 			r.sc.handle = h;
+ 			res = kIOReturnSuccess;
+ 		} else {
+@@ -1613,17 +1715,12 @@ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			break;
+ 		}
+ 		for (uint32_t i = 0; i < n; i++) {
+-			pt[i] = 1;
++			pt[i] = 0;                              /* binary waits: point 0 */
+ 		}
+ 		if (tl && copyin((user_addr_t)r.stw.points, pt, n * 8)) {
+ 			res = kIOReturnBadArgument;
+ 			break;
+ 		}
+-		if (tl) {
+-			for (uint32_t i = 0; i < n; i++) {
+-				pt[i] = pt[i] ? pt[i] : 1;
+-			}
+-		}
+ 		uint32_t first = 0;
+ 		uint64_t t_in = dbg_us(), v_in = 0;
+ 		IOLockLock(dev_lock);
+@@ -1674,11 +1771,12 @@ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			if (selector == kSyncobjReset) {
+ 				pend_drop_binary(this, h[i]);
+ 				so->value = 0;
++				so->stub = false;
+ 			} else if (selector == kSyncobjSignal) {
+ 				pend_drop_binary(this, h[i]);
+ 				so->value = so->value ? so->value : 1;
+ 			} else if (selector == kSyncobjTimelineSignal) {
+-				so->value = pt[i] > so->value ? pt[i] : so->value;
++				so->value = pt[i] > so->value ? pt[i] : (so->value ? so->value : (pt[i] ? 0 : 1));
+ 			} else {
+ 				if (dbg_left) {
+ 					dbg_left--;
+@@ -1710,7 +1808,7 @@ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 				if (p) {
+ 					dep = *p;
+ 				} else {
+-					now = src->value != 0;
++					now = sync_reached(src, 0);
+ 					none = !now;
+ 				}
+ 			}
+@@ -1718,6 +1816,7 @@ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			if (!r.st.dst_point) {
+ 				pend_drop_binary(this, r.st.dst_handle);
+ 				dst->value = now ? 1 : 0;
++				dst->stub = false;
+ 				if (!now && !none && !pend_add(this, r.st.dst_handle, true, 1, dep.src, dep.g, dep.q, dep.point)) {
+ 					res = kIOReturnNoResources;
+ 				}
+@@ -1828,6 +1927,7 @@ RodinMaliStart(void)
+ 	glb_in = shp(gl[2]);
+ 	glb_out = shp(gl[3]);
+ 	glb_timers();
++	dump_setup();
+ 	thread_t th;
+ 	if (kernel_thread_start((thread_continue_t)completion_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);

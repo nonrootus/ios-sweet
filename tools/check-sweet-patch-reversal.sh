@@ -317,3 +317,6 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp 
 # after a successful wait that follows a completed job (rodingpusync: 0 none, 1 that, 2 also before each job).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0342-rodin-mali-cpu-cache-sync.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: CPU caches of %u BOs' > /dev/null
+# 0343 (rodin): CPU cache maintenance with DC CVAC/CIVAC by the physical aperture's address (XNU's
+# flush_dcache64/clean_dcache64 are a DSB only under __ARM_COHERENT_IO__: every clean up to 0342 did nothing).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0343-rodin-mali-real-dc-maintenance.patch"

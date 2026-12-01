@@ -1,0 +1,47 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 649e130..9fe9b82 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -49,6 +49,42 @@ void thread_deallocate(thread_t thread);
+ extern vm_map_address_t phystokv(uint64_t pa);
+ }
+ 
++/*
++ * CPU cache maintenance by physical address (0343). XNU's flush_dcache64 and clean_dcache64, which
++ * rodin_mali_cpu_to_gpu/rodin_mali_gpu_to_cpu called, are a DSB and nothing else on this kernel: Apple's SoCs are
++ * I/O-coherent (__ARM_COHERENT_IO__, FlushPoC_DcacheRegion "Fully Coherent"). Every clean and invalidate up to
++ * 0342 did nothing (0340's zeros stayed dirty in the CPU's caches and the GPU's snoops read them: xnu63; 0342's
++ * syncs changed nothing: xnu68). Here DC CVAC / DC CIVAC to the point of coherency on each 64-byte line, by the
++ * physical aperture's address, 4 KiB at a time.
++ */
++static void
++dc_range(uint64_t pa, uint64_t len, bool invalidate)
++{
++	if (!len) {
++		return;
++	}
++	const uint64_t end = pa + len;
++	pa &= ~63ULL;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	while (pa < end) {
++		uint64_t stop = (pa | 0xfffULL) + 1;
++		if (stop > end) {
++			stop = end;
++		}
++		uintptr_t va = (uintptr_t)phystokv(pa);
++		for (; pa < stop; pa += 64, va += 64) {
++			if (invalidate) {
++				__asm__ volatile ("dc civac, %0" : : "r"(va) : "memory");
++			} else {
++				__asm__ volatile ("dc cvac, %0" : : "r"(va) : "memory");
++			}
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++#define rodin_mali_cpu_to_gpu(pa, len) dc_range((pa), (len), false)
++#define rodin_mali_gpu_to_cpu(pa, len) dc_range((pa), (len), true)
++
+ /* ---- the UAPI (panthor_drm.h, drm.h) ---- */
+ enum : uint32_t {
+ 	kGemClose = 0x09,

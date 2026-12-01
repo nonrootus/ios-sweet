@@ -1,0 +1,88 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 9fe9b82..3e6610e 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -1145,27 +1145,42 @@ RodinMaliUserClient::groupDestroy(uint32_t handle)
+ 
+ /*
+  * The kernel's part of a job, in the queue's ring (registers r124-r127, the unpreserved ones: the
+- * shape of panthor's prepare_job): caches flushed as of the program's latest flush ID, the program's
+- * stream called, every scoreboard waited for, the queue's sequence number incremented (system scope),
+- * an error barrier.
++ * shape of panthor's prepare_job): caches flushed, the program's stream called, every scoreboard waited
++ * for, caches flushed again (0344), the queue's sequence number incremented (system scope), an error
++ * barrier.
++ *
++ * 0344 (rodingpuflush bit 0): the flush before the CALL with flush ID 0, unconditional. A non-zero ID
++ * makes the hardware skip the flush when one came after that ID (Mesa: "treat the cache flush as already
++ * completed and skip the invalidate"), and since 0341's GPU_COMMAND flush after the ID was read it was
++ * always skipped. Bit 1: after the program's stream, another FLUSH_CACHE2 (flush ID 0: r127, d126's high
++ * half), waited for, as hakios-klimt's ring does. xnu66-70 read back the previous job's picture for some
++ * jobs at a reused stream address (frame 2 as frame 1; CA cases 0, 2, 3), whatever the CPU's caches did.
+  */
++static uint32_t ring_flush = 7;
++static const uint32_t kRingJob = 13 * 8;                /* bytes of ring a job takes */
++
+ static uint32_t
+ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t flush_id)
+ {
+ 	const uint64_t A = kRegs - 4, V = kRegs - 2;
++	const uint64_t pre_id = (ring_flush & 1) ? 0 : flush_id;
++	const bool post = (ring_flush & 2) != 0;
+ 	uint64_t ins[] = {
+-		(uint64_t)flush_id | V << 48 | 2ULL << 56,                              /* MOVE32 r126 = flush id */
++		pre_id | V << 48 | 2ULL << 56,                                         /* MOVE32 r126 = flush id */
+ 		3 | 3 << 4 | 2 << 8 | V << 40 | 0ULL << 48 | 36ULL << 56,                /* FLUSH_CACHE2 -> slot 0 */
+ 		(stream & 0xffffffffffffULL) | A << 48 | 1ULL << 56,                    /* MOVE48 d124 = stream */
+ 		(uint64_t)size | V << 48 | 2ULL << 56,                                  /* MOVE32 r126 = size */
+ 		1ULL << 16 | 3ULL << 56,                                                /* WAIT slot 0 */
+ 		size ? (V << 32 | A << 40 | 32ULL << 56) : 0,                           /* CALL d124, r126 (or NOP) */
+ 		(sync_va & 0xffffffffffffULL) | A << 48 | 1ULL << 56,                   /* MOVE48 d124 = seqno */
+-		1ULL | V << 48 | 1ULL << 56,                                            /* MOVE48 d126 = 1 */
++		1ULL | V << 48 | 1ULL << 56,                                            /* MOVE48 d126 = 1 (r127 = 0) */
+ 		0xffffULL << 16 | 3ULL << 56,                                           /* WAIT all */
++		post ? (3 | 3 << 4 | 2 << 8 | (V + 1) << 40 | 0ULL << 48 | 36ULL << 56) : 0, /* FLUSH_CACHE2, id r127 */
++		post ? (1ULL << 16 | 3ULL << 56) : 0,                                   /* WAIT slot 0 (or NOPs) */
+ 		1 | 0 << 1 | V << 32 | A << 40 | 51ULL << 56,                           /* SYNC_ADD64 [d124] += d126 */
+ 		47ULL << 56,                                                            /* ERROR_BARRIER */
+ 	};
++	static_assert(sizeof(ins) == kRingJob, "ring job size");
+ 	uint8_t *ring = (uint8_t *)q->ring.mem->getBytesNoCopy();
+ 	for (uint32_t i = 0; i < sizeof(ins) / 8; i++) {
+ 		*(uint64_t *)(ring + ((q->insert + i * 8) & (q->ring_size - 1))) = ins[i];
+@@ -1210,7 +1225,7 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 			return kIOReturnBadArgument;
+ 		}
+ 		RMQueue *q = &g->q[qs.queue_index];
+-		uint32_t room = q->ring_size / 88 - 1;          /* a job is 11 instructions */
++		uint32_t room = q->ring_size / kRingJob - 1;    /* a job is 13 instructions */
+ 		if (room > kMaxJobs) {
+ 			room = kMaxJobs;
+ 		}
+@@ -1276,7 +1291,12 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		if (cpu_sync >= 2) {
+ 			cpuSyncLocked("before a job");
+ 		}
+-		gpu_flush_caches();
++		if (ring_flush & 4) {
++			/* 0344: the VM's whole range locked, the GPU caches flushed, unlocked: its TLB entries go too */
++			mmu_flush(vms[g->vm_id].as, 0, vms[g->vm_id].user_range);
++		} else {
++			gpu_flush_caches();
++		}
+ 		*(volatile uint64_t *)q->uin = q->insert;       /* CS_INSERT */
+ 		rodin_mali_cpu_to_gpu(q->uin_pa, 64);
+ 		wr(kDoorbells + (g->slot + 1) * 0x10000, 1);
+@@ -2081,9 +2101,10 @@ RodinMaliStart(void)
+ 	(void)PE_parse_boot_argn("rodingpuattr", &user_attr_index, sizeof(user_attr_index));
+ 	(void)PE_parse_boot_argn("rodingpuwc", &user_wc, sizeof(user_wc));
+ 	(void)PE_parse_boot_argn("rodingpusync", &cpu_sync, sizeof(cpu_sync));
++	(void)PE_parse_boot_argn("rodingpuflush", &ring_flush, sizeof(ring_flush));
+ 	IOLog("RODIN MALI GPU: user BOs at MEMATTR index %u (0x%02llx), outer shareable; user mappings %s; CPU cache "
+-	    "sync %d\n", user_attr_index & 7, (kMemattr >> (8 * (user_attr_index & 7))) & 0xff,
+-	    user_wc ? "write-combined" : "cached", cpu_sync);
++	    "sync %d; ring flushes %u\n", user_attr_index & 7, (kMemattr >> (8 * (user_attr_index & 7))) & 0xff,
++	    user_wc ? "write-combined" : "cached", cpu_sync, ring_flush);
+ 	thread_t th;
+ 	if (kernel_thread_start((thread_continue_t)completion_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);

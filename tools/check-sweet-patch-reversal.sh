@@ -315,8 +315,13 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp 
 # 0342 (rodin): user BO mappings cached by default (the GPU snoops the CPU caches: write-combined left it
 # reading stale lines of cacheable aliases); every BO of a client cleaned and invalidated in the CPU caches
 # after a successful wait that follows a completed job (rodingpusync: 0 none, 1 that, 2 also before each job).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0342-rodin-mali-cpu-cache-sync.patch"
+# 0344 changed 0342's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0342-rodin-mali-cpu-cache-sync.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: CPU caches of %u BOs' > /dev/null
 # 0343 (rodin): CPU cache maintenance with DC CVAC/CIVAC by the physical aperture's address (XNU's
 # flush_dcache64/clean_dcache64 are a DSB only under __ARM_COHERENT_IO__: every clean up to 0342 did nothing).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0343-rodin-mali-real-dc-maintenance.patch"
+# 0344 (rodin): the ring's flush before the CALL unconditional (flush ID 0), a second one after the
+# program's stream, the VM's TLB flushed before each job (rodingpuflush bits 0-2, default 7).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0344-rodin-mali-unconditional-ring-flushes.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'ring flushes %u' > /dev/null

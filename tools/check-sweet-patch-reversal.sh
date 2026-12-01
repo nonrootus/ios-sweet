@@ -310,4 +310,10 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0339-rodin
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0340-rodin-mali-bo-cache-flush.patch"
 # 0341 (rodin): GPU caches flushed (GPU_COMMAND) before every job, whatever the flush ID; user BO mappings
 # write-combined and GPU attribute index 6 by default (hakios-klimt's way).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0341-rodin-mali-flush-at-submit-wc.patch"
+# 0342 changed 0341's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0341-rodin-mali-flush-at-submit-wc.patch"
+# 0342 (rodin): user BO mappings cached by default (the GPU snoops the CPU caches: write-combined left it
+# reading stale lines of cacheable aliases); every BO of a client cleaned and invalidated in the CPU caches
+# after a successful wait that follows a completed job (rodingpusync: 0 none, 1 that, 2 also before each job).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0342-rodin-mali-cpu-cache-sync.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: CPU caches of %u BOs' > /dev/null

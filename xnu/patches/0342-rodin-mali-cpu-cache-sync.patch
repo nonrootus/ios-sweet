@@ -1,0 +1,135 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index ae13b36..649e130 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -380,12 +380,21 @@ mmu_flush(uint32_t as, uint64_t va, uint64_t size)
+  */
+ static uint32_t user_attr_index = 6;
+ /*
+- * User BO mappings write-combined by default (0341), as hakios-klimt maps its Mali's buffers: what a program writes
+- * goes to memory, where the GPU reads it, and what the GPU writes is read from memory. Index 0 with cached mappings
+- * (0338) stalled; index 6 with cached mappings left the GPU reading what the CPU had not written back. rodingpuwc=0
+- * for cached mappings.
++ * User BO mappings cached (0342; rodingpuwc=1 for write-combined, 0341's default). The GPU's reads snoop the CPU's
++ * caches (ACE-Lite, as the DT says): with write-combined user mappings the cacheable aliases of the same pages (the
++ * kernel's mapping of the BO, the physical aperture) kept clean lines of old zeros and the GPU read those (xnu63:
++ * every vertex at (0,0)); cached mappings with the flush before each job drew (xnu64).
+  */
+-static int user_wc = 1;
++static int user_wc = 0;
++/*
++ * What the GPU writes does not leave the CPU's lines (xnu66: frame 2 read back as frame 1, the CA test's first
++ * case as the previous context's picture), and Mesa's gallium driver does no cache maintenance of its own. So the
++ * kernel does it (rodingpusync): 1 (default) cleans and invalidates every BO of a client when one of its waits
++ * succeeds after a job of it completed (the CPU reads what the GPU wrote only after such a wait); 2 also before
++ * each job (no dirty CPU line of the program's is then written back over what the GPU writes); 0 none.
++ */
++static int cpu_sync = 1;
++static uint32_t cpu_sync_told;
+ 
+ static int
+ vm_map(RMVm *vm, uint64_t va, RMBo *bo, uint64_t off, uint64_t size, uint32_t flags)
+@@ -501,6 +510,7 @@ class RodinMaliUserClient : public IOUserClient {
+ 	RMBo *bos;                      /* by handle */
+ 	RMSync *syncs;
+ 	RMHeap heaps[16];
++	bool cpu_stale;                 /* a job of this client completed since the last cpuSync (under dev_lock) */
+ 	friend void rodin_mali_complete(void);
+ 	friend struct RMGroupOps;
+ public:
+@@ -519,6 +529,7 @@ public:
+ 	    uint32_t *first);
+ 	RMSync *sync(uint32_t h) { return (h && h < kMaxSyncobjs && syncs[h].used) ? &syncs[h] : NULL; }
+ 	RMBo *bo(uint32_t h) { return (h && h < kMaxHandles && bos[h].mem) ? &bos[h] : NULL; }
++	void cpuSyncLocked(const char *why);
+ 	virtual bool initWithTask(task_t task, void *sid, UInt32 type, OSDictionary *props) APPLE_KEXT_OVERRIDE;
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	virtual IOReturn clientClose() APPLE_KEXT_OVERRIDE;
+@@ -1226,6 +1237,9 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		 * addresses Mesa reuses (descriptors, tiler context, vertices): xnu55-59 drew no geometry, CoreAnimation's
+ 		 * vertices fell to (0,0); xnu48/57 drew by timing.
+ 		 */
++		if (cpu_sync >= 2) {
++			cpuSyncLocked("before a job");
++		}
+ 		gpu_flush_caches();
+ 		*(volatile uint64_t *)q->uin = q->insert;       /* CS_INSERT */
+ 		rodin_mali_cpu_to_gpu(q->uin_pa, 64);
+@@ -1495,6 +1509,7 @@ rodin_mali_complete(void)
+ 					}
+ 				}
+ 				q->completed = j->seqno;
++				g->owner->cpu_stale = true;
+ 				if (dbg_left) {
+ 					dbg_left--;
+ 					IOLog("RODIN MALI GPU: %llu us: done group %u queue %u job %llu (seqno %llu, error word %llx)\n",
+@@ -1651,6 +1666,41 @@ RodinMaliUserClient::heapCreate(tiler_heap_create *r)
+ 	return kIOReturnSuccess;
+ }
+ 
++/* (under dev_lock) every BO of this client cleaned and invalidated in the CPU's caches, by physical segment */
++void
++RodinMaliUserClient::cpuSyncLocked(const char *why)
++{
++	uint64_t t0 = mach_absolute_time(), bytes = 0, ns = 0;
++	uint32_t nbos = 0;
++	for (uint32_t h = 1; h < kMaxHandles; h++) {
++		RMBo *b = &bos[h];
++		if (!b->mem) {
++			continue;
++		}
++		nbos++;
++		for (uint64_t off = 0; off < b->size;) {
++			IOByteCount len = 0;
++			addr64_t pa = b->mem->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
++			if (!pa || !len) {
++				break;
++			}
++			if (len > b->size - off) {
++				len = b->size - off;
++			}
++			rodin_mali_gpu_to_cpu(pa, (uint32_t)len);
++			bytes += len;
++			off += len;
++		}
++	}
++	cpu_stale = false;
++	if (cpu_sync_told < 12) {
++		cpu_sync_told++;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		IOLog("RODIN MALI GPU: CPU caches of %u BOs (%llu KiB) cleaned and invalidated %s in %llu us\n", nbos,
++		    bytes >> 10, why, ns / 1000);
++	}
++}
++
+ IOReturn
+ RodinMaliUserClient::heapDestroy(uint32_t handle)
+ {
+@@ -1785,6 +1835,14 @@ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		IOLockUnlock(dev_lock);
+ 		res = syncWait(h, pt, n, ((tl ? r.stw.flags : r.sw.flags) & 1) != 0, tl ? r.stw.timeout_nsec : r.sw.timeout_nsec,
+ 		    &first);
++		if (res == kIOReturnSuccess && cpu_sync) {
++			/* the CPU may now read what the GPU wrote: no stale line of it left (0342) */
++			IOLockLock(dev_lock);
++			if (cpu_stale) {
++				cpuSyncLocked("after a wait");
++			}
++			IOLockUnlock(dev_lock);
++		}
+ 		if (dbg_left) {
+ 			dbg_left--;
+ 			IOLog("RODIN MALI GPU: %llu us: wait%s %u objects (h%u:%llu, value %llu at entry), flags %x, timeout %lld ns: "
+@@ -1986,8 +2044,10 @@ RodinMaliStart(void)
+ 	dump_setup();
+ 	(void)PE_parse_boot_argn("rodingpuattr", &user_attr_index, sizeof(user_attr_index));
+ 	(void)PE_parse_boot_argn("rodingpuwc", &user_wc, sizeof(user_wc));
+-	IOLog("RODIN MALI GPU: user BOs at MEMATTR index %u (0x%02llx), outer shareable; user mappings %s\n",
+-	    user_attr_index & 7, (kMemattr >> (8 * (user_attr_index & 7))) & 0xff, user_wc ? "write-combined" : "cached");
++	(void)PE_parse_boot_argn("rodingpusync", &cpu_sync, sizeof(cpu_sync));
++	IOLog("RODIN MALI GPU: user BOs at MEMATTR index %u (0x%02llx), outer shareable; user mappings %s; CPU cache "
++	    "sync %d\n", user_attr_index & 7, (kMemattr >> (8 * (user_attr_index & 7))) & 0xff,
++	    user_wc ? "write-combined" : "cached", cpu_sync);
+ 	thread_t th;
+ 	if (kernel_thread_start((thread_continue_t)completion_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);

@@ -1,0 +1,207 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 3e6610e..3820296 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -50,12 +50,10 @@ extern vm_map_address_t phystokv(uint64_t pa);
+ }
+ 
+ /*
+- * CPU cache maintenance by physical address (0343). XNU's flush_dcache64 and clean_dcache64, which
+- * rodin_mali_cpu_to_gpu/rodin_mali_gpu_to_cpu called, are a DSB and nothing else on this kernel: Apple's SoCs are
+- * I/O-coherent (__ARM_COHERENT_IO__, FlushPoC_DcacheRegion "Fully Coherent"). Every clean and invalidate up to
+- * 0342 did nothing (0340's zeros stayed dirty in the CPU's caches and the GPU's snoops read them: xnu63; 0342's
+- * syncs changed nothing: xnu68). Here DC CVAC / DC CIVAC to the point of coherency on each 64-byte line, by the
+- * physical aperture's address, 4 KiB at a time.
++ * CPU cache maintenance by physical address (0343): DC CVAC / DC CIVAC to the point of coherency on each 64-byte
++ * line, by the physical aperture's address, 4 KiB at a time. 0343 said that XNU's flush_dcache64/clean_dcache64
++ * were empty on this kernel. That was wrong (0345): the built kernels have the real DC CIVAC there, and this loop
++ * does the same as they did.
+  */
+ static void
+ dc_range(uint64_t pa, uint64_t len, bool invalidate)
+@@ -430,7 +428,7 @@ static int user_wc = 0;
+  * each job (no dirty CPU line of the program's is then written back over what the GPU writes); 0 none.
+  */
+ static int cpu_sync = 1;
+-static uint32_t cpu_sync_told;
++static uint32_t cpu_sync_told, probes_told;
+ 
+ static int
+ vm_map(RMVm *vm, uint64_t va, RMBo *bo, uint64_t off, uint64_t size, uint32_t flags)
+@@ -524,6 +522,28 @@ bo_pa(RMBo *bo, uint64_t off)
+ 	return bo->mem->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
+ }
+ 
++/*
++ * The first len bytes of a BO cleaned in the CPU's caches, by physical segment (0345). A BO's 16 KiB pages need not
++ * be contiguous: the queue rings (64 KiB) were cleaned from the first page's address on, so from 0x4000 on the
++ * GPU read what memory had there. xnu65's queue stopped at job 187: 186 jobs of 88 bytes end at 0x3ff0.
++ */
++static void
++bo_clean(RMBo *bo, uint64_t size)
++{
++	for (uint64_t off = 0; off < size;) {
++		IOByteCount len = 0;
++		addr64_t pa = bo->mem->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
++		if (!pa || !len) {
++			break;
++		}
++		if (len > size - off) {
++			len = size - off;
++		}
++		rodin_mali_cpu_to_gpu(pa, len);
++		off += len;
++	}
++}
++
+ /* kernel memory of a VM: a fresh BO mapped above the user range */
+ static int
+ vm_kernel_bo(RMVm *vm, RMBo *bo, uint64_t size, uint32_t flags, uint64_t *va)
+@@ -1038,7 +1058,7 @@ RodinMaliUserClient::groupCreate(group_create *r)
+ 	rodin_mali_cpu_to_gpu(zpa, 0x20000);
+ 	/* the queues' sequence numbers and the ring are the CPU's too: uncached on the GPU side, as panthor maps its
+ 	 * queue syncobjs and ring buffers (0339: cached at index 0, the GPU's SYNC_ADD64 stayed in its L2) */
+-	int e = vm_kernel_bo(vm, &g->syncs, 16 * kMaxQueues, 2 | 4, &g->syncs_va);
++	int e = vm_kernel_bo(vm, &g->syncs, 4096, 2 | 4, &g->syncs_va);
+ 	const volatile uint32_t *gl = (const volatile uint32_t *)sh_va;
+ 	const volatile uint32_t *gc = (const volatile uint32_t *)(sh_va + 0x1000 + slot * gl[5]);
+ 	g->csg_in = shp(gc[1]);
+@@ -1157,17 +1177,50 @@ RodinMaliUserClient::groupDestroy(uint32_t handle)
+  * jobs at a reused stream address (frame 2 as frame 1; CA cases 0, 2, 3), whatever the CPU's caches did.
+  */
+ static uint32_t ring_flush = 7;
+-static const uint32_t kRingJob = 13 * 8;                /* bytes of ring a job takes */
++static const uint32_t kRingJob = 48 * 8;                /* the most bytes of ring a job takes */
++/*
++ * rodingpuprobe=1 (0345): before the program's stream is called, the GPU itself loads four of its words (offsets
++ * 0, 0x10, 0x18 and the last) and a control word, and stores them in the group's sync page, where the kernel
++ * reads them after the job and prints them beside what memory holds then: does the GPU see the stream the CPU
++ * wrote? The control word is the kernel's own (kProbeMagic): it tells whether the loads themselves work.
++ */
++static int ring_probe = 0;
++static const uint64_t kProbeMagic = 0x0345c0de0345c0deULL;
++static const uint32_t kProbeAt = 0x800, kProbeSize = 0x40, kProbeSlots = 8;
++
++static inline uint32_t
++probe_off(uint32_t size, uint32_t k)
++{
++	return k == 0 ? 0 : k == 1 ? 0x10 : k == 2 ? 0x18 : size - 8;
++}
+ 
+ static uint32_t
+-ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t flush_id)
++ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t flush_id, uint64_t probe_va)
+ {
+ 	const uint64_t A = kRegs - 4, V = kRegs - 2;
+ 	const uint64_t pre_id = (ring_flush & 1) ? 0 : flush_id;
+ 	const bool post = (ring_flush & 2) != 0;
+-	uint64_t ins[] = {
++	uint64_t ins[48];
++	uint32_t n = 0;
++	const uint64_t head[] = {
+ 		pre_id | V << 48 | 2ULL << 56,                                         /* MOVE32 r126 = flush id */
+ 		3 | 3 << 4 | 2 << 8 | V << 40 | 0ULL << 48 | 36ULL << 56,                /* FLUSH_CACHE2 -> slot 0 */
++		1ULL << 16 | 3ULL << 56,                                                /* WAIT slot 0 */
++	};
++	for (uint32_t i = 0; i < sizeof(head) / 8; i++) {
++		ins[n++] = head[i];
++	}
++	for (uint32_t k = 0; probe_va && size && k < 5; k++) {
++		/* d124 = source; LOAD_MULTIPLE d126 <- [d124]; d124 = the probe's slot; STORE_MULTIPLE d126 -> [d124] */
++		uint64_t from = k < 4 ? stream + probe_off(size, k) : probe_va + 0x38;
++		ins[n++] = (from & 0xffffffffffffULL) | A << 48 | 1ULL << 56;
++		ins[n++] = 0x3ULL << 16 | A << 40 | V << 48 | 20ULL << 56;
++		ins[n++] = 0xffffULL << 16 | 3ULL << 56;
++		ins[n++] = ((probe_va + 8 * k) & 0xffffffffffffULL) | A << 48 | 1ULL << 56;
++		ins[n++] = 0x3ULL << 16 | A << 40 | V << 48 | 21ULL << 56;
++		ins[n++] = 0xffffULL << 16 | 3ULL << 56;
++	}
++	const uint64_t tail[] = {
+ 		(stream & 0xffffffffffffULL) | A << 48 | 1ULL << 56,                    /* MOVE48 d124 = stream */
+ 		(uint64_t)size | V << 48 | 2ULL << 56,                                  /* MOVE32 r126 = size */
+ 		1ULL << 16 | 3ULL << 56,                                                /* WAIT slot 0 */
+@@ -1180,13 +1233,16 @@ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t
+ 		1 | 0 << 1 | V << 32 | A << 40 | 51ULL << 56,                           /* SYNC_ADD64 [d124] += d126 */
+ 		47ULL << 56,                                                            /* ERROR_BARRIER */
+ 	};
+-	static_assert(sizeof(ins) == kRingJob, "ring job size");
++	for (uint32_t i = 0; i < sizeof(tail) / 8; i++) {
++		ins[n++] = tail[i];
++	}
++	static_assert(sizeof(head) / 8 + 5 * 6 + sizeof(tail) / 8 <= 48 && sizeof(ins) == kRingJob, "ring job size");
+ 	uint8_t *ring = (uint8_t *)q->ring.mem->getBytesNoCopy();
+-	for (uint32_t i = 0; i < sizeof(ins) / 8; i++) {
++	for (uint32_t i = 0; i < n; i++) {
+ 		*(uint64_t *)(ring + ((q->insert + i * 8) & (q->ring_size - 1))) = ins[i];
+ 	}
+-	rodin_mali_cpu_to_gpu(bo_pa(&q->ring, 0), q->ring_size);
+-	return sizeof(ins);
++	bo_clean(&q->ring, q->ring_size);
++	return n * 8;
+ }
+ 
+ IOReturn
+@@ -1225,7 +1281,7 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 			return kIOReturnBadArgument;
+ 		}
+ 		RMQueue *q = &g->q[qs.queue_index];
+-		uint32_t room = q->ring_size / kRingJob - 1;    /* a job is 13 instructions */
++		uint32_t room = q->ring_size / kRingJob - 1;    /* a job is at most 48 instructions */
+ 		if (room > kMaxJobs) {
+ 			room = kMaxJobs;
+ 		}
+@@ -1276,10 +1332,21 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 			    dbg_op(ops, nops, 2), dbg_op(ops, nops, 3));
+ 		}
+ 		if (qs.stream_size) {
+-			q->insert += ring_job(q, g->syncs_va + 16 * qs.queue_index, qs.stream_addr, qs.stream_size, flush);
++			uint64_t probe_va = 0;
++			if (ring_probe && qs.queue_index == 0) {
++				uint32_t at = kProbeAt + (uint32_t)(j->seqno % kProbeSlots) * kProbeSize;
++				uint64_t *w = (uint64_t *)((uint8_t *)g->syncs.mem->getBytesNoCopy() + at);
++				for (uint32_t k = 0; k < 7; k++) {
++					w[k] = 0xeeeeeeeeeeeeeeeeULL;   /* not stored by the GPU */
++				}
++				w[7] = kProbeMagic;
++				rodin_mali_gpu_to_cpu(bo_pa(&g->syncs, 0) + at, kProbeSize);
++				probe_va = g->syncs_va + at;
++			}
++			q->insert += ring_job(q, g->syncs_va + 16 * qs.queue_index, qs.stream_addr, qs.stream_size, flush, probe_va);
+ 		} else {
+ 			/* nothing to run: only the sequence number (the signals then follow the queue's order) */
+-			q->insert += ring_job(q, g->syncs_va + 16 * qs.queue_index, 0, 0, flush);
++			q->insert += ring_job(q, g->syncs_va + 16 * qs.queue_index, 0, 0, flush, 0);
+ 		}
+ 		/*
+ 		 * The GPU's caches cleaned and invalidated before the job (0341): the ring's FLUSH_CACHE2 is skipped when a
+@@ -1571,6 +1638,22 @@ rodin_mali_complete(void)
+ 					IOLog("RODIN MALI GPU: %llu us: done group %u queue %u job %llu (seqno %llu, error word %llx)\n",
+ 					    dbg_us(), s + 1, i, j->seqno, done, seq[2 * i + 1]);
+ 				}
++				if (ring_probe && i == 0 && j->stream_size && probes_told < 80) {
++					probes_told++;
++					uint32_t at = kProbeAt + (uint32_t)(j->seqno % kProbeSlots) * kProbeSize;
++					rodin_mali_gpu_to_cpu(bo_pa(&g->syncs, 0) + at, kProbeSize);
++					const volatile uint64_t *w = (const volatile uint64_t *)
++					    ((const uint8_t *)g->syncs.mem->getBytesNoCopy() + at);
++					uint64_t m[4] = { 0 };
++					bool same = true;
++					for (uint32_t k = 0; k < 4; k++) {
++						(void)vm_read64(&vms[g->vm_id], j->stream + probe_off(j->stream_size, k), &m[k]);
++						same &= m[k] == w[k];
++					}
++					IOLog("RODIN MALI GPU: probe job %llu: %s; GPU saw %016llx %016llx %016llx %016llx, memory has %016llx "
++					    "%016llx %016llx %016llx; control %s (%016llx)\n", j->seqno, same ? "same" : "DIFFERENT", w[0], w[1],
++					    w[2], w[3], m[0], m[1], m[2], m[3], w[4] == kProbeMagic ? "ok" : "BAD", w[4]);
++				}
+ 				if (j->seqno < 64 && (dump_jobs & (1ULL << j->seqno))) {
+ 					dump_job(&vms[g->vm_id], s + 1, j->seqno);
+ 				}
+@@ -2102,6 +2185,7 @@ RodinMaliStart(void)
+ 	(void)PE_parse_boot_argn("rodingpuwc", &user_wc, sizeof(user_wc));
+ 	(void)PE_parse_boot_argn("rodingpusync", &cpu_sync, sizeof(cpu_sync));
+ 	(void)PE_parse_boot_argn("rodingpuflush", &ring_flush, sizeof(ring_flush));
++	(void)PE_parse_boot_argn("rodingpuprobe", &ring_probe, sizeof(ring_probe));
+ 	IOLog("RODIN MALI GPU: user BOs at MEMATTR index %u (0x%02llx), outer shareable; user mappings %s; CPU cache "
+ 	    "sync %d; ring flushes %u\n", user_attr_index & 7, (kMemattr >> (8 * (user_attr_index & 7))) & 0xff,
+ 	    user_wc ? "write-combined" : "cached", cpu_sync, ring_flush);

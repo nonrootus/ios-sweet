@@ -304,7 +304,8 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp 
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: user BOs at MEMATTR index %u' > /dev/null
 # 0339 (rodin): the queues' sync objects and rings uncached on the GPU side (panthor's way; cached, the
 # GPU's sequence number writes stayed in its L2 under 0338).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0339-rodin-mali-uncached-syncs-ring.patch"
+# 0345 changed 0339's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0339-rodin-mali-uncached-syncs-ring.patch"
 # 0340 (rodin): a new BO's zeros flushed out of the CPU cache (dirty lines were written back over the GPU's
 # writes: xnu54's lost sequence number).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0340-rodin-mali-bo-cache-flush.patch"
@@ -318,10 +319,16 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp 
 # 0344 changed 0342's RodinMali.cpp.
 git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0342-rodin-mali-cpu-cache-sync.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: CPU caches of %u BOs' > /dev/null
-# 0343 (rodin): CPU cache maintenance with DC CVAC/CIVAC by the physical aperture's address (XNU's
-# flush_dcache64/clean_dcache64 are a DSB only under __ARM_COHERENT_IO__: every clean up to 0342 did nothing).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0343-rodin-mali-real-dc-maintenance.patch"
+# 0343 (rodin): an own DC CVAC/CIVAC loop by the physical aperture's address. Its reason was wrong: XNU's
+# flush_dcache64/clean_dcache64 do the same on this kernel (see 0345).
+# 0345 changed 0343's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0343-rodin-mali-real-dc-maintenance.patch"
 # 0344 (rodin): the ring's flush before the CALL unconditional (flush ID 0), a second one after the
 # program's stream, the VM's TLB flushed before each job (rodingpuflush bits 0-2, default 7).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0344-rodin-mali-unconditional-ring-flushes.patch"
+# 0345 changed 0344's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0344-rodin-mali-unconditional-ring-flushes.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'ring flushes %u' > /dev/null
+# 0345 (rodin): a queue's ring cleaned by physical segment (its 16 KiB pages need not be contiguous; xnu65 stopped
+# at job 187, the first across 0x4000); rodingpuprobe=1: the GPU's own view of each stream's words in the log.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0345-rodin-mali-ring-clean-probe.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: probe job %llu' > /dev/null

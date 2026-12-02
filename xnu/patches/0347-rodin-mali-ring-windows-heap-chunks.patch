@@ -1,0 +1,97 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 7b82a31..481fe2c 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -1184,9 +1184,13 @@ RodinMaliUserClient::groupDestroy(uint32_t handle)
+  * zeros read earlier). With 11 and 13 instructions a job most jobs called nothing, or went without their cache
+  * flush; that rule gives exactly the jobs without effect of xnu67, 68, 70, 72 and 76 (xnu76's probe: every second
+  * job's first load went to the previous job's sequence number, its MOVE48 lost).
++ *
++ * 0347: whole 256-byte windows, as hakios-klimt's driver does on its Mali-G925 ("the CP prefetches a 256-byte window
++ * of the ring and executes what it fetched, even past the insert point it had then"). Our logs show 64 bytes on
++ * this GPU; 256 includes it.
+  */
+ static uint32_t ring_flush = 7;
+-static const uint32_t kRingJob = 48 * 8;                /* the most bytes of ring a job takes */
++static const uint32_t kRingJob = 64 * 8;                /* the most bytes of ring a job takes (with the probe) */
+ /*
+  * rodingpuprobe=1 (0345): before the program's stream is called, the GPU itself loads four of its words (offsets
+  * 0, 0x10, 0x18 and the last) and a control word, and stores them in the group's sync page, where the kernel
+@@ -1209,7 +1213,7 @@ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t
+ 	const uint64_t A = kRegs - 4, V = kRegs - 2;
+ 	const uint64_t pre_id = (ring_flush & 1) ? 0 : flush_id;
+ 	const bool post = (ring_flush & 2) != 0;
+-	uint64_t ins[48];
++	uint64_t ins[64];
+ 	uint32_t n = 0;
+ 	const uint64_t head[] = {
+ 		pre_id | V << 48 | 2ULL << 56,                                         /* MOVE32 r126 = flush id */
+@@ -1245,11 +1249,11 @@ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t
+ 	for (uint32_t i = 0; i < sizeof(tail) / 8; i++) {
+ 		ins[n++] = tail[i];
+ 	}
+-	while (n % 8) {
+-		ins[n++] = 0;                           /* NOP, to the line's end */
++	while (n % 32) {
++		ins[n++] = 0;                           /* NOP, to the window's end */
+ 	}
+-	static_assert(kRingJob % 64 == 0, "a ring job takes whole 64-byte lines");
+-	static_assert(sizeof(head) / 8 + 5 * 6 + sizeof(tail) / 8 <= 48 && sizeof(ins) == kRingJob, "ring job size");
++	static_assert(kRingJob % 256 == 0, "a ring job takes whole 256-byte windows");
++	static_assert(sizeof(head) / 8 + 5 * 6 + sizeof(tail) / 8 <= 64 && sizeof(ins) == kRingJob, "ring job size");
+ 	uint8_t *ring = (uint8_t *)q->ring.mem->getBytesNoCopy();
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		*(uint64_t *)(ring + ((q->insert + i * 8) & (q->ring_size - 1))) = ins[i];
+@@ -1294,7 +1298,7 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 			return kIOReturnBadArgument;
+ 		}
+ 		RMQueue *q = &g->q[qs.queue_index];
+-		uint32_t room = q->ring_size / kRingJob - 1;    /* a job is at most 48 instructions */
++		uint32_t room = q->ring_size / kRingJob - 1;    /* a job is at most 64 instructions */
+ 		if (room > kMaxJobs) {
+ 			room = kMaxJobs;
+ 		}
+@@ -1778,6 +1782,19 @@ RodinMaliUserClient::heapCreate(tiler_heap_create *r)
+ 	    r->chunk_size < (256u << 10) || (r->chunk_size & 0xfff)) {
+ 		return kIOReturnBadArgument;
+ 	}
++	/*
++	 * 0347: at least rodingpuchunks chunks (default 32, at most 128 MiB in all), whatever Mesa asks: the firmware's
++	 * TILER_OOM request for more is not answered by this driver yet, so a full heap would stop the queue.
++	 */
++	uint32_t count = r->initial_chunk_count, want = 32;
++	(void)PE_parse_boot_argn("rodingpuchunks", &want, sizeof(want));
++	want = want > 64 ? 64 : want;
++	while (want > count && (uint64_t)want * r->chunk_size > (128ULL << 20)) {
++		want--;
++	}
++	count = want > count ? want : count;
++	IOLog("RODIN MALI GPU: tiler heap: %u chunks of %u KiB (Mesa asked for %u)\n", count, r->chunk_size >> 10,
++	    r->initial_chunk_count);
+ 	IOLockLock(dev_lock);
+ 	RMVm *vm = &vms[r->vm_id];
+ 	uint32_t i = 0;
+@@ -1792,7 +1809,7 @@ RodinMaliUserClient::heapCreate(tiler_heap_create *r)
+ 	uint64_t ctx_va = 0, chunks_va = 0;
+ 	int e = vm_kernel_bo(vm, &hp->ctx, 4096, 2, &ctx_va);
+ 	if (!e) {
+-		e = vm_kernel_bo(vm, &hp->chunks, (uint64_t)r->chunk_size * r->initial_chunk_count, 2, &chunks_va);
++		e = vm_kernel_bo(vm, &hp->chunks, (uint64_t)r->chunk_size * count, 2, &chunks_va);
+ 	}
+ 	if (e) {
+ 		bo_release(&hp->ctx);
+@@ -1801,12 +1818,12 @@ RodinMaliUserClient::heapCreate(tiler_heap_create *r)
+ 	}
+ 	/* chunk headers: each chunk's first word points at the next one (VA | size in 4 KiB), the last at 0 */
+ 	uint8_t *c = (uint8_t *)hp->chunks.mem->getBytesNoCopy();
+-	for (uint32_t k = 0; k + 1 < r->initial_chunk_count; k++) {
++	for (uint32_t k = 0; k + 1 < count; k++) {
+ 		*(uint64_t *)(c + (uint64_t)k * r->chunk_size) = (chunks_va + (uint64_t)(k + 1) * r->chunk_size) |
+ 		    (r->chunk_size >> 12);
+ 	}
+ 	rodin_mali_cpu_to_gpu(bo_pa(&hp->chunks, 0), 64);
+-	for (uint32_t k = 0; k < r->initial_chunk_count; k++) {
++	for (uint32_t k = 0; k < count; k++) {
+ 		rodin_mali_cpu_to_gpu(bo_pa(&hp->chunks, (uint64_t)k * r->chunk_size), 64);
+ 	}
+ 	hp->used = true;

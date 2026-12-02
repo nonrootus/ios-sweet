@@ -335,4 +335,9 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp 
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: probe job %llu' > /dev/null
 # 0346 (rodin): a ring job takes whole 64-byte lines (the front end reads the ring by lines, ahead: a job that
 # began inside a line lost its first instructions).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0346-rodin-mali-ring-lines.patch"
+# 0347 changed 0346's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0346-rodin-mali-ring-lines.patch"
+# 0347 (rodin): a ring job takes whole 256-byte windows (hakios-klimt's way); at least 32 tiler heap chunks
+# (rodingpuchunks).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0347-rodin-mali-ring-windows-heap-chunks.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: tiler heap: %u chunks' > /dev/null

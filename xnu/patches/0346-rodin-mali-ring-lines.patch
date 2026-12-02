@@ -1,0 +1,42 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 3820296..7b82a31 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -414,6 +414,9 @@ mmu_flush(uint32_t as, uint64_t va, uint64_t size)
+  */
+ static uint32_t user_attr_index = 6;
+ /*
++ * (0346: the readings in the next two comments were made while the ring lost jobs, see ring_job, and are not
++ * proven: which jobs had an effect was the ring's doing, not shown to be the memory attributes' or the caches'.)
++ *
+  * User BO mappings cached (0342; rodingpuwc=1 for write-combined, 0341's default). The GPU's reads snoop the CPU's
+  * caches (ACE-Lite, as the DT says): with write-combined user mappings the cacheable aliases of the same pages (the
+  * kernel's mapping of the BO, the physical aperture) kept clean lines of old zeros and the GPU read those (xnu63:
+@@ -1173,8 +1176,14 @@ RodinMaliUserClient::groupDestroy(uint32_t handle)
+  * makes the hardware skip the flush when one came after that ID (Mesa: "treat the cache flush as already
+  * completed and skip the invalidate"), and since 0341's GPU_COMMAND flush after the ID was read it was
+  * always skipped. Bit 1: after the program's stream, another FLUSH_CACHE2 (flush ID 0: r127, d126's high
+- * half), waited for, as hakios-klimt's ring does. xnu66-70 read back the previous job's picture for some
+- * jobs at a reused stream address (frame 2 as frame 1; CA cases 0, 2, 3), whatever the CPU's caches did.
++ * half), waited for, as hakios-klimt's ring does.
++ *
++ * 0346: a job takes whole 64-byte lines of the ring (NOPs at its end), as panthor's does ("Need to be cacheline
++ * aligned to please the prefetcher"). The command stream front end reads the ring by lines, ahead of CS_INSERT: a
++ * job that began inside the line the previous one ended in lost its first instructions up to the line's end (the
++ * zeros read earlier). With 11 and 13 instructions a job most jobs called nothing, or went without their cache
++ * flush; that rule gives exactly the jobs without effect of xnu67, 68, 70, 72 and 76 (xnu76's probe: every second
++ * job's first load went to the previous job's sequence number, its MOVE48 lost).
+  */
+ static uint32_t ring_flush = 7;
+ static const uint32_t kRingJob = 48 * 8;                /* the most bytes of ring a job takes */
+@@ -1236,6 +1245,10 @@ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t
+ 	for (uint32_t i = 0; i < sizeof(tail) / 8; i++) {
+ 		ins[n++] = tail[i];
+ 	}
++	while (n % 8) {
++		ins[n++] = 0;                           /* NOP, to the line's end */
++	}
++	static_assert(kRingJob % 64 == 0, "a ring job takes whole 64-byte lines");
+ 	static_assert(sizeof(head) / 8 + 5 * 6 + sizeof(tail) / 8 <= 48 && sizeof(ins) == kRingJob, "ring job size");
+ 	uint8_t *ring = (uint8_t *)q->ring.mem->getBytesNoCopy();
+ 	for (uint32_t i = 0; i < n; i++) {

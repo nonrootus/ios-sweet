@@ -330,5 +330,9 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp 
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'ring flushes %u' > /dev/null
 # 0345 (rodin): a queue's ring cleaned by physical segment (its 16 KiB pages need not be contiguous; xnu65 stopped
 # at job 187, the first across 0x4000); rodingpuprobe=1: the GPU's own view of each stream's words in the log.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0345-rodin-mali-ring-clean-probe.patch"
+# 0346 changed 0345's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0345-rodin-mali-ring-clean-probe.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: probe job %llu' > /dev/null
+# 0346 (rodin): a ring job takes whole 64-byte lines (the front end reads the ring by lines, ahead: a job that
+# began inside a line lost its first instructions).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0346-rodin-mali-ring-lines.patch"

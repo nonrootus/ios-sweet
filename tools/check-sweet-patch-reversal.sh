@@ -341,3 +341,7 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp 
 # (rodingpuchunks).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0347-rodin-mali-ring-windows-heap-chunks.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: tiler heap: %u chunks' > /dev/null
+# 0348 (rodin): rodingpustats=1, every 5 s the count and time of Mesa's calls by selector and of the GPU cache
+# flushes.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0348-rodin-mali-call-stats.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: calls in %llu ms' > /dev/null

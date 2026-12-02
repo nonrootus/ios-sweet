@@ -1,0 +1,117 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 481fe2c..b4c2494 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -31,6 +31,7 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <libkern/libkern.h>
++#include <libkern/OSAtomic.h>
+ #include <sys/systm.h>
+ #include <mach/mach_time.h>
+ #include <mach/mach_types.h>
+@@ -378,13 +379,22 @@ table_tree_free(uint64_t t, int level)
+ 
+ /* GPU_COMMAND FLUSH_CACHES: L2 and LSC cleaned and invalidated, the other caches invalidated, waited for
+  * (CLEAN_CACHES_COMPLETED, GPU_IRQ bit 17) */
++/* rodingpustats=1 (0348): how often and how long (mach time), since the last report */
++static int call_stats = 0;
++static volatile SInt64 flush_n, flush_t;
++
+ static void
+ gpu_flush_caches(void)
+ {
++	uint64_t t0 = call_stats ? mach_absolute_time() : 0;
+ 	wr(kGpuIrqClear, 1u << 17);
+ 	wr(kGpuCommand, 0x04 | 0x233u << 8);
+ 	(void)poll(kGpuIrqRaw, 1u << 17, 1u << 17, 10000);
+ 	wr(kGpuIrqClear, 1u << 17);
++	if (call_stats) {
++		OSAddAtomic64(1, &flush_n);
++		OSAddAtomic64((SInt64)(mach_absolute_time() - t0), &flush_t);
++	}
+ }
+ static void
+ mmu_flush(uint32_t as, uint64_t va, uint64_t size)
+@@ -595,6 +605,7 @@ public:
+ 	virtual void free() APPLE_KEXT_OVERRIDE;
+ 	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+ 	APPLE_KEXT_OVERRIDE;
++	IOReturn dispatchMethod(uint32_t selector, IOExternalMethodArguments *args);
+ 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+ 	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+ };
+@@ -1886,9 +1897,65 @@ RodinMaliUserClient::heapDestroy(uint32_t handle)
+ 	return kIOReturnSuccess;
+ }
+ 
++/*
++ * rodingpustats=1 (0348): every 5 s the calls of the last 5 s by selector (the DRM ioctl's number: 0x43 VM_BIND, 0x45
++ * BO_CREATE, 0x49 GROUP_SUBMIT, 0xc3/0xca syncobj waits, their sleep included...), count and time, and the GPU cache
++ * flushes: where does the CPU time of a draw call go?
++ */
++static volatile SInt64 call_n[256], call_t[256];
++static volatile UInt64 call_reported;
++
++static void
++call_report(uint64_t now)
++{
++	uint64_t last = call_reported, ns = 0;
++	absolutetime_to_nanoseconds(now - last, &ns);
++	if (ns < 5000000000ULL || !OSCompareAndSwap64(last, now, &call_reported) || !last) {
++		return;
++	}
++	char line[700];
++	int at = 0;
++	for (uint32_t k = 0; k < 256; k++) {
++		SInt64 n = call_n[k], t = call_t[k];
++		if (!n) {
++			continue;
++		}
++		OSAddAtomic64(-n, &call_n[k]);
++		OSAddAtomic64(-t, &call_t[k]);
++		uint64_t us = 0;
++		absolutetime_to_nanoseconds((uint64_t)t, &us);
++		if (at < (int)sizeof(line) - 48) {
++			at += snprintf(line + at, sizeof(line) - at, " 0x%x %lldx %llu us;", k, n, us / 1000);
++		}
++	}
++	SInt64 fn = flush_n, ft = flush_t;
++	OSAddAtomic64(-fn, &flush_n);
++	OSAddAtomic64(-ft, &flush_t);
++	uint64_t fus = 0;
++	absolutetime_to_nanoseconds((uint64_t)ft, &fus);
++	if (at) {
++		IOLog("RODIN MALI GPU: calls in %llu ms:%s GPU flushes %lldx %llu us\n", ns / 1000000, line, fn, fus / 1000);
++	}
++}
++
+ IOReturn
+ RodinMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     IOExternalMethodDispatch *, OSObject *, void *)
++{
++	if (!call_stats) {
++		return dispatchMethod(selector, args);
++	}
++	uint64_t t0 = mach_absolute_time();
++	IOReturn res = dispatchMethod(selector, args);
++	uint64_t now = mach_absolute_time();
++	OSAddAtomic64(1, &call_n[selector & 0xff]);
++	OSAddAtomic64((SInt64)(now - t0), &call_t[selector & 0xff]);
++	call_report(now);
++	return res;
++}
++
++IOReturn
++RodinMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments *args)
+ {
+ 	union {
+ 		dev_query dq;
+@@ -2216,6 +2283,7 @@ RodinMaliStart(void)
+ 	(void)PE_parse_boot_argn("rodingpusync", &cpu_sync, sizeof(cpu_sync));
+ 	(void)PE_parse_boot_argn("rodingpuflush", &ring_flush, sizeof(ring_flush));
+ 	(void)PE_parse_boot_argn("rodingpuprobe", &ring_probe, sizeof(ring_probe));
++	(void)PE_parse_boot_argn("rodingpustats", &call_stats, sizeof(call_stats));
+ 	IOLog("RODIN MALI GPU: user BOs at MEMATTR index %u (0x%02llx), outer shareable; user mappings %s; CPU cache "
+ 	    "sync %d; ring flushes %u\n", user_attr_index & 7, (kMemattr >> (8 * (user_attr_index & 7))) & 0xff,
+ 	    user_wc ? "write-combined" : "cached", cpu_sync, ring_flush);

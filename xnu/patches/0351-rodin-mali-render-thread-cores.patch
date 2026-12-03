@@ -1,0 +1,87 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 5206cdf..082bf5a 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -35,8 +35,13 @@
+ #include <sys/systm.h>
+ #include <mach/mach_time.h>
+ #include <mach/mach_types.h>
++#include <sys/proc.h>
+ extern "C" {
++#include <arm/machine_routines.h>
+ #include <arm/caches_internal.h>
++void *rodin_thread_bind(void *processor) __asm("_thread_bind");
++void *rodin_cpu_to_processor(int cpu) __asm("_cpu_to_processor");
++int rodin_thread_block(void *continuation) __asm("_thread_block");
+ #include <pexpert/pexpert.h>
+ bool rodin_mali_running(void);
+ uint32_t rodin_mali_rd32(uint32_t off);
+@@ -1310,6 +1315,52 @@ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t
+ 	return n * 8;
+ }
+ 
++/*
++ * 0351: the thread that submits CoreAnimation's GPU work does the CPU half of every frame: keep it on the fastest
++ * cores. Cores 0-3 run at about 1.7 GHz here, 4-6 at 2.5, core 7 at 2.7, and the scheduler knows nothing of big and
++ * little. EAGL's log counts frames that end on cpu 0-3 as "on big cores" (a topaz notion): 1822 of 2400 frames of xnu84,
++ * so about three quarters of them ended on the slow cores here (if cpu numbers follow the MPIDR order). The first two
++ * threads of backboardd that submit get cores 7 and 6 (MPIDR Aff1, as sweet's SweetAdreno.cpp does with its A76s).
++ * rodingpubind=0 leaves the scheduler alone.
++ */
++static int bind_cores = 1;
++
++static void
++bind_render_thread(void)
++{
++	static IOThread bound[2];
++	static volatile SInt32 count;
++	const IOThread self = IOThreadSelf();
++	if (!bind_cores || count >= 2 || self == bound[0] || self == bound[1]) {
++		return;
++	}
++	char name[32] = {};
++	proc_selfname(name, (int)sizeof(name));
++	if (strncmp(name, "backboardd", sizeof(name)) != 0) {
++		return;
++	}
++	SInt32 k = OSIncrementAtomic(&count);
++	if (k >= 2) {
++		return;
++	}
++	bound[k] = self;
++	const unsigned core = k == 0 ? 7 : 6;
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	for (unsigned i = 0; i < topology->num_cpus; i++) {
++		if (((topology->cpus[i].phys_id >> 8) & 0xffu) != core) {
++			continue;
++		}
++		void *processor = rodin_cpu_to_processor(topology->cpus[i].cpu_id);
++		if (processor) {
++			rodin_thread_bind(processor);
++			rodin_thread_block(NULL);
++			IOLog("RODIN MALI GPU: thread %d of %s bound to core %u (cpu %d)\n", k + 1, name, core,
++			    topology->cpus[i].cpu_id);
++		}
++		return;
++	}
++}
++
+ /*
+  * 0349: a submission that waits for a timeline point which a job still pending in the same queue signals does not
+  * wait on the CPU: the ring runs its jobs in order (every scoreboard waited for, caches flushed between them). It
+@@ -1342,6 +1393,7 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 	    r->queue_submits.stride < sizeof(queue_submit)) {
+ 		return kIOReturnBadArgument;
+ 	}
++	bind_render_thread();
+ 	for (uint32_t i = 0; i < r->queue_submits.count; i++) {
+ 		queue_submit qs;
+ 		if (copyin((user_addr_t)(r->queue_submits.array + (uint64_t)i * r->queue_submits.stride), &qs, sizeof(qs))) {
+@@ -2368,6 +2420,7 @@ RodinMaliStart(void)
+ 	(void)PE_parse_boot_argn("rodingpustats", &call_stats, sizeof(call_stats));
+ 	(void)PE_parse_boot_argn("rodingpuorder", &submit_order, sizeof(submit_order));
+ 	(void)PE_parse_boot_argn("rodingpudepth", &submit_depth, sizeof(submit_depth));
++	(void)PE_parse_boot_argn("rodingpubind", &bind_cores, sizeof(bind_cores));
+ 	IOLog("RODIN MALI GPU: submissions: %s, at most %u jobs a queue\n",
+ 	    submit_order ? "in the queue's order" : "each waits for the last", submit_depth);
+ 	IOLog("RODIN MALI GPU: user BOs at MEMATTR index %u (0x%02llx), outer shareable; user mappings %s; CPU cache "

@@ -350,10 +350,14 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp 
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: calls in %llu ms' > /dev/null
 # 0349 (rodin): a submission does not wait on the CPU for a point that a pending job of its queue signals
 # (rodingpuorder, rodingpudepth); VM_BIND honours its operations' sync objects.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0349-rodin-mali-submit-order-bind-syncs.patch"
+# 0351 changed these files of 0349.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0349-rodin-mali-submit-order-bind-syncs.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: submissions: %s' > /dev/null
 # 0350 (rodin): the panel's timer runs against its period and the copy to the panel is timed in the log; with an
 # sRGB device tree MobileGestalt's cache is set aside once more.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0350-rodin-panel-timer-srgb-cache.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'frames copied to the panel' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN: sRGB display' > /dev/null
+# 0351 (rodin): the threads of backboardd that submit GPU work are bound to the fastest cores (rodingpubind).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0351-rodin-mali-render-thread-cores.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'bound to core %u' > /dev/null

@@ -111,7 +111,8 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/sweet_a618_ren
 # 0203: the thread that submits GPU work stays on an A76 core.
 git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/SweetAdreno.cpp "$GITHUB_WORKSPACE/xnu/patches/0203-sweet-a618-gpu-thread-on-a76.patch"
 # 0204: MobileGestalt cache set aside once for the sRGB device tree.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0204-sweet-mobilegestalt-cache-aside.patch"
+# 0350 changed these files of 0204.
+git -C dxb/xnu apply --reverse --check --exclude=bsd/kern/bsd_init.c "$GITHUB_WORKSPACE/xnu/patches/0204-sweet-mobilegestalt-cache-aside.patch"
 # 0205: a full-screen BGRA layer the GPU already put on the panel is not copied again.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0205-sweet-framebuffer-bgra-direct-frame.patch"
 # 0206: BGRA IOSurfaces read by the GPU in place (import window, TLB invalidation, cache cleaning).
@@ -268,7 +269,8 @@ git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c "$GITHUB_
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI: job %s after %u us' > /dev/null
 # 0330 (rodin): RodinMaliGPU: panthor's DRM interface as an IOKit user client (BOs, VMs, groups, submit, sync objects).
 # 0332 changed 0330's RodinMali.cpp.
-git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0330-rodin-mali-panthor-uapi.patch"
+# 0350 changed these files of 0330.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp --exclude=bsd/dev/rodin_input.c "$GITHUB_WORKSPACE/xnu/patches/0330-rodin-mali-panthor-uapi.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: RodinMaliGPU up' > /dev/null
 # 0331 (rodin): renderer RAM disk up to 64 MiB (Mesa 26.2.8 with panfrost is ~25 MiB).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0331-rodin-renderer-disk-64m.patch"
@@ -350,3 +352,8 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # (rodingpuorder, rodingpudepth); VM_BIND honours its operations' sync objects.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0349-rodin-mali-submit-order-bind-syncs.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: submissions: %s' > /dev/null
+# 0350 (rodin): the panel's timer runs against its period and the copy to the panel is timed in the log; with an
+# sRGB device tree MobileGestalt's cache is set aside once more.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0350-rodin-panel-timer-srgb-cache.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'frames copied to the panel' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN: sRGB display' > /dev/null

@@ -1,0 +1,83 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index e384fa0..23b88d0 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -3718,6 +3718,22 @@ rodin_mali_gpu_to_cpu(uint64_t pa, uint32_t len)
+ 	flush_dcache64((addr64_t)pa, len, TRUE);
+ }
+ 
++/*
++ * rodin 0350: 1 when the device tree says that the display is sRGB (product/artwork-display-gamut), so that iOS draws
++ * the screen in plain BGRA surfaces (bsd_init sets MobileGestalt's cache of a P3 display aside then).
++ */
++int rodin_display_srgb(void);
++int
++rodin_display_srgb(void)
++{
++	DTEntry node = NULL;
++	const char *gamut = NULL;
++	unsigned int size = 0;
++	return SecureDTLookupEntry(NULL, "/product", &node) == kSuccess &&
++	       SecureDTGetProperty(node, "artwork-display-gamut", (void const **)&gamut, &size) == kSuccess &&
++	       size >= 5 && strncmp(gamut, "sRGB", 5) == 0;
++}
++
+ static void
+ rodin_mali_bringup(uint32_t steps)
+ {
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 7f20754..659b10f 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -653,6 +653,17 @@ sweet_promote_staged_apps(void)
+ 	int gestalt = sweet_kernel_rename_below("/private/var/containers/Shared/SystemGroup",
+ 	    "Library/Caches/com.apple.MobileGestalt.plist", ".sweet-p3");
+ 	printf("SWEET APPS: MobileGestalt caches set aside for sRGB=%d\n", gestalt);
++
++	/*
++	 * rodin 0350: the rename above was used up here while the display was still P3, and iOS made the cache again
++	 * with that answer. With an sRGB device tree it is set aside once more, under another name.
++	 */
++	extern int rodin_display_srgb(void);
++	if (rodin_display_srgb()) {
++		gestalt = sweet_kernel_rename_below("/private/var/containers/Shared/SystemGroup",
++		    "Library/Caches/com.apple.MobileGestalt.plist", ".rodin-p3");
++		printf("RODIN: sRGB display: MobileGestalt caches set aside=%d\n", gestalt);
++	}
+ }
+ #endif
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 8cc2501..969dfef 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -300,11 +300,28 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		}
+ 	}
+ 	IOLockUnlock(fb->fLock);
++	uint64_t ns = 0;
+ 	if (rec != NULL) {
++		/* rodin 0350: how long the copy to the panel takes (the CPU unpacks and stretches the frame) */
++		static uint32_t copies, longest;
++		static uint64_t total;
++		uint64_t t0 = mach_absolute_time();
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		uint32_t us = (uint32_t)(ns / 1000);
++		total += us;
++		longest = us > longest ? us : longest;
++		if (++copies == 300) {
++			IOLog("SWEET FB: 300 frames copied to the panel, %llu us each, the longest %u us\n", total / 300, longest);
++			copies = longest = 0;
++			total = 0;
++		}
+ 	}
+-	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++	/* rodin 0350: the next tick a period after this one began, not after the copy ended */
++	absolutetime_to_nanoseconds(mach_absolute_time() - now, &ns);
++	uint64_t spent = ns / 1000;
++	sender->setTimeoutUS(spent + 1000 < SWEET_FB_VSYNC_US ? (uint32_t)(SWEET_FB_VSYNC_US - spent) : 1000);
+ }
+ 
+ void

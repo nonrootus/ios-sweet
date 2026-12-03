@@ -343,5 +343,10 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0347-rodin
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: tiler heap: %u chunks' > /dev/null
 # 0348 (rodin): rodingpustats=1, every 5 s the count and time of Mesa's calls by selector and of the GPU cache
 # flushes.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0348-rodin-mali-call-stats.patch"
+# 0349 changed 0348's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0348-rodin-mali-call-stats.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: calls in %llu ms' > /dev/null
+# 0349 (rodin): a submission does not wait on the CPU for a point that a pending job of its queue signals
+# (rodingpuorder, rodingpudepth); VM_BIND honours its operations' sync objects.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0349-rodin-mali-submit-order-bind-syncs.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: submissions: %s' > /dev/null

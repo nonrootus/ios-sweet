@@ -1,0 +1,152 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index b4c2494..5206cdf 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -962,6 +962,36 @@ RodinMaliUserClient::vmBind(vm_bind *r)
+ 		if (copyin((user_addr_t)(r->ops.array + (uint64_t)i * r->ops.stride), &op, sizeof(op))) {
+ 			return kIOReturnVMError;
+ 		}
++		/*
++		 * 0349: an operation's sync objects, as panthor's: its waits first, then the operation, then its signals. Mesa
++		 * defers the unmapping of a freed buffer to the VM's next idle point this way; ignored up to here, the memory
++		 * went from under a running job. A timeline signal waits for the point before it first, so a waiter for that
++		 * one does not pass early.
++		 */
++		sync_op bops[16];
++		uint32_t nb = op.syncs.count;
++		if (nb > 16 || (nb && op.syncs.stride < sizeof(sync_op))) {
++			return kIOReturnBadArgument;
++		}
++		for (uint32_t k = 0; k < nb; k++) {
++			if (copyin((user_addr_t)(op.syncs.array + (uint64_t)k * op.syncs.stride), &bops[k], sizeof(sync_op))) {
++				return kIOReturnVMError;
++			}
++		}
++		for (uint32_t k = 0; k < nb; k++) {
++			bool tl = (bops[k].flags & 0xff) == 1, sig = (bops[k].flags & 0x80000000u) != 0;
++			uint64_t pt = tl ? bops[k].timeline_value : 0;
++			if (sig && (!tl || pt < 2)) {
++				continue;
++			}
++			if (sig) {
++				pt--;
++			}
++			IOReturn w = syncWait(&bops[k].handle, &pt, 1, true, 5000000000LL, NULL);
++			if (w != kIOReturnSuccess) {
++				IOLog("RODIN MALI GPU: VM_BIND: wait for h%u:%llu ended with 0x%x\n", bops[k].handle, pt, w);
++			}
++		}
+ 		IOLockLock(dev_lock);
+ 		RMVm *vm = &vms[r->vm_id];
+ 		IOReturn res = kIOReturnSuccess;
+@@ -979,6 +1009,13 @@ RodinMaliUserClient::vmBind(vm_bind *r)
+ 		} else if (type == 1) {
+ 			vm_unmap(vm, op.va, op.size);
+ 		}
++		for (uint32_t k = 0; res == kIOReturnSuccess && k < nb; k++) {
++			RMSync *so = (bops[k].flags & 0x80000000u) ? sync(bops[k].handle) : NULL;
++			uint64_t v = (bops[k].flags & 0xff) == 1 ? bops[k].timeline_value : 1;
++			if (so && so->value < v) {
++				so->value = v;
++			}
++		}
+ 		IOLockUnlock(dev_lock);
+ 		if (res != kIOReturnSuccess) {
+ 			return res;
+@@ -1273,6 +1310,31 @@ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t
+ 	return n * 8;
+ }
+ 
++/*
++ * 0349: a submission that waits for a timeline point which a job still pending in the same queue signals does not
++ * wait on the CPU: the ring runs its jobs in order (every scoreboard waited for, caches flushed between them). It
++ * waited before, 1 ms at a time (IOSleep): xnu79 spent 1.03 ms in each of 2000 submissions per 5 s. rodingpuorder=0
++ * brings the wait back. rodingpudepth (default 4, as hakios-klimt's mali_depth): at most so many jobs in a queue.
++ */
++static int submit_order = 1;
++static uint32_t submit_depth = 4;
++static volatile SInt64 order_skipped, order_waited;
++
++/* (under dev_lock) is the point signalled by a job that is pending in this queue? */
++static bool
++queue_signals(const RMQueue *q, uint32_t handle, uint64_t point)
++{
++	for (uint32_t k = 0; k < q->job_count; k++) {
++		const RMJob *j = &q->jobs[(q->job_head + k) % kMaxJobs];
++		for (uint32_t i = 0; i < j->nsig; i++) {
++			if (j->sig[i].handle == handle && j->sig[i].value >= point) {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
+ IOReturn
+ RodinMaliUserClient::groupSubmit(group_submit *r)
+ {
+@@ -1298,7 +1360,20 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		/* waits first, here (the jobs they wait for were submitted before) */
+ 		for (uint32_t k = 0; k < nops; k++) {
+ 			if (!(ops[k].flags & 0x80000000u)) {
+-				uint64_t pt = (ops[k].flags & 0xff) == 1 ? ops[k].timeline_value : 0;
++				bool tl = (ops[k].flags & 0xff) == 1;
++				uint64_t pt = tl ? ops[k].timeline_value : 0;
++				if (tl && submit_order) {
++					IOLockLock(dev_lock);
++					RMGroup *wg = &groups[r->group_handle - 1];
++					bool ordered = wg->used && wg->owner == this && qs.queue_index < wg->nq &&
++					    queue_signals(&wg->q[qs.queue_index], ops[k].handle, pt);
++					IOLockUnlock(dev_lock);
++					if (ordered) {
++						OSAddAtomic64(1, &order_skipped);
++						continue;
++					}
++				}
++				OSAddAtomic64(1, &order_waited);
+ 				(void)syncWait(&ops[k].handle, &pt, 1, true, 5000000000LL, NULL);
+ 			}
+ 		}
+@@ -1313,6 +1388,9 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		if (room > kMaxJobs) {
+ 			room = kMaxJobs;
+ 		}
++		if (submit_depth && room > submit_depth) {
++			room = submit_depth;
++		}
+ 		for (uint32_t tries = 0; q->job_count >= room && tries < 5000; tries++) {
+ 			IOLockUnlock(dev_lock);
+ 			IOSleep(1);
+@@ -1389,7 +1467,7 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		if (ring_flush & 4) {
+ 			/* 0344: the VM's whole range locked, the GPU caches flushed, unlocked: its TLB entries go too */
+ 			mmu_flush(vms[g->vm_id].as, 0, vms[g->vm_id].user_range);
+-		} else {
++		} else if (!(ring_flush & 8)) {                 /* bit 3 (0349): the ring's own flushes only */
+ 			gpu_flush_caches();
+ 		}
+ 		*(volatile uint64_t *)q->uin = q->insert;       /* CS_INSERT */
+@@ -1934,7 +2012,11 @@ call_report(uint64_t now)
+ 	uint64_t fus = 0;
+ 	absolutetime_to_nanoseconds((uint64_t)ft, &fus);
+ 	if (at) {
+-		IOLog("RODIN MALI GPU: calls in %llu ms:%s GPU flushes %lldx %llu us\n", ns / 1000000, line, fn, fus / 1000);
++		SInt64 os = order_skipped, ow = order_waited;
++		OSAddAtomic64(-os, &order_skipped);
++		OSAddAtomic64(-ow, &order_waited);
++		IOLog("RODIN MALI GPU: calls in %llu ms: submit waits %lld left out, %lld on the CPU; GPU flushes %lldx %llu us;"
++		    "%s\n", ns / 1000000, os, ow, fn, fus / 1000, line);
+ 	}
+ }
+ 
+@@ -2284,6 +2366,10 @@ RodinMaliStart(void)
+ 	(void)PE_parse_boot_argn("rodingpuflush", &ring_flush, sizeof(ring_flush));
+ 	(void)PE_parse_boot_argn("rodingpuprobe", &ring_probe, sizeof(ring_probe));
+ 	(void)PE_parse_boot_argn("rodingpustats", &call_stats, sizeof(call_stats));
++	(void)PE_parse_boot_argn("rodingpuorder", &submit_order, sizeof(submit_order));
++	(void)PE_parse_boot_argn("rodingpudepth", &submit_depth, sizeof(submit_depth));
++	IOLog("RODIN MALI GPU: submissions: %s, at most %u jobs a queue\n",
++	    submit_order ? "in the queue's order" : "each waits for the last", submit_depth);
+ 	IOLog("RODIN MALI GPU: user BOs at MEMATTR index %u (0x%02llx), outer shareable; user mappings %s; CPU cache "
+ 	    "sync %d; ring flushes %u\n", user_attr_index & 7, (kMemattr >> (8 * (user_attr_index & 7))) & 0xff,
+ 	    user_wc ? "write-combined" : "cached", cpu_sync, ring_flush);

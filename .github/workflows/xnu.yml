@@ -334,6 +334,7 @@ jobs:
           path: |
             ${{ runner.temp }}/rodin-mesa/rodin-mesa.hfs
             ${{ runner.temp }}/rodin-mesa/disk/*.dylib
+            ${{ runner.temp }}/rodin-mesa/libOSMesa.symbols.txt.gz
             ${{ runner.temp }}/rodin-mesa/Mesa-license.rst
             ${{ runner.temp }}/rodin-mesa/CREDITS-topaz.md
             ${{ runner.temp }}/rodin-mesa/SOURCES.txt

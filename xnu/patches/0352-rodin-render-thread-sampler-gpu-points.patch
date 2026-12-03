@@ -1,0 +1,363 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 23b88d0..d991d0a 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -2950,6 +2950,8 @@ rodin_gpu_mfg_status(void)
+ 	return s;
+ }
+ 
++static bool rodin_gpu_ipi_quiet;         /* 0352: no line for each answer */
++
+ /* One gpufreq command to GPUEB, polled like IPI_SEND_POLLING; returns 0 and the reply, or an error. */
+ static int
+ rodin_gpu_ipi(uint32_t cmd, const uint32_t *u, uint32_t nu, uint32_t reply[GPUFREQ_MSG_WORDS])
+@@ -2983,8 +2985,10 @@ rodin_gpu_ipi(uint32_t cmd, const uint32_t *u, uint32_t nu, uint32_t reply[GPUFR
+ 	for (uint32_t i = 0; i < GPUFREQ_MSG_WORDS; i++) {
+ 		reply[i] = rodin_conn_rd(GPUEB_MBOX_SLOTS + 4u * (GPUFREQ_RECV_SLOT + i));
+ 	}
+-	printf("RODIN GPU: IPI %u reply: %08x %08x %08x %08x | %08x %08x %08x %08x\n", cmd, reply[0], reply[1],
+-	    reply[2], reply[3], reply[4], reply[5], reply[6], reply[7]);
++	if (!rodin_gpu_ipi_quiet) {
++		printf("RODIN GPU: IPI %u reply: %08x %08x %08x %08x | %08x %08x %08x %08x\n", cmd, reply[0], reply[1],
++		    reply[2], reply[3], reply[4], reply[5], reply[6], reply[7]);
++	}
+ 	return 0;
+ }
+ 
+@@ -3000,6 +3004,125 @@ rodin_gpu_shared_dump(const char *tag)
+ 	    (int)w[4], (int)w[7], (int)w[8], (int)w[9], (int)w[10], (int)w[11], (int)w[12], w[17], w[18], w[23], w[24]);
+ }
+ 
++/*
++ * 0352: the GPU's operating points. GPUEB (its firmware) owns the clock, the voltage and their table; the OS asks for a
++ * row (CMD_DUAL_COMMIT: the GPU's and the stacks' row, as the vendor's gpufreq_dual_commit does). LK leaves the last
++ * row: 260 MHz at 0.6 V. Shared status words (gpufreq_v2.h): 17/18 frequency, 21/22 measured frequency, 23/24 voltage,
++ * 27/28 regulator voltage, 45/46 ceiling/floor, 47 who set the ceiling, 12 temperature. The table's place in the shared
++ * block depends on the firmware's structure, so it is looked for: rows of 6 words, frequency falling, voltage sane.
++ * rodingpumhz=N (absent: the row is left alone): the slowest row of at least N MHz, reached row by row, each step
++ * checked; any surprise goes back to the last row and stops. Guard every 2 s: the last row while the GPU is at 75 C
++ * or the battery above 43 C, again below 65 C and 39 C. The GPUEB keeps its own limits whatever is asked.
++ */
++static uint32_t rodin_gpu_table;        /* word index of row 0, 0: not found */
++
++static uint32_t
++rodin_gpu_word(uint32_t i)
++{
++	return rodin_conn_rd(GPUEB_SHARED_PA + 4u * i);
++}
++
++static void
++rodin_gpu_opp_show(const char *tag)
++{
++	printf("RODIN GPU: [%s] row %d/%d, f %u/%u kHz, measured %u/%u, v %u/%u, regulators %u/%u (x 0.01 mV), temp %d, "
++	    "ceiling %d by %u, floor %d, power %u/%u mW, dvfs state 0x%x\n", tag, (int)rodin_gpu_word(1),
++	    (int)rodin_gpu_word(2), rodin_gpu_word(17), rodin_gpu_word(18), rodin_gpu_word(21), rodin_gpu_word(22),
++	    rodin_gpu_word(23), rodin_gpu_word(24), rodin_gpu_word(27), rodin_gpu_word(28), (int)rodin_gpu_word(12),
++	    (int)rodin_gpu_word(45), rodin_gpu_word(47), (int)rodin_gpu_word(46), rodin_gpu_word(31), rodin_gpu_word(32),
++	    rodin_gpu_word(53));
++}
++
++static void
++rodin_gpu_opp_table(void)
++{
++	uint32_t rows = rodin_gpu_word(3), words = GPUEB_SHARED_SIZE / 4;
++	if (rows < 8 || rows > 70) {
++		printf("RODIN GPU: %u rows: no table\n", rows);
++		return;
++	}
++	for (uint32_t i = 54; i + 6 * rows <= words; i++) {
++		uint32_t r = 0;
++		for (; r < rows; r++) {
++			uint32_t f = rodin_gpu_word(i + 6 * r), v = rodin_gpu_word(i + 6 * r + 1);
++			if (f < 100000 || f > 2000000 || v < 40000 || v > 120000 ||
++			    (r && (f >= rodin_gpu_word(i + 6 * (r - 1)) || v > rodin_gpu_word(i + 6 * (r - 1) + 1)))) {
++				break;
++			}
++		}
++		if (r == rows) {
++			rodin_gpu_table = i;
++			break;
++		}
++	}
++	printf("RODIN GPU: operating points: %u rows, table at word %u:", rows, rodin_gpu_table);
++	for (uint32_t r = 0; rodin_gpu_table && r < rows; r++) {
++		printf(" %u:%u/%u", r, rodin_gpu_word(rodin_gpu_table + 6 * r) / 1000,
++		    rodin_gpu_word(rodin_gpu_table + 6 * r + 1) / 100);
++	}
++	printf(" (row:MHz/mV)\n");
++}
++
++/* asks for a row and checks what the shared status says afterwards */
++static bool
++rodin_gpu_opp_commit(uint32_t row)
++{
++	uint32_t u[2] = { row, row }, reply[GPUFREQ_MSG_WORDS] = { 0 };
++	if (rodin_gpu_ipi(9, u, 2, reply) || reply[4] != 0) {
++		printf("RODIN GPU: row %u refused: %d\n", row, (int)reply[4]);
++		return false;
++	}
++	rodin_wait_ms(2);
++	uint32_t want = rodin_gpu_word(rodin_gpu_table + 6 * row);
++	return rodin_gpu_word(1) == row && rodin_gpu_word(2) == row && rodin_gpu_word(17) == want;
++}
++
++static void
++rodin_gpu_opp_run(void)
++{
++	uint32_t mhz = 0, rows = rodin_gpu_word(3);
++	rodin_gpu_opp_show("operating point");
++	rodin_gpu_opp_table();
++	if (!PE_parse_boot_argn("rodingpumhz", &mhz, sizeof(mhz)) || mhz == 0 || !rodin_gpu_table) {
++		return;
++	}
++	uint32_t last = rows - 1, goal = last;
++	while (goal > 0 && rodin_gpu_word(rodin_gpu_table + 6 * goal) < mhz * 1000) {
++		goal--;
++	}
++	printf("RODIN GPU: rodingpumhz=%u: row %u\n", mhz, goal);
++	for (uint32_t row = last; row-- > goal;) {
++		if (!rodin_gpu_opp_commit(row)) {
++			rodin_gpu_opp_show("a step failed");
++			(void)rodin_gpu_opp_commit(last);
++			rodin_gpu_opp_show("back at the last row");
++			return;
++		}
++		rodin_wait_ms(20);
++	}
++	rodin_gpu_opp_show("raised");
++	rodin_gpu_ipi_quiet = true;
++	bool hot = false, was_ok = true;
++	for (uint32_t n = 1;; n++) {
++		rodin_wait_ms(2000);
++		/* asked again each time: GPUEB reads its temperature when it is asked for a row */
++		bool ok = rodin_gpu_opp_commit(hot ? last : goal);
++		int temp = (int)rodin_gpu_word(12);
++		uint32_t dk = rodin_batt_dk;
++		if (ok != was_ok || n % 15 == 0) {
++			rodin_gpu_opp_show(ok ? (hot ? "hot" : "guard") : "not as asked");
++		}
++		was_ok = ok;
++		if (!hot && (temp >= 75 || dk > 3162)) {
++			hot = true;
++			printf("RODIN GPU: GPU %d C, battery %u.%u K: the last row\n", temp, dk / 10, dk % 10);
++		} else if (hot && temp < 65 && dk < 3121) {
++			hot = false;
++			printf("RODIN GPU: GPU %d C: row %u again\n", temp, goal);
++		}
++	}
++}
++
+ static void
+ rodin_gpu_mali_ids(void)
+ {
+@@ -3852,6 +3975,7 @@ rodin_gpu_thread(void *arg, wait_result_t result)
+ 	if (steps >= 4) {
+ 		rodin_wait_ms(2500);
+ 		rodin_mali_bringup(steps);
++		rodin_gpu_opp_run();
+ 		return;
+ 	}
+ 	int keep = 0;
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 082bf5a..e87008c 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -42,6 +42,8 @@ extern "C" {
+ void *rodin_thread_bind(void *processor) __asm("_thread_bind");
+ void *rodin_cpu_to_processor(int cpu) __asm("_cpu_to_processor");
+ int rodin_thread_block(void *continuation) __asm("_thread_block");
++void rodin_prof_start(void);
++void rodin_prof_report(void);
+ #include <pexpert/pexpert.h>
+ bool rodin_mali_running(void);
+ uint32_t rodin_mali_rd32(uint32_t off);
+@@ -1356,6 +1358,9 @@ bind_render_thread(void)
+ 			rodin_thread_block(NULL);
+ 			IOLog("RODIN MALI GPU: thread %d of %s bound to core %u (cpu %d)\n", k + 1, name, core,
+ 			    topology->cpus[i].cpu_id);
++			if (k == 0) {
++				rodin_prof_start();
++			}
+ 		}
+ 		return;
+ 	}
+@@ -1394,6 +1399,7 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		return kIOReturnBadArgument;
+ 	}
+ 	bind_render_thread();
++	rodin_prof_report();
+ 	for (uint32_t i = 0; i < r->queue_submits.count; i++) {
+ 		queue_submit qs;
+ 		if (copyin((user_addr_t)(r->queue_submits.array + (uint64_t)i * r->queue_submits.stride), &qs, sizeof(qs))) {
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+index 5989b48..df6608c 100644
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -44,6 +44,8 @@
+ #include <kern/macro_help.h>
+ #include <kern/spl.h>
+ #include <kern/timer_queue.h>
++#include <kern/timer_call.h>
++#include <vm/vm_map.h>
+ 
+ #include <kern/host_notify.h>
+ 
+@@ -527,3 +529,158 @@ machine_delay_until(uint64_t interval,
+ 		now = mach_absolute_time();
+ 	} while (now < deadline);
+ }
++
++/*
++ * 0352 (rodin): where does CoreAnimation's render thread spend its time? (boot-arg rodinprof=1.) A timer on the core
++ * that thread is bound to (0351) looks every 0.5 ms at what the core was doing: the thread in user mode or in the
++ * kernel (by 64-byte piece of code), another thread, or idle. Every 20 s the thread itself prints the counts and where
++ * the images they fall into start. Nothing is sampled on other cores.
++ */
++#define RODIN_PROF_SLOTS 4096u
++struct rodin_prof_slot {
++	uint64_t key;                           /* code address / 64, bit 63: in the kernel (unslid) */
++	uint32_t n;
++};
++static struct rodin_prof_slot rodin_prof_tab[RODIN_PROF_SLOTS];
++static uint32_t rodin_prof_user, rodin_prof_kernel, rodin_prof_other, rodin_prof_idle, rodin_prof_lost;
++static thread_t rodin_prof_thread;
++static timer_call_data_t rodin_prof_timer;
++static uint64_t rodin_prof_period, rodin_prof_last;
++extern void rodin_prof_start(void);
++extern void rodin_prof_report(void);
++
++static void
++rodin_prof_add(uint64_t key)
++{
++	uint32_t at = (uint32_t)((key * 0x9e3779b97f4a7c15ULL) >> 52);
++
++	for (uint32_t i = 0; i < 32; i++) {
++		struct rodin_prof_slot *s = &rodin_prof_tab[(at + i) % RODIN_PROF_SLOTS];
++		if (s->n == 0 || s->key == key) {
++			s->key = key;
++			s->n++;
++			return;
++		}
++	}
++	rodin_prof_lost++;
++}
++
++static void
++rodin_prof_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
++{
++	struct arm_saved_state *regs = getCpuDatap()->cpu_int_state;
++	thread_t self = current_thread();
++
++	if (self == rodin_prof_thread && regs != NULL) {
++		uint64_t pc = get_saved_state_pc(regs);
++		if (PSR64_IS_USER(get_saved_state_cpsr(regs))) {
++			rodin_prof_user++;
++			rodin_prof_add(pc >> 6);
++		} else {
++			rodin_prof_kernel++;
++			rodin_prof_add((VM_KERNEL_UNSLIDE(pc) >> 6) | (1ULL << 63));
++		}
++	} else if (self->state & TH_IDLE) {
++		rodin_prof_idle++;
++	} else {
++		rodin_prof_other++;
++	}
++	timer_call_enter(&rodin_prof_timer, mach_absolute_time() + rodin_prof_period,
++	    TIMER_CALL_SYS_CRITICAL | TIMER_CALL_LOCAL);
++}
++
++/* by the render thread, on the core it has just been bound to */
++void
++rodin_prof_start(void)
++{
++	int on = 0;
++
++	if (rodin_prof_thread != NULL || !PE_parse_boot_argn("rodinprof", &on, sizeof(on)) || !on) {
++		return;
++	}
++	rodin_prof_thread = current_thread();
++	thread_reference(rodin_prof_thread);    /* kept: the pointer is compared for as long as the timer runs */
++	nanoseconds_to_absolutetime(500000ULL, &rodin_prof_period);
++	rodin_prof_last = mach_absolute_time();
++	timer_call_setup(&rodin_prof_timer, rodin_prof_tick, NULL);
++	disable_preemption();
++	printf("RODIN PROF: sampling cpu %d every 0.5 ms\n", cpu_number());
++	timer_call_enter(&rodin_prof_timer, mach_absolute_time() + rodin_prof_period,
++	    TIMER_CALL_SYS_CRITICAL | TIMER_CALL_LOCAL);
++	enable_preemption();
++}
++
++/* by the same thread, now and then */
++void
++rodin_prof_report(void)
++{
++	static struct { uint64_t start, size; uint32_t n; } im[12];
++	static uint64_t done[96];
++	uint64_t ns = 0, now = mach_absolute_time();
++	uint32_t nim = 0, shown = 0;
++
++	if (rodin_prof_thread == NULL || current_thread() != rodin_prof_thread) {
++		return;
++	}
++	absolutetime_to_nanoseconds(now - rodin_prof_last, &ns);
++	if (ns < 20000000000ULL) {
++		return;
++	}
++	rodin_prof_last = now;
++	printf("RODIN PROF: %llu ms: user %u kernel %u other threads %u idle %u lost %u\n", ns / 1000000,
++	    rodin_prof_user, rodin_prof_kernel, rodin_prof_other, rodin_prof_idle, rodin_prof_lost);
++	while (shown < 96) {
++		uint32_t best = 0, slot = 0;
++		for (uint32_t i = 0; i < RODIN_PROF_SLOTS; i++) {
++			if (rodin_prof_tab[i].n <= best) {
++				continue;
++			}
++			uint32_t k = 0;
++			while (k < shown && done[k] != rodin_prof_tab[i].key) {
++				k++;
++			}
++			if (k == shown) {
++				best = rodin_prof_tab[i].n;
++				slot = i;
++			}
++		}
++		if (best < 4) {
++			break;
++		}
++		uint64_t key = rodin_prof_tab[slot].key;
++		done[shown++] = key;
++		if (!(key >> 63)) {
++			vm_map_offset_t start = (vm_map_offset_t)(key << 6);
++			vm_map_size_t size = 0;
++			vm_region_basic_info_data_64_t info;
++			mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++			mach_port_t object = MACH_PORT_NULL;
++			uint32_t k = 0;
++			if (vm_map_region(current_map(), &start, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count,
++			    &object) == KERN_SUCCESS) {
++				while (k < nim && im[k].start != start) {
++					k++;
++				}
++				if (k == nim && nim < 12) {
++					im[nim].start = start;
++					im[nim].size = size;
++					im[nim++].n = 0;
++				}
++				if (k < nim) {
++					im[k].n += best;
++				}
++			}
++		}
++		printf("%s%s%llx:%u", (shown - 1) % 12 ? " " : "RODIN PROF: top ", key >> 63 ? "K" : "",
++		    key << 6, best);
++		if (shown % 12 == 0) {
++			printf("\n");
++		}
++	}
++	if (shown % 12) {
++		printf("\n");
++	}
++	for (uint32_t k = 0; k < nim; k++) {
++		printf("RODIN PROF: image 0x%llx + 0x%llx: %u of these\n", im[k].start, im[k].size, im[k].n);
++	}
++}

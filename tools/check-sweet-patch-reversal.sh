@@ -359,5 +359,11 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0350-rodin
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'frames copied to the panel' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN: sRGB display' > /dev/null
 # 0351 (rodin): the threads of backboardd that submit GPU work are bound to the fastest cores (rodingpubind).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0351-rodin-mali-render-thread-cores.patch"
+# 0352 changed these files of 0351.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0351-rodin-mali-render-thread-cores.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'bound to core %u' > /dev/null
+# 0352 (rodin): samples what the bound render thread does (rodinprof=1); shows the GPU's operating points and raises
+# the GPU's clock only when asked (rodingpumhz=N), with a temperature guard.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0352-rodin-render-thread-sampler-gpu-points.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PROF: sampling cpu' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN GPU: operating points' > /dev/null

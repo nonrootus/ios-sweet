@@ -25,6 +25,8 @@ tar -xf "$tarball" -C "$work"
 mesa="$work/mesa-$mesa_version"
 patch -d "$mesa" -p1 --batch < "$here/mesa/mesa-26.2.8-osmesa.patch"
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-darwin.patch"
+# the full-screen targets EAGL reads back: linear (read back faster)
+patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-linear-target.patch"
 cp -R "$here/rodin-drm" "$mesa/src/rodin-drm"
 
 # EAGL, assembled as tools/build-sweet-renderer.sh does it: topaz's EAGL over OSMesa and OSMesa's OpenGL ES
@@ -42,7 +44,7 @@ done
 for path in userland/mkeagl.py userland/src/eagl_slots.txt; do
     fetch "https://raw.githubusercontent.com/oosexgang/hakios-xnu-kernel/$hakios/$path" "$stage/$path"
 done
-for p in b3a8 xr-surfaces ca-uniforms readback-probe texture-budget bgra-display share-textures gmem rodin-probe; do
+for p in b3a8 xr-surfaces ca-uniforms readback-probe texture-budget bgra-display share-textures gmem; do
     git -C "$stage" apply "$repo/userland/gpu/eagl-$p.patch"
 done
 git -C "$stage" apply --include=iokit/Kernel/arm/sweet_b3a8.h "$repo/xnu/patches/0177-sweet-b3a8-framebuffer.patch"
@@ -106,6 +108,8 @@ meson setup "$work/build" "$mesa" --cross-file "$work/ios-arm64.ini" --wrap-mode
     -Dtools= -Dgallium-va=disabled -Dlmsensors=disabled -Dbuild-tests=false
 # -k 0: every compile error of a run at once
 ninja -k 0 -C "$work/build" src/gallium/targets/osmesa/libOSMesa.8.dylib
+# names for the kernel's sampler (rodinprof=1), which reports addresses in the stripped file
+xcrun nm -n -U "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib" | gzip -9 > "$out/libOSMesa.symbols.txt.gz"
 xcrun strip -x -o "$disk/libOSMesa.8.dylib" "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib"
 xcrun install_name_tool -id /sweet/lib/libOSMesa.8.dylib "$disk/libOSMesa.8.dylib"
 fi

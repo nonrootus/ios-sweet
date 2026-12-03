@@ -1,0 +1,75 @@
+diff --git a/userland/gpu/eagl.c b/userland/gpu/eagl.c
+index 5b557ff..2360ad4 100644
+--- a/userland/gpu/eagl.c
++++ b/userland/gpu/eagl.c
+@@ -1282,6 +1282,22 @@ target_to_surface(struct eagl *e, struct image *image)
+ 			}
+ 		}
+ 		glPixelStorei(GL_PACK_ROW_LENGTH, 0);
++		static unsigned rodin_shots;
++		if (image->width >= 1000 && image->height >= 2000 && IOSurfaceGetID(surface) > 3 && rodin_shots++ < 60) {
++			unsigned lit = 0, seen = 0, clear = 0;
++
++			for (GLsizei y = 8; y < image->height; y += 64) {
++				for (GLsizei x = 8; x < image->width; x += 64) {
++					const uint8_t *q = base + row * (size_t)y + 4 * (size_t)x;
++
++					seen++;
++					lit += (q[0] | q[1] | q[2]) != 0;
++					clear += q[3] == 0;
++				}
++			}
++			say("RODIN PROBE: drawn into surface %u %dx%d: %u of %u samples not black, %u transparent; GL error %#x\n",
++			    IOSurfaceGetID(surface), image->width, image->height, lit, seen, clear, glGetError());
++		}
+ 		IOSurfaceUnlock(surface, 0, NULL);
+ 	}
+ 	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
+@@ -3531,7 +3547,28 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
+ 	if (level == 0) {
+ 		note_format("compressed", internal, 0, 0, width, height);
+ 	}
++	static unsigned rodin_compressed;
++	if (level == 0 && width >= 1000 && rodin_compressed++ < 40) {
++		const uint8_t *b = data;
++		unsigned blocks = (unsigned)size / 16, same = 0, zero = 0, solid = 0;
++
++		for (unsigned i = 0; b != NULL && i < blocks; i++) {
++			static const uint8_t none[16];
++
++			same += memcmp(b + 16 * i, b, 16) == 0;
++			zero += memcmp(b + 16 * i, none, 16) == 0;
++			solid += (b[16 * i] | (b[16 * i + 1] & 1) << 8) == 0x1fc;       /* an ASTC void-extent block: one colour */
++		}
++		say("RODIN PROBE: compressed %#x %dx%d, %d bytes, %u blocks: %u like the first, %u zero, %u of one colour; first "
++		    "%02x%02x%02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x%02x%02x\n", internal, width, height, size, blocks,
++		    same, zero, solid, b ? b[0] : 0, b ? b[1] : 0, b ? b[2] : 0, b ? b[3] : 0, b ? b[4] : 0, b ? b[5] : 0,
++		    b ? b[6] : 0, b ? b[7] : 0, b ? b[8] : 0, b ? b[9] : 0, b ? b[10] : 0, b ? b[11] : 0, b ? b[12] : 0,
++		    b ? b[13] : 0, b ? b[14] : 0, b ? b[15] : 0);
++	}
+ 	glCompressedTexImage2D(target, level, internal, width, height, border, size, data);
++	if (level == 0 && width >= 1000 && rodin_compressed <= 40) {
++		say("RODIN PROBE: ... upload: error %#x\n", glGetError());
++	}
+ 	EAGL_LEAVE(e, 0xbe8);
+ }
+ 
+@@ -3919,6 +3956,18 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long
+ 	clear_now(e);
+ 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+ 	if (target != GL_TEXTURE_2D || texture == 0 || (image = image_new(e, (GLuint)texture, surface)) == NULL) {
++		static unsigned rodin_refused;
++		if (rodin_refused++ < 40) {
++			GLint unit = 0;
++			uint32_t kind = IOSurfaceGetPixelFormat(surface);
++			char name[5] = { (char)(kind >> 24), (char)(kind >> 16), (char)(kind >> 8), (char)kind, 0 };
++
++			glGetIntegerv(0x84e0 /* GL_ACTIVE_TEXTURE */, &unit);
++			say("RODIN PROBE: refused surface %u '%s' %zux%zu, asked %dx%d internal %#lx format %#lx type %#lx plane %u; "
++			    "active unit %d, e->unit %u, bound by us %u, %u images\n", IOSurfaceGetID(surface), name,
++			    IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface), width, height, internal, format, type, plane,
++			    unit - 0x84c0, e->unit, e->unit < 8 ? e->bound[e->unit] : 0, e->image_count);
++		}
+ 		say("redwood-gl: -texImageIOSurface: target %#lx, texture %d: not done\n", target, texture);
+ 		return NO;
+ 	}

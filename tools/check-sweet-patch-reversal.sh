@@ -367,3 +367,6 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0352-rodin-render-thread-sampler-gpu-points.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PROF: sampling cpu' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN GPU: operating points' > /dev/null
+# 0353 (rodin): waits for the GPU look every 20 us, then nap 100 us (rodingpuspin, rodingpunap), not 1 ms.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0353-rodin-mali-short-waits.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: waits for the GPU' > /dev/null

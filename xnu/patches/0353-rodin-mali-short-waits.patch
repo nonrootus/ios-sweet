@@ -1,0 +1,165 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index e87008c..d324532 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -1317,6 +1317,75 @@ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t
+ 	return n * 8;
+ }
+ 
++/*
++ * 0353: a thread that waits for the GPU (for a sync object, for room in a queue) looks at the GPU's progress itself and
++ * often. It slept a millisecond between two looks before, and the progress itself was looked at once a millisecond (no
++ * job interrupt yet): xnu85 spent 150-250 us in each submission that way, a few ms a frame, waiting for jobs that
++ * were mostly done long before. First 20 us apart without sleeping (rodingpuspin us, default 300: the render thread has
++ * a core of its own), then naps of 100 us as hakios-klimt's, after 20 ms the millisecond again. rodingpuspin=0 and
++ * rodingpunap=0 bring the old waits back.
++ */
++static uint32_t wait_spin = 300, wait_nap = 100;
++static int wait_event;
++static volatile SInt64 wait_spins, wait_naps, wait_sleeps;
++void rodin_mali_complete(void);
++
++/* has the GPU finished a job since the last look? (Only the queues' sequence numbers: the whole look,
++ * rodin_mali_complete(), also syncs the firmware's shared section with the CPU caches, too much for every 20 us.) */
++static bool
++jobs_moved(void)
++{
++	bool moved = false;
++	IOLockLock(dev_lock);
++	for (uint32_t s = 0; s < kMaxGroups && !moved; s++) {
++		RMGroup *g = &groups[s];
++		bool pending = false;
++		for (uint32_t i = 0; g->used && i < g->nq; i++) {
++			pending |= g->q[i].job_count != 0;
++		}
++		if (!pending) {
++			continue;
++		}
++		rodin_mali_gpu_to_cpu(bo_pa(&g->syncs, 0), 16 * kMaxQueues);
++		const volatile uint64_t *seq = (const volatile uint64_t *)g->syncs.mem->getBytesNoCopy();
++		for (uint32_t i = 0; i < g->nq; i++) {
++			const RMQueue *q = &g->q[i];
++			moved |= q->job_count && q->jobs[q->job_head].seqno <= seq[2 * i];
++		}
++	}
++	pend_settle();
++	IOLockUnlock(dev_lock);
++	return moved;
++}
++
++static void
++wait_a_bit(uint64_t since)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
++	if (ns < (uint64_t)wait_spin * 1000) {
++		OSAddAtomic64(1, &wait_spins);
++		IODelay(20);
++		if (jobs_moved()) {
++			rodin_mali_complete();
++		}
++		return;
++	} else if (wait_nap && ns < 20000000ULL) {
++		AbsoluteTime until;
++		OSAddAtomic64(1, &wait_naps);
++		clock_interval_to_deadline(wait_nap, kMicrosecondScale, &until);
++		IOLockLock(dev_lock);
++		(void)IOLockSleepDeadline(dev_lock, &wait_event, until, THREAD_UNINT);
++		IOLockUnlock(dev_lock);
++	} else {
++		OSAddAtomic64(1, &wait_sleeps);
++		IOSleep(1);
++	}
++	if (wait_nap) {
++		rodin_mali_complete();
++	}
++}
++
+ /*
+  * 0351: the thread that submits CoreAnimation's GPU work does the CPU half of every frame: keep it on the fastest
+  * cores. Cores 0-3 run at about 1.7 GHz here, 4-6 at 2.5, core 7 at 2.7, and the scheduler knows nothing of big and
+@@ -1449,10 +1518,13 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		if (submit_depth && room > submit_depth) {
+ 			room = submit_depth;
+ 		}
+-		for (uint32_t tries = 0; q->job_count >= room && tries < 5000; tries++) {
++		const uint64_t full_at = mach_absolute_time();
++		uint64_t full_ns = 0;
++		while (q->job_count >= room && full_ns < 5000000000ULL) {
+ 			IOLockUnlock(dev_lock);
+-			IOSleep(1);
++			wait_a_bit(full_at);
+ 			IOLockLock(dev_lock);
++			absolutetime_to_nanoseconds(mach_absolute_time() - full_at, &full_ns);
+ 		}
+ 		if (q->job_count >= room) {
+ 			IOLockUnlock(dev_lock);
+@@ -1742,6 +1814,7 @@ rodin_mali_complete(void)
+ 	if (!stall_abs) {
+ 		nanoseconds_to_absolutetime(2000000000ULL, &stall_abs);
+ 	}
++	bool retired = false;
+ 	IOLockLock(dev_lock);
+ 	/* GPU page faults and bus errors (MMU_IRQ_RAWSTAT: bit n page fault on AS n, 16 + n bus error): told once */
+ 	uint32_t mmu = rd(0x2000);
+@@ -1796,6 +1869,7 @@ rodin_mali_complete(void)
+ 					}
+ 				}
+ 				q->completed = j->seqno;
++				retired = true;
+ 				g->owner->cpu_stale = true;
+ 				if (dbg_left) {
+ 					dbg_left--;
+@@ -1873,6 +1947,9 @@ rodin_mali_complete(void)
+ 		}
+ 	}
+ 	pend_settle();
++	if (retired) {
++		IOLockWakeup(dev_lock, &wait_event, false);
++	}
+ 	IOLockUnlock(dev_lock);
+ }
+ 
+@@ -1918,7 +1995,7 @@ RodinMaliUserClient::syncWait(const uint32_t *h, const uint64_t *points, uint32_
+ 		if (timeout_ns <= 0 || (int64_t)ns >= timeout_ns) {
+ 			return kIOReturnTimeout;
+ 		}
+-		IOSleep(1);
++		wait_a_bit(start);
+ 	}
+ }
+ 
+@@ -2064,7 +2141,10 @@ call_report(uint64_t now)
+ 			at += snprintf(line + at, sizeof(line) - at, " 0x%x %lldx %llu us;", k, n, us / 1000);
+ 		}
+ 	}
+-	SInt64 fn = flush_n, ft = flush_t;
++	SInt64 fn = flush_n, ft = flush_t, ws = wait_spins, wn = wait_naps, wl = wait_sleeps;
++	OSAddAtomic64(-ws, &wait_spins);
++	OSAddAtomic64(-wn, &wait_naps);
++	OSAddAtomic64(-wl, &wait_sleeps);
+ 	OSAddAtomic64(-fn, &flush_n);
+ 	OSAddAtomic64(-ft, &flush_t);
+ 	uint64_t fus = 0;
+@@ -2073,8 +2153,9 @@ call_report(uint64_t now)
+ 		SInt64 os = order_skipped, ow = order_waited;
+ 		OSAddAtomic64(-os, &order_skipped);
+ 		OSAddAtomic64(-ow, &order_waited);
+-		IOLog("RODIN MALI GPU: calls in %llu ms: submit waits %lld left out, %lld on the CPU; GPU flushes %lldx %llu us;"
+-		    "%s\n", ns / 1000000, os, ow, fn, fus / 1000, line);
++		IOLog("RODIN MALI GPU: calls in %llu ms: submit waits %lld left out, %lld on the CPU; looks %lld naps "
++		    "%lld sleeps %lld; GPU flushes %lldx %llu us;"
++		    "%s\n", ns / 1000000, os, ow, ws, wn, wl, fn, fus / 1000, line);
+ 	}
+ }
+ 
+@@ -2427,6 +2508,9 @@ RodinMaliStart(void)
+ 	(void)PE_parse_boot_argn("rodingpuorder", &submit_order, sizeof(submit_order));
+ 	(void)PE_parse_boot_argn("rodingpudepth", &submit_depth, sizeof(submit_depth));
+ 	(void)PE_parse_boot_argn("rodingpubind", &bind_cores, sizeof(bind_cores));
++	(void)PE_parse_boot_argn("rodingpuspin", &wait_spin, sizeof(wait_spin));
++	(void)PE_parse_boot_argn("rodingpunap", &wait_nap, sizeof(wait_nap));
++	IOLog("RODIN MALI GPU: waits for the GPU: %u us of looking every 20 us, then naps of %u us\n", wait_spin, wait_nap);
+ 	IOLog("RODIN MALI GPU: submissions: %s, at most %u jobs a queue\n",
+ 	    submit_order ? "in the queue's order" : "each waits for the last", submit_depth);
+ 	IOLog("RODIN MALI GPU: user BOs at MEMATTR index %u (0x%02llx), outer shareable; user mappings %s; CPU cache "

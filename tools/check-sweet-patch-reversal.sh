@@ -377,3 +377,5 @@ git -C dxb/xnu apply --reverse --check --exclude=osfmk/arm/rtclock.c "$GITHUB_WO
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PROF: sampling thread %u' > /dev/null
 # 0355 (rodin): the sampler also counts callers (kernel return addresses, the user LR).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0355-rodin-sampler-callers.patch"
+# 0356 (rodin): mach message signatures with a keyed 64-bit hash instead of SHA-256 (no pointer authentication here).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0356-rodin-kmsg-signature-hash.patch"

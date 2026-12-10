@@ -1,0 +1,72 @@
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index b4d1276..238752a 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -539,6 +539,67 @@ ikm_finalize_sig(
+ 	return *scratchp;
+ }
+ 
++#elif defined(SWEET)
++/*
++ * 0356 (rodin): every mach message is signed when it is queued and checked when it is received. Apple's arm64
++ * devices do it with pointer authentication (PACGA), a few cycles; on a core without it this file falls back to
++ * SHA-256, two digests a message each way. xnu88's sampler: about 13 % of CoreAnimation's render thread went into
++ * SHA-256 that way, every call into a driver being a message. The signature only catches a kernel message changed in
++ * memory between signing and checking; keyed with the per-boot secret salt, a 64-bit multiply-xorshift hash (the
++ * finalizer of MurmurHash3) still changes with every bit of what is signed.
++ */
++typedef uint64_t ikm_sig_scratch_t;
++
++static inline uint64_t
++ikm_sig_mix(uint64_t h)
++{
++	h ^= h >> 33;
++	h *= 0xff51afd7ed558ccdULL;
++	h ^= h >> 33;
++	h *= 0xc4ceb9fe1a85ec53ULL;
++	h ^= h >> 33;
++	return h;
++}
++
++static void
++ikm_init_sig(
++	__unused ipc_kmsg_t kmsg,
++	ikm_sig_scratch_t *scratchp)
++{
++	*scratchp = ikm_sig_mix(vm_kernel_addrhash_salt_ext ^ 0x6b6d73672e736967ULL);
++}
++
++static void
++ikm_chunk_sig(
++	__unused ipc_kmsg_t kmsg,
++	void *data,
++	size_t len,
++	ikm_sig_scratch_t *scratchp)
++{
++	const uint8_t *d = data;
++	uint64_t h = *scratchp ^ (len * 0x9e3779b97f4a7c15ULL);
++
++	for (; len >= 8; d += 8, len -= 8) {
++		uint64_t w;
++		memcpy(&w, d, 8);
++		h = ikm_sig_mix(h ^ w);
++	}
++	if (len) {
++		uint64_t w = 0;
++		memcpy(&w, d, len);
++		h = ikm_sig_mix(h ^ w ^ ((uint64_t)len << 56));
++	}
++	*scratchp = h;
++}
++
++static uintptr_t
++ikm_finalize_sig(
++	__unused ipc_kmsg_t kmsg,
++	ikm_sig_scratch_t *scratchp)
++{
++	return (uintptr_t)ikm_sig_mix(*scratchp ^ vm_kernel_addrhash_salt_ext);
++}
++
+ #elif defined(CRYPTO_SHA2) && !defined(__x86_64__)
+ 
+ typedef SHA256_CTX ikm_sig_scratch_t;

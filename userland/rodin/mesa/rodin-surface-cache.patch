@@ -1,0 +1,57 @@
+--- mesa/src/gallium/frontends/osmesa/osmesa.c
++++ mesa-rodin/src/gallium/frontends/osmesa/osmesa.c
+@@ -80,6 +80,7 @@
+ #include "frontend/api.h"
+ #if defined(__APPLE__)
+ #include "frontend/winsys_handle.h"
++#include "util/simple_mtx.h"
+ #include "drm-uapi/drm_fourcc.h"
+ 
+ /* rodin-drm (built into the panthor kmod library): an IOSurface as a buffer, kernel patch 0357 */
+@@ -164,10 +165,33 @@
+  * rodin: OES_EGL_image with an IOSurface's ID as the image (as sweet's Adreno OSMesa and hakios-klimt's do): a texture
+  * that is the surface's own memory. EAGL samples surfaces that way and has the GPU copy a frame into its surface.
+  */
++/*
++ * The last surfaces made into images, kept: EAGL asks for the same surface again and again (xnu92: one full-screen surface
++ * a few times a second), and a resource made anew each time imported the surface's buffer anew, bound 11 MB into the
++ * GPU's address space and unbound it after (VM_BIND 100-400 ms per 5 s). Surface IDs are not given out again (they count
++ * up), and a kept surface stays alive in the kernel while its buffer is here. Oldest out first.
++ */
++#define RODIN_KEPT_SURFACES 8
++static struct { uint32_t surface; struct pipe_resource *texture; } rodin_kept[RODIN_KEPT_SURFACES];
++static unsigned rodin_kept_next;
++static simple_mtx_t rodin_kept_lock = SIMPLE_MTX_INITIALIZER;
++
+ static bool
+ osmesa_get_egl_image(struct pipe_frontend_screen *fscreen, void *image, struct st_egl_image *out)
+ {
+    struct rodin_drm_surface s = { .surface = (uint32_t)(uintptr_t)image };
++
++   simple_mtx_lock(&rodin_kept_lock);
++   for (unsigned i = 0; i < RODIN_KEPT_SURFACES; i++) {
++      if (rodin_kept[i].texture && rodin_kept[i].surface == s.surface) {
++         memset(out, 0, sizeof(*out));
++         pipe_resource_reference(&out->texture, rodin_kept[i].texture);
++         out->format = rodin_kept[i].texture->format;
++         simple_mtx_unlock(&rodin_kept_lock);
++         return true;
++      }
++   }
++   simple_mtx_unlock(&rodin_kept_lock);
+ 
+    if (!fscreen->screen || !fscreen->screen->resource_from_handle || rodin_drm_surface(&s) ||
+        s.pixel_format != 0x42475241u /* 'BGRA' */ || s.planes > 1)
+@@ -203,6 +227,12 @@
+       return false;
+    }
+    out->format = templ.format;
++
++   simple_mtx_lock(&rodin_kept_lock);
++   unsigned k = rodin_kept_next++ % RODIN_KEPT_SURFACES;
++   pipe_resource_reference(&rodin_kept[k].texture, out->texture);
++   rodin_kept[k].surface = s.surface;
++   simple_mtx_unlock(&rodin_kept_lock);
+    return true;
+ }
+ 

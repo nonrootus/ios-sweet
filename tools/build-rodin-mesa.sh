@@ -29,6 +29,8 @@ patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-darwin.patch"
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-linear-target.patch"
 # 0357: IOSurfaces as buffers (rodin-drm), OSMesa makes EGL images of them
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-surface-import.patch"
+# the last 8 surfaces made into EGL images are kept (no import and VM_BIND of the same surface each time)
+patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-surface-cache.patch"
 cp -R "$here/rodin-drm" "$mesa/src/rodin-drm"
 
 # EAGL, assembled as tools/build-sweet-renderer.sh does it: topaz's EAGL over OSMesa and OSMesa's OpenGL ES

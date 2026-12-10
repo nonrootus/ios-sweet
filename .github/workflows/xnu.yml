@@ -100,10 +100,14 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: 1
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
           HOMEBREW_NO_ANALYTICS: 1
+        # Homebrew builds no bottles for Intel macOS any more (since 2026-09): go, gum and bash were compiled from source.
+        # build.sh needs gum only to ask for a macOS version (MACOS_VERSION is set) and no bash 4 feature (system bash).
         run: |
-          for p in jq gum bash cmake ninja; do
-            brew list --versions "$p" > /dev/null || brew install "$p"
+          for p in jq cmake ninja; do
+            command -v "$p" > /dev/null || brew install "$p"
           done
+          command -v gum > /dev/null || { printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/gum > /dev/null; sudo chmod +x /usr/local/bin/gum; }
+          bash --version | head -1
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes

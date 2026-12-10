@@ -275,7 +275,16 @@ jobs:
       - name: Install Mesa build tools
         # only for a full Mesa build: the quick path (source_run) builds EAGL with clang alone (no Homebrew bottles on Intel)
         if: ${{ inputs.source_run == '0' || inputs.source_run == '' }}
-        run: brew install meson ninja bison flex
+        # meson and ninja as wheels; bison from Homebrew (built from source on Intel, a few minutes); flex: the system's
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+        run: |
+          python3 -m pip install --quiet meson ninja
+          brew list --versions bison > /dev/null || brew install bison
+          command -v flex > /dev/null || brew install flex
+          meson --version; ninja --version; "$(brew --prefix bison)/bin/bison" --version | head -1; flex --version
       - name: Build signed ARM64 iOS libraries
         run: |
           export PATH="$(brew --prefix flex)/bin:$PATH"
@@ -326,7 +335,16 @@ jobs:
       - name: Install Mesa build tools
         # only for a full Mesa build: the quick path (source_run) builds EAGL with clang alone (no Homebrew bottles on Intel)
         if: ${{ inputs.source_run == '0' || inputs.source_run == '' }}
-        run: brew install meson ninja bison flex
+        # meson and ninja as wheels; bison from Homebrew (built from source on Intel, a few minutes); flex: the system's
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+        run: |
+          python3 -m pip install --quiet meson ninja
+          brew list --versions bison > /dev/null || brew install bison
+          command -v flex > /dev/null || brew install flex
+          meson --version; ninja --version; "$(brew --prefix bison)/bin/bison" --version | head -1; flex --version
       - name: libOSMesa of an earlier run (source_run, quick path)
         if: ${{ inputs.source_run != '0' && inputs.source_run != '' }}
         uses: actions/download-artifact@v4

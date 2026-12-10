@@ -93,8 +93,17 @@ jobs:
           ls dxb/patches
 
       - name: Deps
+        # 2026-12-10: brew install hung 18-21 min twice on macos-15-intel; no self-update, only what is missing, bounded
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+          HOMEBREW_NO_ANALYTICS: 1
         run: |
-          brew install jq gum bash cmake ninja
+          for p in jq gum bash cmake ninja; do
+            brew list --versions "$p" > /dev/null || brew install "$p"
+          done
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes

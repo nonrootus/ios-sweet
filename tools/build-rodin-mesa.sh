@@ -125,17 +125,30 @@ fi
 drv="$here/metal/driver"
 mg="$work/metalgen"
 mkdir -p "$mg" "$out/HakiosMetal.bundle"
-if "$work/venv/bin/python" -m pip -q install llvmlite > "$out/metal-build.log" 2>&1 &&
-    "$work/venv/bin/python" - "$drv/rw_null.ll" "$mg/rw_null_air.h" >> "$out/metal-build.log" 2>&1 <<'PY' &&
+# rw_null.ll as bitcode: llvmlite as a wheel (no wheel of its newest for Intel macOS: no source build), else Xcode's clang,
+# else an empty stand-in (the shader is only CoreAnimation's generic uber shader's, and CoreAnimation stays on OpenGL ES)
+{ "$work/venv/bin/python" -m pip -q install --only-binary=:all: llvmlite ||
+  "$work/venv/bin/python" -m pip -q install --only-binary=:all: 'llvmlite==0.44.0' ||
+  "$work/venv/bin/python" -m pip -q install --only-binary=:all: 'llvmlite==0.43.0'; } > "$out/metal-build.log" 2>&1 || true
+if ! "$work/venv/bin/python" -c 'import llvmlite' 2>/dev/null; then
+    "$cc" -c -emit-llvm -x ir "$drv/rw_null.ll" -o "$mg/rw_null.bc" >> "$out/metal-build.log" 2>&1 || : > "$mg/rw_null.bc"
+fi
+if "$work/venv/bin/python" - "$drv/rw_null.ll" "$mg/rw_null_air.h" "$mg/rw_null.bc" >> "$out/metal-build.log" 2>&1 <<'PY' &&
+import os
 import sys
-import llvmlite.binding as llvm
-b = llvm.parse_assembly(open(sys.argv[1]).read()).as_bitcode()
+try:
+    import llvmlite.binding as llvm
+    b = llvm.parse_assembly(open(sys.argv[1]).read()).as_bitcode()
+    how = 'llvmlite, LLVM %s' % (llvm.llvm_version_info,)
+except ImportError:
+    b = open(sys.argv[3], 'rb').read() if os.path.exists(sys.argv[3]) else b''
+    how = 'clang' if b else 'NONE: an empty stand-in'
 rows = [', '.join('0x%02x' % x for x in b[i:i + 16]) for i in range(0, len(b), 16)]
 with open(sys.argv[2], 'w') as f:
     f.write('/* made from rw_null.ll by tools/build-rodin-mesa.sh (llvmlite) */\n')
     f.write('static const unsigned char rw_null_air[] = {\n\t' + ',\n\t'.join(rows) + '\n};\n')
     f.write('static const unsigned int rw_null_air_len = %d;\n' % len(b))
-print('rw_null_air.h:', len(b), 'bytes of bitcode, LLVM', llvm.llvm_version_info)
+print('rw_null_air.h:', len(b), 'bytes of bitcode by', how)
 PY
     "$cc" -target arm64-apple-ios16.0 -isysroot "$sdk" -bundle -O1 -framework Foundation -framework IOKit -framework Metal -framework IOSurface -lobjc \
         -I "$mg" -I "$drv" -o "$out/HakiosMetal.bundle/HakiosMetal" "$drv/metal_driver.m" "$drv/drawable.m" \

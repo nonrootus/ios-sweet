@@ -20,7 +20,8 @@ if host_machine.system() == 'darwin'
     dependencies : [dep_m, idep_air, idep_nir, idep_mesautil, driver_panfrost, panfrost_deps,
                     idep_xmlconfig, dep_libdrm],
     link_with : [libgallium],
-    link_args : ['-Wl,-install_name,/sweet/lib/libhakios-air.dylib'],   # rodin: the renderer RAM disk
+    # rodin: the renderer RAM disk; rodin-drm (in libpankmod) calls IOKit
+    link_args : ['-Wl,-install_name,/sweet/lib/libhakios-air.dylib', '-framework', 'IOKit', '-framework', 'CoreFoundation'],
     build_by_default : false,
     install : false,
   )

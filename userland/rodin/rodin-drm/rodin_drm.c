@@ -297,7 +297,43 @@ none(void)
 }
 
 int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd) { (void)fd; (void)handle; (void)flags; (void)prime_fd; return none(); }
-int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle) { (void)fd; (void)prime_fd; (void)handle; return none(); }
+/* 0357: the "fd" is an IOSurface's ID; the kernel makes a buffer of the surface's memory (the same one again for the same
+ * surface, as Mesa's handle table expects) */
+int
+drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
+{
+	struct rodin_drm_surface r = { .surface = (uint32_t)prime_fd, .handle = 0 };
+
+	*handle = 0;
+	if (!ours(fd) || prime_fd <= 0) {
+		return none();
+	}
+	if (call(0x7e, &r, sizeof(r))) {
+		return -1;
+	}
+	*handle = r.handle;
+	return 0;
+}
+
+int
+rodin_drm_surface(struct rodin_drm_surface *s)
+{
+	if (connection_fd < 0) {
+		errno = ENODEV;
+		return -1;
+	}
+	s->handle = 0xffffffffu;        /* only what it is */
+	return call(0x7e, s, sizeof(*s));
+}
+
+/* the size of what drmPrimeFDToHandle made of prime_fd (lseek on a dma-buf, on Linux) */
+uint64_t
+rodin_drm_import_size(int prime_fd)
+{
+	struct rodin_drm_surface s = { .surface = (uint32_t)prime_fd };
+
+	return rodin_drm_surface(&s) ? 0 : s.size;
+}
 int drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *handle) { (void)fd; (void)obj_fd; (void)handle; return none(); }
 int drmSyncobjHandleToFD(int fd, uint32_t handle, int *obj_fd) { (void)fd; (void)handle; (void)obj_fd; return none(); }
 int drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd) { (void)fd; (void)handle; (void)sync_file_fd; return none(); }

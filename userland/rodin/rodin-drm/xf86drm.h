@@ -66,4 +66,16 @@ int drmCloseBufferHandle(int fd, uint32_t handle);
 void *rodin_drm_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset);
 int rodin_drm_munmap(void *addr, size_t length);
 
+/*
+ * Not libdrm's: an IOSurface as a buffer (RodinMaliGPU's request 0x7e, kernel patch 0357). The "dma-buf fd" Mesa
+ * imports (drmPrimeFDToHandle) is the surface's ID; rodin_drm_surface() only describes it (handle out 0).
+ */
+struct rodin_drm_surface {
+	uint32_t surface, handle;
+	uint64_t size;
+	uint32_t offset, row_bytes, width, height, pixel_format, planes;
+};
+int rodin_drm_surface(struct rodin_drm_surface *s);
+uint64_t rodin_drm_import_size(int prime_fd);
+
 #endif

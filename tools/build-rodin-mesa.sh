@@ -27,6 +27,8 @@ patch -d "$mesa" -p1 --batch < "$here/mesa/mesa-26.2.8-osmesa.patch"
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-darwin.patch"
 # the full-screen targets EAGL reads back: linear (read back faster)
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-linear-target.patch"
+# 0357: IOSurfaces as buffers (rodin-drm), OSMesa makes EGL images of them
+patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-surface-import.patch"
 cp -R "$here/rodin-drm" "$mesa/src/rodin-drm"
 
 # EAGL, assembled as tools/build-sweet-renderer.sh does it: topaz's EAGL over OSMesa and OSMesa's OpenGL ES
@@ -49,15 +51,7 @@ for p in b3a8 xr-surfaces ca-uniforms readback-probe texture-budget bgra-display
 done
 git -C "$stage" apply --include=iokit/Kernel/arm/sweet_b3a8.h "$repo/xnu/patches/0177-sweet-b3a8-framebuffer.patch"
 cp "$stage/iokit/Kernel/arm/sweet_b3a8.h" "$stage/userland/gpu/"
-# Panfrost takes no IOSurface as an EGL image (that import was topaz's freedreno-darwin.patch): EAGL reads back.
-python3 - "$stage/userland/gpu/gl_osmesa.c" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-s = p.read_text()
-old = 'strstr(renderer, "llvmpipe") != NULL;'
-assert s.count(old) == 1
-p.write_text(s.replace(old, 'strstr(renderer, "llvmpipe") != NULL ||\n\t\t    strstr(renderer, "Panfrost") != NULL;'))
-PY
+# 0357: Panfrost takes an IOSurface as an EGL image (rodin-surface-import.patch): EAGL shares surfaces, no refusal here.
 patch -d "$mesa" -p1 --batch < "$stage/userland/mesa/osmesa-es-profile.patch"
 
 mkdir -p "$work/libpan" "$work/bin"

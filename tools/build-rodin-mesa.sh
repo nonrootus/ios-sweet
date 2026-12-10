@@ -44,7 +44,7 @@ done
 for path in userland/mkeagl.py userland/src/eagl_slots.txt; do
     fetch "https://raw.githubusercontent.com/oosexgang/hakios-xnu-kernel/$hakios/$path" "$stage/$path"
 done
-for p in b3a8 xr-surfaces ca-uniforms readback-probe texture-budget bgra-display share-textures gmem; do
+for p in b3a8 xr-surfaces ca-uniforms readback-probe texture-budget bgra-display share-textures gmem sum-lanes; do
     git -C "$stage" apply "$repo/userland/gpu/eagl-$p.patch"
 done
 git -C "$stage" apply --include=iokit/Kernel/arm/sweet_b3a8.h "$repo/xnu/patches/0177-sweet-b3a8-framebuffer.patch"

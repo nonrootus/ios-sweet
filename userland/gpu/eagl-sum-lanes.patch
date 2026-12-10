@@ -1,0 +1,34 @@
+diff --git a/userland/gpu/eagl.c b/userland/gpu/eagl.c
+index 5b557ff..1e7f732 100644
+--- a/userland/gpu/eagl.c
++++ b/userland/gpu/eagl.c
+@@ -803,9 +803,27 @@ surface_changed(struct eagl *e, struct image *image)
+ 		return false;
+ 	}
+ 	image->looked = e->frames + 1;
+-	for (size_t at = 0; at + 8 <= size; at += 8) {
++	/*
++	 * rodin: four sums side by side. One chain of multiplications waits for itself at every word: xnu89's sampler found
++	 * this loop at 18 % of the render thread. Every byte still counts; a change in any word changes its lane's sum.
++	 */
++	uint64_t lane[4] = { sum, sum ^ 0x6a09e667f3bcc908ull, sum ^ 0xbb67ae8584caa73bull, sum ^ 0x3c6ef372fe94f82bull };
++	size_t at = 0;
++	for (; at + 32 <= size; at += 32) {
++		uint64_t w[4];
++		memcpy(w, base + at, 32);
++		for (int k = 0; k < 4; k++) {
++			lane[k] = (lane[k] ^ w[k]) * 0x9e3779b97f4a7c15ull;
++			lane[k] ^= lane[k] >> 29;
++		}
++	}
++	for (; at + 8 <= size; at += 8) {
+ 		memcpy(&word, base + at, 8);
+-		sum = (sum ^ word) * 0x9e3779b97f4a7c15ull;
++		lane[0] = (lane[0] ^ word) * 0x9e3779b97f4a7c15ull;
++		lane[0] ^= lane[0] >> 29;
++	}
++	for (int k = 0; k < 4; k++) {
++		sum = (sum ^ lane[k]) * 0x9e3779b97f4a7c15ull;
+ 		sum ^= sum >> 29;
+ 	}
+ 	if (sum == image->sum) {

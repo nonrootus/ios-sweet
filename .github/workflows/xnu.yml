@@ -273,6 +273,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install Mesa build tools
+        # only for a full Mesa build: the quick path (source_run) builds EAGL with clang alone (no Homebrew bottles on Intel)
+        if: ${{ inputs.source_run == '0' || inputs.source_run == '' }}
         run: brew install meson ninja bison flex
       - name: Build signed ARM64 iOS libraries
         run: |
@@ -322,6 +324,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install Mesa build tools
+        # only for a full Mesa build: the quick path (source_run) builds EAGL with clang alone (no Homebrew bottles on Intel)
+        if: ${{ inputs.source_run == '0' || inputs.source_run == '' }}
         run: brew install meson ninja bison flex
       - name: libOSMesa of an earlier run (source_run, quick path)
         if: ${{ inputs.source_run != '0' && inputs.source_run != '' }}

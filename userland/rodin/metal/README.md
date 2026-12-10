@@ -22,6 +22,6 @@ Built as `HakiosMetal.bundle` (the executable, Info.plist).
 
 `tests/`: from the same commit, `components/metal/tools/air/{buffer_compare,rast_tri,rast_frag}.ll` and `mkmetallib.py`
 (MIT), and `userland/userland/src/metal_compute_test.m` as `rodin_metal_test.m` (APSL): the compute kernel through
-Metal.framework, the program the device is shown to (boot-arg metal_procs=rodin_metal_test). On the phone with boot-arg
-rodinmetaltest=1 the renderer loader runs metal_compute_test, metal_render_test and rodin_metal_test one after the other;
+Metal.framework, built as `mtest`, the program the device is shown to (boot-arg metal_procs=mtest). On the phone with boot-arg
+rodinmetal=2 the renderer loader runs metal_compute_test, metal_render_test and mtest one after the other;
 each prints "mali-metal: ok=1" or "ok=0" with the step that failed.

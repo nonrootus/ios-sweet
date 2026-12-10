@@ -176,9 +176,9 @@ wait_for_gpu(int seconds)
 }
 
 /*
- * Boot-arg rodinmetaltest=1: hakios-klimt's Metal tests, one process each, 20 s after CoreAnimation's renderer is up:
+ * Boot-arg rodinmetal=2 (1: the kernel's IOAcceleratorES only): hakios-klimt's Metal tests, one process each, 20 s after CoreAnimation's renderer is up:
  * libhakios-air on panfrost directly (compute, then a triangle), then the compute kernel through Metal.framework (its
- * device needs rodinmetal=1 and metal_procs=rodin_metal_test). Their lines ("mali-metal: ok=...") go to backboardd's
+ * device is shown to it by metal_procs=mtest). Their lines ("mali-metal: ok=...") go to backboardd's
  * stderr, the console log.
  */
 extern char **environ;
@@ -213,7 +213,7 @@ metal_tests(void *arg)
 	sleep(20);
 	char *compute[] = { "/sweet/lib/metal_compute_test", "/sweet/lib/metal/buffer_compare.bc", NULL };
 	char *render[] = { "/sweet/lib/metal_render_test", "/sweet/lib/metal/rast_tri.bc", "/sweet/lib/metal/rast_frag.bc", NULL };
-	char *framework[] = { "/sweet/lib/rodin_metal_test", "/sweet/lib/metal/buffer_compare.metallib", NULL };
+	char *framework[] = { "/sweet/lib/mtest", "/sweet/lib/metal/buffer_compare.metallib", NULL };
 	run_test(compute);
 	run_test(render);
 	run_test(framework);
@@ -260,11 +260,11 @@ load_rodin_renderer(void)
 		return;
 	}
 	fputs("RODIN CA: EAGL library loaded (Mesa behind CoreAnimation's OpenGL ES renderer)\n", stderr);
-	if (bootarg("rodinmetaltest", value, sizeof(value)) && strcmp(value, "1") == 0) {
+	if (bootarg("rodinmetal", value, sizeof(value)) && strcmp(value, "2") == 0) {
 		pthread_t thread;
 		if (pthread_create(&thread, NULL, metal_tests, NULL) == 0) {
 			pthread_detach(thread);
-			fputs("RODIN METAL: tests in 20 s (rodinmetaltest=1)\n", stderr);
+			fputs("RODIN METAL: tests in 20 s (rodinmetal=2)\n", stderr);
 		}
 	}
 }

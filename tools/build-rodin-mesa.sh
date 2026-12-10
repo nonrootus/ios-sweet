@@ -173,13 +173,13 @@ for m in buffer_compare rast_tri rast_frag; do
 done
 python3 "$mt/mkmetallib.py" "$disk/metal/buffer_compare.metallib" bc "$disk/metal/buffer_compare.bc" >> "$out/metal-build.log" 2>&1 || true
 "$cc" -target arm64-apple-ios16.0 -isysroot "$sdk" -O1 -fobjc-arc -framework Foundation -framework Metal \
-    -o "$disk/rodin_metal_test" "$mt/rodin_metal_test.m" >> "$out/metal-build.log" 2>&1 || true
+    -o "$disk/mtest" "$mt/rodin_metal_test.m" >> "$out/metal-build.log" 2>&1 || true
 [ -f "$out/libhakios-air.dylib" ] && cp "$out/libhakios-air.dylib" "$out/metal_compute_test" "$out/metal_render_test" "$disk/"
 [ -f "$out/HakiosMetal.bundle/HakiosMetal" ] && cp -R "$out/HakiosMetal.bundle" "$disk/"
-for f in "$disk/metal_compute_test" "$disk/metal_render_test" "$disk/rodin_metal_test"; do
+for f in "$disk/metal_compute_test" "$disk/metal_render_test" "$disk/mtest"; do
     [ -f "$f" ] && codesign --force --sign - --timestamp=none "$f"
 done
-echo "Metal on the disk: $(cd "$disk" && ls -d libhakios-air.dylib HakiosMetal.bundle metal_compute_test metal_render_test rodin_metal_test metal/* 2>/dev/null | tr '\n' ' ')"
+echo "Metal on the disk: $(cd "$disk" && ls -d libhakios-air.dylib HakiosMetal.bundle metal_compute_test metal_render_test mtest metal/* 2>/dev/null | tr '\n' ' ')"
 # names for the kernel's sampler (rodinprof=1), which reports addresses in the stripped file
 xcrun nm -n -U "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib" | gzip -9 > "$out/libOSMesa.symbols.txt.gz"
 xcrun strip -x -o "$disk/libOSMesa.8.dylib" "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib"

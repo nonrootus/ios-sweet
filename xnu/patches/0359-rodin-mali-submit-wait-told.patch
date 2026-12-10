@@ -1,0 +1,28 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index df717e6..ee01789 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -1594,7 +1594,22 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 					}
+ 				}
+ 				OSAddAtomic64(1, &order_waited);
+-				(void)syncWait(&ops[k].handle, &pt, 1, true, 5000000000LL, NULL);
++				IOReturn waited = syncWait(&ops[k].handle, &pt, 1, true, 5000000000LL, NULL);
++				/* 0359: which point never came (xnu97: CoreAnimation on Metal, every submission 5 s) */
++				static uint32_t untold = 24;
++				if (waited != kIOReturnSuccess && untold) {
++					untold--;
++					char who[32] = {};
++					proc_selfname(who, (int)sizeof(who));
++					IOLockLock(dev_lock);
++					RMSync *so = sync(ops[k].handle);
++					uint64_t now = so ? so->value : 0;
++					bool stub = so && so->stub;
++					IOLockUnlock(dev_lock);
++					IOLog("RODIN MALI GPU: %s: group %u queue %u waited 5 s for h%u:%llu (%s), the object is at %llu%s; "
++					    "submitted anyway\n", who, r->group_handle, qs.queue_index, ops[k].handle, pt,
++					    tl ? "timeline" : "binary", now, so ? (stub ? ", created signalled" : "") : ": no such object");
++				}
+ 			}
+ 		}
+ 		IOLockLock(dev_lock);

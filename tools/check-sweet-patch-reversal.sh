@@ -387,3 +387,5 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0358 (rodin): IOAcceleratorES for Metal's discovery (rodinmetal=1), the plug-in on /sweet/lib.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0358-rodin-metal-accelerator.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN METAL: IOAcceleratorES up' > /dev/null
+# 0359 (rodin): a submission that waited 5 s for a sync point names it.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0359-rodin-mali-submit-wait-told.patch"

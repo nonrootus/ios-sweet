@@ -1,0 +1,54 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 41b3a0f..df717e6 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -2530,6 +2530,40 @@ public:
+ };
+ OSDefineMetaClassAndStructors(RodinMaliGPU, IOService);
+ 
++/*
++ * 0358: Metal's discovery (hakios-klimt's IOAcceleratorES, drivers/iokit/MiniIOMobileFramebuffer.cpp). Metal finds a GPU
++ * only by IOServiceMatching("IOAcceleratorES"): of such a service it reads MetalPluginName, opens
++ * /System/Library/Extensions/<that>.bundle with NSBundle and takes the class MetalPluginClassName names. The bundle is
++ * on the renderer RAM disk, /sweet/lib/HakiosMetal.bundle (klimt-metal's metal_driver.m), reached from Extensions by
++ * "../../../": nothing is written to the system volume. Published only with boot-arg rodinmetal=1; the device itself
++ * exists only in the programs boot-arg metal_procs= names (metal_driver.m), so CoreAnimation stays on OpenGL ES.
++ */
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++static void
++publish_metal_accelerator(IOService *provider)
++{
++	int metal = 0;
++	if (!PE_parse_boot_argn("rodinmetal", &metal, sizeof(metal)) || !metal) {
++		return;
++	}
++	IOAcceleratorES *acc = OSTypeAlloc(IOAcceleratorES);
++	if (!acc || !acc->init() || !acc->attach(provider)) {
++		OSSafeReleaseNULL(acc);
++		IOLog("RODIN METAL: no IOAcceleratorES\n");
++		return;
++	}
++	acc->setName("sgx");
++	acc->setProperty("MetalPluginName", "../../../sweet/lib/HakiosMetal");
++	acc->setProperty("MetalPluginClassName", "HakiosMetalDevice");
++	acc->registerService();
++	IOLog("RODIN METAL: IOAcceleratorES up: Metal's plug-in is /sweet/lib/HakiosMetal.bundle (HakiosMetalDevice)\n");
++	acc->release();
++}
++
+ /*
+  * The firmware powers the shader cores and the tiler itself only with a non-zero GLB_PWROFF_TIMER (0 means the
+  * host does it: kbase's firmware_hctl_core_pwr; with 0, xnu43's frame waited at REQ_RESOURCE with every core
+@@ -2626,6 +2660,8 @@ RodinMaliStart(void)
+ 	if (!service->start(platform)) {
+ 		service->detach(platform);
+ 		IOLog("RODIN MALI GPU: service start failed\n");
++	} else {
++		publish_metal_accelerator(service);
+ 	}
+ 	service->release();
+ 	IOLog("RODIN MALI GPU: RodinMaliGPU up: page tables 0x%llx + %u MiB, shared 0x%llx, %u groups x %u queues\n",

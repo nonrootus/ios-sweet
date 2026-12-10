@@ -384,3 +384,6 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0356-rodin
 # 0357 (rodin): an IOSurface as a buffer of RodinMaliGPU (request 0x7e).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0357-rodin-mali-iosurface-buffers.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'bytes a row, at %u) is buffer %u' > /dev/null
+# 0358 (rodin): IOAcceleratorES for Metal's discovery (rodinmetal=1), the plug-in on /sweet/lib.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0358-rodin-metal-accelerator.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN METAL: IOAcceleratorES up' > /dev/null

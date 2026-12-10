@@ -125,7 +125,7 @@
     if (ret) {
        mesa_loge("drmSyncobjCreate() failed (err=%d)", errno);
        goto err_free_bo;
-@@ -581,6 +587,41 @@
+@@ -581,6 +587,57 @@
     return req.offset;
  }
  
@@ -134,12 +134,28 @@
 + * rodin (as hakios-klimt): a shared BO (an IOSurface) has no dma-buf fence on Darwin; its GPU work is the device's. Every
 + * submission signals a point of the tracking VM's timeline: a wait for a shared BO waits for the last point submitted.
 + */
-+static struct panthor_kmod_vm *rodin_track_vm;
++static struct {
++   struct pan_kmod_dev *dev;
++   struct panthor_kmod_vm *vm;
++} rodin_track[16];
++
++/* rodin: the tracking VM of THIS device. A process may have several devices (Metal's driver and CoreAnimation's make
++ * more than one): klimt's one-per-process pointer made a shared BO wait for another device's timeline, whose last point
++ * may never come (xnu97: every submission of backboardd waited 5 s). */
++static struct panthor_kmod_vm *
++rodin_track_vm_of(struct pan_kmod_dev *dev)
++{
++   for (unsigned i = 0; i < 16; i++) {
++      if (rodin_track[i].dev == dev)
++         return rodin_track[i].vm;
++   }
++   return NULL;
++}
 +
 +static bool
 +rodin_vm_wait(struct pan_kmod_dev *dev, int64_t timeout_ns)
 +{
-+   struct panthor_kmod_vm *vm = rodin_track_vm;
++   struct panthor_kmod_vm *vm = rodin_track_vm_of(dev);
 +   uint32_t handle;
 +   uint64_t point;
 +
@@ -167,7 +183,7 @@
  static bool
  panthor_kmod_bo_wait(struct pan_kmod_bo *bo, int64_t timeout_ns,
                       bool for_read_only_access)
-@@ -591,6 +632,10 @@
+@@ -591,6 +648,10 @@
        bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED);
  
     if (shared) {
@@ -178,7 +194,7 @@
        /* If the object is shared, we have to do this export sync-file dance
         * to reconcile with the implicit sync model. This implies exporting
         * our GEM object as a dma-buf and closing it right after the
-@@ -696,6 +741,12 @@
+@@ -696,6 +757,12 @@
        bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED);
  
     if (shared) {
@@ -191,17 +207,18 @@
        /* Reconciling explicit/implicit sync again: we need to import the
         * new sync point in the dma-buf, so other parties can rely on
         * implicit deps.
-@@ -768,6 +819,19 @@
+@@ -768,6 +835,20 @@
        bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED);
  
     if (shared) {
 +#ifdef __APPLE__
 +      /* rodin: a shared BO's work is the device's: the tracking VM's last submitted point */
-+      if (rodin_track_vm != NULL) {
-+         simple_mtx_lock(&rodin_track_vm->sync.lock);
-+         *sync_handle = rodin_track_vm->sync.handle;
-+         *sync_point = rodin_track_vm->sync.point;
-+         simple_mtx_unlock(&rodin_track_vm->sync.lock);
++      struct panthor_kmod_vm *tvm = rodin_track_vm_of(bo->dev);
++      if (tvm != NULL) {
++         simple_mtx_lock(&tvm->sync.lock);
++         *sync_handle = tvm->sync.handle;
++         *sync_point = tvm->sync.point;
++         simple_mtx_unlock(&tvm->sync.lock);
 +         return 0;
 +      }
 +      *sync_handle = panthor_bo->sync.handle;
@@ -211,24 +228,31 @@
        /* Explicit/implicit sync reconciliation point. We need to export
         * a sync-file from the dmabuf and make it a syncobj.
         */
-@@ -863,6 +927,10 @@
+@@ -863,6 +944,15 @@
     }
  
     pan_kmod_vm_init(&panthor_vm->base, dev, req.id, flags);
 +#ifdef __APPLE__
-+   if (flags & PAN_KMOD_VM_FLAG_TRACK_ACTIVITY)
-+      rodin_track_vm = panthor_vm;
++   if (flags & PAN_KMOD_VM_FLAG_TRACK_ACTIVITY) {
++      unsigned i = 0;
++      while (i < 15 && rodin_track[i].dev != NULL && rodin_track[i].dev != dev)
++         i++;
++      rodin_track[i].dev = dev;
++      rodin_track[i].vm = panthor_vm;
++   }
 +#endif
     return &panthor_vm->base;
  
  err_destroy_sync:
-@@ -933,6 +1001,10 @@
+@@ -933,6 +1023,12 @@
     assert(!ret);
  
     if (panthor_vm->base.flags & PAN_KMOD_VM_FLAG_TRACK_ACTIVITY) {
 +#ifdef __APPLE__
-+      if (rodin_track_vm == panthor_vm)
-+         rodin_track_vm = NULL;
++      for (unsigned i = 0; i < 16; i++) {
++         if (rodin_track[i].vm == panthor_vm)
++            rodin_track[i].vm = NULL;
++      }
 +#endif
        drmSyncobjDestroy(vm->dev->fd, panthor_vm->sync.handle);
        simple_mtx_destroy(&panthor_vm->sync.lock);

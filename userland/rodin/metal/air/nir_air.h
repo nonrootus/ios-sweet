@@ -397,7 +397,7 @@ air_panfrost_takes_intrinsic(nir_intrinsic_op op)
    case nir_intrinsic_blend2_pan:
    case nir_intrinsic_blend_pan:
    case nir_intrinsic_blend_return_pan:
-   case nir_intrinsic_cmat_muladd_pan:
+   /* rodin: not in Mesa 26.2.8: case nir_intrinsic_cmat_muladd_pan: */
    case nir_intrinsic_cubeface_pan:
    case nir_intrinsic_cube_ssel_pan:
    case nir_intrinsic_cube_tsel_pan:
@@ -422,7 +422,7 @@ air_panfrost_takes_intrinsic(nir_intrinsic_op op)
    case nir_intrinsic_lea_attr_pan:
    case nir_intrinsic_lea_buf_pan:
    case nir_intrinsic_lea_tex_pan:
-   case nir_intrinsic_load_attr_pan:
+   /* rodin: not in Mesa 26.2.8: case nir_intrinsic_load_attr_pan: */
    case nir_intrinsic_load_barycentric_at_offset:
    case nir_intrinsic_load_barycentric_at_sample:
    case nir_intrinsic_load_barycentric_centroid:
@@ -441,7 +441,7 @@ air_panfrost_takes_intrinsic(nir_intrinsic_op op)
    case nir_intrinsic_load_frag_coord:
    case nir_intrinsic_load_frag_coord_w:
    case nir_intrinsic_load_frag_coord_z:
-   case nir_intrinsic_load_frame_arg_pan:
+   /* rodin: not in Mesa 26.2.8: case nir_intrinsic_load_frame_arg_pan: */
    case nir_intrinsic_load_front_face:
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_global_constant:
@@ -459,9 +459,9 @@ air_panfrost_takes_intrinsic(nir_intrinsic_op op)
    case nir_intrinsic_load_primitive_id:
    case nir_intrinsic_load_push_constant:
    case nir_intrinsic_load_raw_output_pan:
-   case nir_intrinsic_load_raw_vertex_id:
+   /* rodin: not in Mesa 26.2.8: case nir_intrinsic_load_raw_vertex_id: */
    case nir_intrinsic_load_reg:
-   case nir_intrinsic_load_sample_centroid_pan:
+   /* rodin: not in Mesa 26.2.8: case nir_intrinsic_load_sample_centroid_pan: */
    case nir_intrinsic_load_sample_id:
    case nir_intrinsic_load_sample_mask:
    case nir_intrinsic_load_sample_mask_in:

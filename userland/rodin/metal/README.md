@@ -12,3 +12,10 @@ SPDX line; Copyright 2026 HakiOS contributors).
 
 What rodin changes, each marked `rodin:` in the file: the GPU is opened through rodin-drm (RodinMaliGPU), and the
 library is `/sweet/lib/libhakios-air.dylib`.
+
+`driver/`: the Metal device itself, from the same commit: `components/metal/src/metal_driver.m`, `metal_plugin.plist`
+(the bundle's Info.plist), `metal_props.c` (puts Metal's two discovery properties on IOAcceleratorES),
+`metal_drv_test.m`, `rw_null.ll`/`.metal` (the stand-in fragment shader, turned into `rw_null_air.h` at build time), and
+`userland/userland/src/drawable.m` with `board/drawable.h` (a texture over an IOSurface). These keep HakiOS's licence,
+APSL 2.0 (`driver/LICENSE-APSL-2.0`). rodin changes: libhakios-air from `/sweet/lib`, drawable.h next to the file.
+Built as `HakiosMetal.bundle` (the executable, Info.plist).

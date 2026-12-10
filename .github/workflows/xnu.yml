@@ -374,6 +374,8 @@ jobs:
             ${{ runner.temp }}/rodin-mesa/metal_compute_test
             ${{ runner.temp }}/rodin-mesa/metal_render_test
             ${{ runner.temp }}/rodin-mesa/air-build.log
+            ${{ runner.temp }}/rodin-mesa/metal-build.log
+            ${{ runner.temp }}/rodin-mesa/HakiosMetal.bundle
             ${{ runner.temp }}/rodin-mesa/Mesa-license.rst
             ${{ runner.temp }}/rodin-mesa/CREDITS-topaz.md
             ${{ runner.temp }}/rodin-mesa/SOURCES.txt

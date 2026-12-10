@@ -120,6 +120,32 @@ if ninja -k 0 -C "$work/build" "$air/libhakios-air.dylib" "$air/metal_compute_te
 else
     echo "libhakios-air: NOT built:"; grep -E "error|FAILED" "$out/air-build.log" | head -40
 fi
+# Metal: the device (HakiosMetal.bundle: metal_driver.m, drawable.m), its stand-in shader rw_null.ll as bitcode
+# (llvmlite's assembler: no llvm-as on the runner)
+drv="$here/metal/driver"
+mg="$work/metalgen"
+mkdir -p "$mg" "$out/HakiosMetal.bundle"
+if "$work/venv/bin/python" -m pip -q install llvmlite > "$out/metal-build.log" 2>&1 &&
+    "$work/venv/bin/python" - "$drv/rw_null.ll" "$mg/rw_null_air.h" >> "$out/metal-build.log" 2>&1 <<'PY' &&
+import sys
+import llvmlite.binding as llvm
+b = llvm.parse_assembly(open(sys.argv[1]).read()).as_bitcode()
+rows = [', '.join('0x%02x' % x for x in b[i:i + 16]) for i in range(0, len(b), 16)]
+with open(sys.argv[2], 'w') as f:
+    f.write('/* made from rw_null.ll by tools/build-rodin-mesa.sh (llvmlite) */\n')
+    f.write('static const unsigned char rw_null_air[] = {\n\t' + ',\n\t'.join(rows) + '\n};\n')
+    f.write('static const unsigned int rw_null_air_len = %d;\n' % len(b))
+print('rw_null_air.h:', len(b), 'bytes of bitcode, LLVM', llvm.llvm_version_info)
+PY
+    "$cc" -target arm64-apple-ios16.0 -isysroot "$sdk" -bundle -O1 -framework Foundation -framework IOKit -framework Metal -framework IOSurface -lobjc \
+        -I "$mg" -I "$drv" -o "$out/HakiosMetal.bundle/HakiosMetal" "$drv/metal_driver.m" "$drv/drawable.m" \
+        >> "$out/metal-build.log" 2>&1; then
+    cp "$drv/metal_plugin.plist" "$out/HakiosMetal.bundle/Info.plist"
+    codesign --force --sign - --timestamp=none "$out/HakiosMetal.bundle/HakiosMetal"
+    echo "HakiosMetal.bundle: built ($(stat -f %z "$out/HakiosMetal.bundle/HakiosMetal") bytes)"
+else
+    echo "HakiosMetal.bundle: NOT built:"; grep -E "error|rw_null_air" "$out/metal-build.log" | head -40
+fi
 # names for the kernel's sampler (rodinprof=1), which reports addresses in the stripped file
 xcrun nm -n -U "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib" | gzip -9 > "$out/libOSMesa.symbols.txt.gz"
 xcrun strip -x -o "$disk/libOSMesa.8.dylib" "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib"

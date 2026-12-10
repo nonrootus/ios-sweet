@@ -31,6 +31,10 @@ patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-linear-target.patch"
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-surface-import.patch"
 # the last 8 surfaces made into EGL images are kept (no import and VM_BIND of the same surface each time)
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-surface-cache.patch"
+# Metal: hakios-klimt's AIR frontend and its panfrost backend (userland/rodin/metal/README.md)
+cp -R "$here/metal/air" "$mesa/src/compiler/air"
+cp -R "$here/metal/air-panfrost" "$mesa/src/gallium/drivers/panfrost/hakios-air"
+patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-metal-air.patch"
 cp -R "$here/rodin-drm" "$mesa/src/rodin-drm"
 
 # EAGL, assembled as tools/build-sweet-renderer.sh does it: topaz's EAGL over OSMesa and OSMesa's OpenGL ES
@@ -104,6 +108,18 @@ meson setup "$work/build" "$mesa" --cross-file "$work/ios-arm64.ini" --wrap-mode
     -Dtools= -Dgallium-va=disabled -Dlmsensors=disabled -Dbuild-tests=false
 # -k 0: every compile error of a run at once
 ninja -k 0 -C "$work/build" src/gallium/targets/osmesa/libOSMesa.8.dylib
+# Metal's shader library and its tests (not yet required: a failure is logged and the GL renderer is built anyway)
+air="src/gallium/drivers/panfrost/hakios-air"
+if ninja -k 0 -C "$work/build" "$air/libhakios-air.dylib" "$air/metal_compute_test" "$air/metal_render_test" \
+    > "$out/air-build.log" 2>&1; then
+    xcrun strip -x -o "$out/libhakios-air.dylib" "$work/build/$air/libhakios-air.dylib"
+    for t in metal_compute_test metal_render_test; do
+        xcrun strip -o "$out/$t" "$work/build/$air/$t"
+    done
+    echo "libhakios-air: built ($(stat -f %z "$out/libhakios-air.dylib") bytes)"
+else
+    echo "libhakios-air: NOT built:"; grep -E "error|FAILED" "$out/air-build.log" | head -40
+fi
 # names for the kernel's sampler (rodinprof=1), which reports addresses in the stripped file
 xcrun nm -n -U "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib" | gzip -9 > "$out/libOSMesa.symbols.txt.gz"
 xcrun strip -x -o "$disk/libOSMesa.8.dylib" "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib"

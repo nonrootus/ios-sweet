@@ -1,0 +1,23 @@
+--- mesa/src/compiler/meson.build
++++ mesa-rodin/src/compiler/meson.build
+@@ -65,6 +65,9 @@
+ 
+ subdir('spirv')
+ 
++# rodin: hakios-klimt's AIR (Metal) frontend
++subdir('air')
++
+ if with_clc
+   subdir('clc')
+ endif
+--- mesa/src/gallium/drivers/panfrost/meson.build
++++ mesa-rodin/src/gallium/drivers/panfrost/meson.build
+@@ -125,3 +125,8 @@
+   compile_args : compile_args_panfrost,
+   link_with : [libpanfrost, libpanfrostwinsys, libpanfrost_shared, libpanfrost_compiler, libpanfrost_decode, libpanfrost_lib],
+ )
++
++# rodin: libhakios-air (hakios-klimt's Metal backend over panfrost) and its tests
++if host_machine.system() == 'darwin'
++  subdir('hakios-air')
++endif

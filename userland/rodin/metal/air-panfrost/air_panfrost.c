@@ -1,0 +1,3320 @@
+/*
+ * libhakios-air on panfrost: the compute slice of tools/mesa/air/air_metal.h, over Gallium's
+ * panfrost on the phone's Mali (through the HakiosMali service: darwin-drm-mali).
+ *
+ * This is the same contract as air_metal.c, implemented for the Mali. The frontend is the same
+ * (air_to_nir, src/compiler/air); what changes is the backend: a pipe_screen from
+ * panfrost_create_screen, a compute state made from the translated NIR, buffers bound as SSBOs
+ * (`device`) and UBOs (`constant`) at the index the shader declares, textures as sampler views and
+ * writable textures as image views, samplers as sampler states (an inline sampler is made once, at
+ * compile time, from its word), and launch_grid. Every other
+ * rwa_* function is a stub that fails with a sentence and says once that it is not implemented.
+ *
+ * Not in this slice, and refused by name at compile time (rwa_compute_create): argument buffers,
+ * constant tables (air_shader_info.constant_data), threadgroup buffers past
+ * index 0, and linked functions (their registration is logged and ignored). Function constants are
+ * specialized as in air_metal.c: the registered values are folded by the translator.
+ *
+ * The NIR chain for a compute stage is the generic part of air_metal.c's finalize_for_gallium
+ * (system values, compute system values, kernel input folding); the softpipe and llvmpipe branches
+ * and the fragment-only passes are not needed here.
+ */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "air_metal.h"
+
+#include "nir.h"
+#include "nir_builder.h"
+#include "nir_air.h"
+#include "compiler/glsl_types.h"
+#include "util/macros.h"
+#include "util/ralloc.h"
+#include "util/simple_mtx.h"
+
+#include "pan_public.h"
+#include "pipe/p_context.h"
+#include "pipe/p_defines.h"
+#include "pipe/p_screen.h"
+#include "pipe/p_state.h"
+#include "util/driconf.h"
+#include "util/u_framebuffer.h"
+#include "util/u_inlines.h"
+#include "util/xmlconfig.h"
+#include "xf86drm.h"            /* rodin: rodin-drm's stand-in for libdrm (RodinMaliGPU) */
+#include "frontend/winsys_handle.h"
+#include "util/format/u_format.h"
+#include "util/u_sampler.h"
+#include "util/u_gen_mipmap.h"
+
+/* ---- the objects ---------------------------------------------------------------------------- */
+
+struct rwa_device {
+   struct pipe_screen *screen;
+   struct pipe_context *pipe;
+   const nir_shader_compiler_options *nir_options;
+   unsigned max_threads_per_group;
+   unsigned thread_execution_width;
+   unsigned ubo_offset_align;
+   unsigned ssbo_offset_align;
+   /* the framebuffer the pipe has bound, kept between the draws of one pass. Gallium's panfrost starts a
+    * new tile batch on every set_framebuffer_state, even an identical one, so a draw that unbinds at its
+    * end ends the batch and the next draw's attachments are read back from memory before the pending
+    * batch has written them: a framebuffer fetch of an attachment the previous draw wrote reads zero. */
+   struct pipe_framebuffer_state fb_bound;
+};
+
+/* whether two framebuffer states name the same surfaces, so the pipe can keep its batch */
+static bool
+fb_same(const struct pipe_framebuffer_state *a, const struct pipe_framebuffer_state *b)
+{
+   if (a->width != b->width || a->height != b->height || a->layers != b->layers ||
+       a->samples != b->samples || a->nr_cbufs != b->nr_cbufs)
+      return false;
+   for (unsigned i = 0; i < a->nr_cbufs; i++) {
+      const struct pipe_surface *x = &a->cbufs[i], *y = &b->cbufs[i];
+      if (x->texture != y->texture || x->format != y->format || x->level != y->level ||
+          x->first_layer != y->first_layer || x->last_layer != y->last_layer)
+         return false;
+   }
+   if ((a->zsbuf.texture != b->zsbuf.texture) || (a->zsbuf.texture && (a->zsbuf.level != b->zsbuf.level ||
+       a->zsbuf.first_layer != b->zsbuf.first_layer || a->zsbuf.last_layer != b->zsbuf.last_layer)))
+      return false;
+   return true;
+}
+
+struct rwa_buffer {
+   struct rwa_device *device;
+   struct pipe_resource *res;
+   struct pipe_transfer *xfer;
+   void *map;
+   size_t size;
+};
+
+/* The MTLPixelFormat subset this slice binds: the common colour formats and the depth ones. A
+ * number outside it is refused by name (say_pixel_format). The rows are air_metal.c's
+ * rwa_pixel_formats: the same numbers and the same Gallium formats. */
+struct rwa_pixel_format {
+   unsigned mtl;
+   const char *name;
+   enum pipe_format pipe;
+};
+
+static const struct rwa_pixel_format rwa_pixel_formats[] = {
+   {   1, "MTLPixelFormatA8Unorm",         PIPE_FORMAT_A8_UNORM },
+   {  10, "MTLPixelFormatR8Unorm",         PIPE_FORMAT_R8_UNORM },
+   {  12, "MTLPixelFormatR8Snorm",         PIPE_FORMAT_R8_SNORM },
+   {  14, "MTLPixelFormatR8Sint",          PIPE_FORMAT_R8_SINT },
+   {  20, "MTLPixelFormatR16Unorm",        PIPE_FORMAT_R16_UNORM },
+   {  23, "MTLPixelFormatR16Uint",         PIPE_FORMAT_R16_UINT },
+   {  24, "MTLPixelFormatR16Sint",         PIPE_FORMAT_R16_SINT },
+   {  33, "MTLPixelFormatRG8Uint",         PIPE_FORMAT_R8G8_UINT },
+   {  34, "MTLPixelFormatRG8Sint",         PIPE_FORMAT_R8G8_SINT },
+   {  54, "MTLPixelFormatR32Sint",         PIPE_FORMAT_R32_SINT },
+   {  60, "MTLPixelFormatRG16Unorm",       PIPE_FORMAT_R16G16_UNORM },
+   {  64, "MTLPixelFormatRG16Sint",        PIPE_FORMAT_R16G16_SINT },
+   {  74, "MTLPixelFormatRGBA8Sint",       PIPE_FORMAT_R8G8B8A8_SINT },
+   {  91, "MTLPixelFormatRGB10A2Uint",     PIPE_FORMAT_R10G10B10A2_UINT },
+   { 103, "MTLPixelFormatRG32Uint",        PIPE_FORMAT_R32G32_UINT },
+   { 104, "MTLPixelFormatRG32Sint",        PIPE_FORMAT_R32G32_SINT },
+   { 110, "MTLPixelFormatRGBA16Unorm",     PIPE_FORMAT_R16G16B16A16_UNORM },
+   { 114, "MTLPixelFormatRGBA16Sint",      PIPE_FORMAT_R16G16B16A16_SINT },
+   { 124, "MTLPixelFormatRGBA32Sint",      PIPE_FORMAT_R32G32B32A32_SINT },
+   {  32, "MTLPixelFormatRG8Snorm",        PIPE_FORMAT_R8G8_SNORM },
+   {  40, "MTLPixelFormatB5G6R5Unorm",     PIPE_FORMAT_B5G6R5_UNORM },
+   {  41, "MTLPixelFormatA1BGR5Unorm",     PIPE_FORMAT_A1B5G5R5_UNORM },
+   {  42, "MTLPixelFormatABGR4Unorm",      PIPE_FORMAT_A4B4G4R4_UNORM },
+   {  43, "MTLPixelFormatBGR5A1Unorm",     PIPE_FORMAT_B5G5R5A1_UNORM },
+   {  90, "MTLPixelFormatRGB10A2Unorm",    PIPE_FORMAT_R10G10B10A2_UNORM },
+   {  92, "MTLPixelFormatRG11B10Float",    PIPE_FORMAT_R11G11B10_FLOAT },
+   {  93, "MTLPixelFormatRGB9E5Float",     PIPE_FORMAT_R9G9B9E5_FLOAT },
+   {  94, "MTLPixelFormatBGR10A2Unorm",    PIPE_FORMAT_B10G10R10A2_UNORM },
+   {  13, "MTLPixelFormatR8Uint",          PIPE_FORMAT_R8_UINT },
+   {  25, "MTLPixelFormatR16Float",        PIPE_FORMAT_R16_FLOAT },
+   {  30, "MTLPixelFormatRG8Unorm",        PIPE_FORMAT_R8G8_UNORM },
+   {  53, "MTLPixelFormatR32Uint",         PIPE_FORMAT_R32_UINT },
+   {  55, "MTLPixelFormatR32Float",        PIPE_FORMAT_R32_FLOAT },
+   {  63, "MTLPixelFormatRG16Uint",        PIPE_FORMAT_R16G16_UINT },
+   {  65, "MTLPixelFormatRG16Float",       PIPE_FORMAT_R16G16_FLOAT },
+   {  70, "MTLPixelFormatRGBA8Unorm",      PIPE_FORMAT_R8G8B8A8_UNORM },
+   {  71, "MTLPixelFormatRGBA8Unorm_sRGB", PIPE_FORMAT_R8G8B8A8_SRGB },
+   {  73, "MTLPixelFormatRGBA8Uint",       PIPE_FORMAT_R8G8B8A8_UINT },
+   {  80, "MTLPixelFormatBGRA8Unorm",      PIPE_FORMAT_B8G8R8A8_UNORM },
+   {  81, "MTLPixelFormatBGRA8Unorm_sRGB", PIPE_FORMAT_B8G8R8A8_SRGB },
+   { 105, "MTLPixelFormatRG32Float",       PIPE_FORMAT_R32G32_FLOAT },
+   { 113, "MTLPixelFormatRGBA16Uint",      PIPE_FORMAT_R16G16B16A16_UINT },
+   { 115, "MTLPixelFormatRGBA16Float",     PIPE_FORMAT_R16G16B16A16_FLOAT },
+   { 123, "MTLPixelFormatRGBA32Uint",      PIPE_FORMAT_R32G32B32A32_UINT },
+   { 125, "MTLPixelFormatRGBA32Float",     PIPE_FORMAT_R32G32B32A32_FLOAT },
+   { 250, "MTLPixelFormatDepth16Unorm",    PIPE_FORMAT_Z16_UNORM },
+   { 252, "MTLPixelFormatDepth32Float",    PIPE_FORMAT_Z32_FLOAT },
+   { 253, "MTLPixelFormatStencil8",        PIPE_FORMAT_S8_UINT },
+   { 255, "MTLPixelFormatDepth24Unorm_Stencil8", PIPE_FORMAT_Z24_UNORM_S8_UINT },
+   { 260, "MTLPixelFormatDepth32Float_Stencil8", PIPE_FORMAT_Z32_FLOAT_S8X24_UINT },
+};
+
+static const struct rwa_pixel_format *
+pixel_format(unsigned mtl)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(rwa_pixel_formats); i++)
+      if (rwa_pixel_formats[i].mtl == mtl)
+         return &rwa_pixel_formats[i];
+   return NULL;
+}
+
+static void say(char *why, size_t why_size, const char *fmt, ...);
+
+static void
+say_pixel_format(char *why, size_t why_size, unsigned mtl)
+{
+   say(why, why_size, "pixel format %u is not one this panfrost slice binds (the common colour "
+                      "and depth formats are)", mtl);
+}
+
+/* the numbers of air_metal.h's enums (MTLSamplerAddressMode, filters, MTLTextureType and
+ * MTLTextureUsage), as air_metal.c has them */
+enum {
+   RWA_ADDRESS_CLAMP_TO_EDGE = 0, RWA_ADDRESS_MIRROR_CLAMP_TO_EDGE = 1,
+   RWA_ADDRESS_REPEAT = 2, RWA_ADDRESS_MIRROR_REPEAT = 3,
+   RWA_ADDRESS_CLAMP_TO_ZERO = 4, RWA_ADDRESS_CLAMP_TO_BORDER = 5,
+};
+enum {
+   RWA_FILTER_NEAREST = 0, RWA_FILTER_LINEAR = 1,
+   RWA_MIP_NOT_MIPMAPPED = 0, RWA_MIP_NEAREST = 1, RWA_MIP_LINEAR = 2,
+};
+enum {
+   RWA_TYPE_1D = 0, RWA_TYPE_1D_ARRAY = 1,
+   RWA_TYPE_2D = 2, RWA_TYPE_2D_ARRAY = 3, RWA_TYPE_2D_MULTISAMPLE = 4,
+   RWA_TYPE_CUBE = 5, RWA_TYPE_CUBE_ARRAY = 6,
+   RWA_TYPE_3D = 7, RWA_TYPE_2D_MULTISAMPLE_ARRAY = 8, RWA_TYPE_TEXTURE_BUFFER = 9,
+};
+enum {
+   RWA_USAGE_SHADER_READ = 0x1, RWA_USAGE_SHADER_WRITE = 0x2,
+   RWA_USAGE_RENDER_TARGET = 0x4,
+};
+
+struct rwa_texture {
+   struct rwa_device *device;
+   struct pipe_resource *res;
+   struct pipe_sampler_view *view;  /* what a dispatch samples it through, made on first use */
+   const struct rwa_pixel_format *fmt;
+   struct rwa_texture_shape shape;
+};
+
+struct rwa_sampler {
+   struct rwa_device *device;
+   void *cso;                       /* sample(): no comparison */
+   void *cmp_cso;                   /* sample_compare(): the same, comparing to compare_function */
+};
+
+struct rwa_compute {
+   struct rwa_device *device;
+   void *mem_ctx;
+   nir_shader *nir;                 /* the translated kernel; cloned for each threadgroup size */
+   struct air_shader_info info;
+   void *cso;                       /* the compiled state for the key below, made on demand */
+   unsigned cso_block[3];
+   bool cso_guarded;                /* the partial-group variant (rwa_grid_threads) */
+   unsigned cso_tg_len[32];         /* the threadgroup buffer lengths it was folded with */
+   unsigned threadgroup_len[32];    /* rwa_threadgroup_memory_at: bytes per buffer index */
+   unsigned grid_threads[3];        /* rwa_grid_threads: the threads the next dispatch asks for */
+   struct pipe_resource *grid_res;  /* the partial-group count, a constant buffer, made on demand */
+   struct pipe_resource *cdata;     /* the module's constant tables, bound at AIR_CONSTANT_DATA_UBO */
+   bool sysval_used;                /* the kernel reads a system value, so the table is bound at AIR_SYSVAL_UBO */
+   void *inline_cso[PIPE_MAX_SAMPLERS]; /* the shader's own constexpr samplers, by resource index */
+   uint32_t shadow_samplers;        /* one bit per sampler index a shadow (sample_compare) reads */
+};
+
+/* ---- helpers -------------------------------------------------------------------------------- */
+
+static void
+say(char *why, size_t why_size, const char *fmt, ...)
+{
+   if (!why || !why_size)
+      return;
+   va_list ap;
+   va_start(ap, fmt);
+   vsnprintf(why, why_size, fmt, ap);
+   va_end(ap);
+}
+
+#define STUB(name)                                                                              \
+   do {                                                                                         \
+      static bool logged;                                                                       \
+      if (!logged) {                                                                            \
+         logged = true;                                                                         \
+         fprintf(stderr, "libhakios-air (panfrost): %s is not implemented yet\n", name);        \
+      }                                                                                         \
+   } while (0)
+
+/* ---- the screen ----------------------------------------------------------------------------- */
+
+static const driOptionDescription pan_driconf[] = {
+#include "driinfo_panfrost.h"
+};
+
+static struct pipe_screen *
+create_panfrost_screen(int fd, char *why, size_t why_size)
+{
+   /* static: the screen keeps the option cache it was given (as hakios_osmesa does) */
+   static driOptionCache info, cache;
+   static struct pipe_screen_config config;
+   static bool parsed;
+   if (!parsed) {
+      driParseOptionInfo(&info, pan_driconf, ARRAY_SIZE(pan_driconf));
+      driConfigFileParseParams params = { .driverName = "panfrost", .kernelDriverName = "panthor" };
+      driParseConfigFiles(&cache, &info, &params);
+      config.options = &cache;
+      config.options_info = &info;
+      parsed = true;
+   }
+   struct pipe_screen *screen = panfrost_create_screen(fd, &config, NULL);
+   if (!screen)
+      say(why, why_size, "panfrost_create_screen refused RodinMaliGPU");
+   return screen;
+}
+
+/* ---- device --------------------------------------------------------------------------------- */
+
+struct rwa_device *
+rwa_device_open(char *why, size_t why_size)
+{
+   /* rodin: RodinMaliGPU through rodin-drm, as OSMesa opens it (one connection a process) */
+   int fd = drmOpenWithType("panthor", NULL, DRM_NODE_RENDER);
+   if (fd < 0) {
+      say(why, why_size, "there is no GPU here: the HakiosMali service did not open, which is "
+                         "what a kernel booted without gpu=1, or one already holding the "
+                         "service, looks like");
+      return NULL;
+   }
+
+   struct rwa_device *device = calloc(1, sizeof(*device));
+   if (!device) {
+      say(why, why_size, "out of memory making a device");
+      return NULL;
+   }
+   glsl_type_singleton_init_or_ref();
+
+   device->screen = create_panfrost_screen(fd, why, why_size);
+   if (!device->screen)
+      goto fail;
+   device->nir_options = device->screen->nir_options[MESA_SHADER_COMPUTE];
+   if (!device->nir_options) {
+      say(why, why_size, "%s takes no NIR, so no Metal shader can be given to it",
+          device->screen->get_name(device->screen));
+      goto fail;
+   }
+   device->pipe = device->screen->context_create(device->screen, NULL, 0);
+   if (!device->pipe) {
+      say(why, why_size, "%s gave no context, so nothing can be dispatched on it",
+          device->screen->get_name(device->screen));
+      goto fail;
+   }
+
+   device->max_threads_per_group = device->screen->compute_caps.max_threads_per_block;
+   uint64_t sub = device->screen->compute_caps.subgroup_sizes;
+   device->thread_execution_width = sub ? (unsigned)sub : 1;
+   device->ubo_offset_align = MAX2(device->screen->caps.constant_buffer_offset_alignment, 1);
+   device->ssbo_offset_align = MAX2(device->screen->caps.shader_buffer_offset_alignment, 1);
+   return device;
+
+fail:
+   if (device->pipe)
+      device->pipe->destroy(device->pipe);
+   if (device->screen)
+      device->screen->destroy(device->screen);
+   free(device);
+   glsl_type_singleton_decref();
+   return NULL;
+}
+
+void
+rwa_device_close(struct rwa_device *device)
+{
+   if (!device)
+      return;
+   util_copy_framebuffer_state(&device->fb_bound, NULL);
+   device->pipe->destroy(device->pipe);
+   device->screen->destroy(device->screen);
+   free(device);
+   glsl_type_singleton_decref();
+}
+
+const char *
+rwa_device_name(struct rwa_device *device)
+{
+   const char *name = device && device->screen ? device->screen->get_name(device->screen) : NULL;
+   return name ? name : "unknown GPU";
+}
+
+/* ---- buffers -------------------------------------------------------------------------------- */
+
+struct rwa_buffer *
+rwa_buffer_create(struct rwa_device *device, size_t size, char *why, size_t why_size)
+{
+   if (size == 0 || size > UINT32_MAX) {
+      say(why, why_size, "a buffer of %zu bytes: Gallium sizes a buffer in 32 bits and zero is "
+                         "not a buffer", size);
+      return NULL;
+   }
+   struct rwa_buffer *buffer = calloc(1, sizeof(*buffer));
+   if (!buffer) {
+      say(why, why_size, "out of memory making a buffer");
+      return NULL;
+   }
+   buffer->device = device;
+   buffer->size = size;
+   buffer->res = pipe_buffer_create(device->screen,
+                                    PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER,
+                                    PIPE_USAGE_STAGING, size);
+   if (!buffer->res) {
+      say(why, why_size, "the GPU driver would not allocate %zu bytes", size);
+      free(buffer);
+      return NULL;
+   }
+   /* mapped once for the buffer's life, as air_metal.c does: the contract has no unmap */
+   buffer->map = pipe_buffer_map(device->pipe, buffer->res, PIPE_MAP_READ | PIPE_MAP_WRITE,
+                                 &buffer->xfer);
+   if (!buffer->map) {
+      say(why, why_size, "%zu bytes were allocated but could not be mapped for the processor",
+          size);
+      pipe_resource_reference(&buffer->res, NULL);
+      free(buffer);
+      return NULL;
+   }
+   return buffer;
+}
+
+void *
+rwa_buffer_map(struct rwa_buffer *buffer)
+{
+   return buffer ? buffer->map : NULL;
+}
+
+size_t
+rwa_buffer_size(struct rwa_buffer *buffer)
+{
+   return buffer ? buffer->size : 0;
+}
+
+void
+rwa_buffer_destroy(struct rwa_buffer *buffer)
+{
+   if (!buffer)
+      return;
+   struct pipe_context *pipe = buffer->device->pipe;
+   pipe_buffer_unmap(pipe, buffer->xfer);
+   pipe_resource_reference(&buffer->res, NULL);
+   free(buffer);
+}
+
+/* ---- compute: the NIR chain ----------------------------------------------------------------- */
+
+/* air_metal.c's fold_buffer_id with no table: a kernel input naming buffer n's slot is n itself,
+ * which is what the SSBO and UBO bindings below use. */
+static bool
+fold_buffer_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_kernel_input ||
+       nir_intrinsic_base(intr) != AIR_BUFFER_ID_INPUT || !nir_src_is_const(intr->src[0]))
+      return false;
+   unsigned w = nir_src_as_uint(intr->src[0]) / 4;
+   unsigned v = w & 1 ? 0 : w / 2;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_int(b, (int)v));
+   return true;
+}
+
+/* The base of each threadgroup buffer in the threadgroup memory, as air_metal.c: buffer k starts
+ * where buffers 0..k-1 end, each rounded up to 16 bytes, after an explicit imageblock. */
+struct threadgroup_bases {
+   unsigned base[32];
+};
+
+static void
+threadgroup_bases_for(const struct rwa_compute *compute, const unsigned block[3],
+                      struct threadgroup_bases *tb)
+{
+   tb->base[0] = ALIGN_POT(compute->info.imageblock_pixel_bytes * block[0] * block[1], 16);
+   for (unsigned k = 1; k < 32; k++)
+      tb->base[k] = tb->base[k - 1] + ALIGN_POT(compute->threadgroup_len[k - 1], 16);
+}
+
+static bool
+fold_threadgroup_base(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct threadgroup_bases *tb = data;
+   if (intr->intrinsic != nir_intrinsic_load_kernel_input ||
+       nir_intrinsic_base(intr) != AIR_THREADGROUP_BASE_INPUT ||
+       !nir_src_is_const(intr->src[0]))
+      return false;
+   unsigned k = nir_src_as_uint(intr->src[0]) / 4;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_int(b, k < 32 ? tb->base[k] : 0));
+   return true;
+}
+
+/* [[threads_per_grid]]: for a dispatch of whole groups, the groups times their size; for one whose
+ * last groups are partial, the count asked for, read from the constant buffer at `slot`. */
+static bool
+lower_grid_threads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const int *slot = data;
+   if (intr->intrinsic != nir_intrinsic_load_kernel_input ||
+       nir_intrinsic_base(intr) != AIR_GRID_THREADS_INPUT)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *v = *slot < 0
+      ? nir_imul(b, nir_load_num_workgroups(b), nir_load_workgroup_size(b))
+      : nir_load_ubo(b, 3, 32, nir_imm_int(b, *slot), nir_imm_int(b, 0),
+                     .align_mul = 16, .align_offset = 0, .range_base = 0, .range = 12);
+   nir_def_replace(&intr->def, v);
+   return true;
+}
+
+/* The partial-group variant: the whole kernel behind `thread_position_in_grid < threads`. The
+ * threads past the edge do not exist, so they read and write nothing (air_metal.c's guard_grid). */
+static void
+guard_grid(nir_shader *nir, unsigned slot)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_cf_list body;
+   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *limit = nir_load_ubo(&b, 3, 32, nir_imm_int(&b, slot), nir_imm_int(&b, 0),
+                                 .align_mul = 16, .align_offset = 0, .range_base = 0,
+                                 .range = 12);
+   nir_def *in = nir_ball(&b, nir_ult(&b, nir_load_global_invocation_id(&b, 32), limit));
+   nir_push_if(&b, in);
+   nir_cf_reinsert(&body, b.cursor);
+   nir_pop_if(&b, NULL);
+   nir_progress(true, impl, nir_metadata_none);
+   nir->info.num_ubos = MAX2(nir->info.num_ubos, slot + 1);
+}
+
+static void
+lower_kernel_inputs(nir_shader *nir, const struct threadgroup_bases *tb, int grid_slot,
+                    bool guarded)
+{
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_buffer_id, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_threadgroup_base, nir_metadata_control_flow,
+            (void *)tb);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_grid_threads, nir_metadata_control_flow,
+            &grid_slot);
+   if (guarded)
+      guard_grid(nir, (unsigned)grid_slot);
+   NIR_PASS(_, nir, nir_lower_system_values);
+   /* as air_metal.c: an options struct that is not NULL, so the base workgroup id is removed */
+   static const nir_lower_compute_system_values_options cs_options = { 0 };
+   NIR_PASS(_, nir, nir_lower_compute_system_values, &cs_options);
+   /* the dispatch sizes and threadgroup size the sysval table carries (the grid lowering above adds
+    * load_num_workgroups and load_workgroup_size) */
+   air_lower_sysvals_for_panfrost(nir);
+}
+
+/* The compiled state for one threadgroup size, made on demand and kept (the size is baked in:
+ * the same reason as air_metal.c's compute_state_for -- a variable size reads as zero threads on
+ * some back ends). The NIR is cloned because Gallium takes the NIR it is given. */
+static bool lower_constant_data(nir_shader *nir);
+
+/* A shader the backend would abort on (a deref left after lowering, or an intrinsic outside the
+ * backend's list) is refused by name here, at create, instead of reaching the compiler: the
+ * phone's "Unhandled intrinsic" abort and the crash after it. */
+static bool
+refuse_unbacked(nir_shader *nir, const char *name, bool allow_kernel_inputs, char *why, size_t why_size)
+{
+   unsigned derefs = 0, unhandled = 0;
+   nir_intrinsic_op first = 0;
+   if (!air_count_refusals(nir, &derefs, &unhandled, &first, allow_kernel_inputs))
+      return true;
+   if (derefs)
+      say(why, why_size, "%s still has %u derefs after lowering, which the panfrost backend does not take",
+          name, derefs);
+   else
+      say(why, why_size, "%s uses intrinsic %s, which the panfrost backend does not take", name,
+          nir_intrinsic_infos[first].name);
+   return false;
+}
+
+static void *
+compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid_slot,
+                  bool guarded, char *why, size_t why_size)
+{
+   struct rwa_device *device = compute->device;
+   if (compute->cso && !memcmp(compute->cso_block, block, sizeof(compute->cso_block)) &&
+       compute->cso_guarded == guarded &&
+       !memcmp(compute->cso_tg_len, compute->threadgroup_len, sizeof(compute->threadgroup_len)))
+      return compute->cso;
+   if (compute->cso) {
+      device->pipe->bind_compute_state(device->pipe, NULL);
+      device->pipe->delete_compute_state(device->pipe, compute->cso);
+      compute->cso = NULL;
+   }
+
+   nir_shader *cs = nir_shader_clone(NULL, compute->nir);
+   if (!cs) {
+      say(why, why_size, "out of memory compiling the shader");
+      return NULL;
+   }
+   cs->info.workgroup_size[0] = block[0];
+   cs->info.workgroup_size[1] = block[1];
+   cs->info.workgroup_size[2] = block[2];
+   cs->info.workgroup_size_variable = false;
+   lower_constant_data(cs);
+
+   struct threadgroup_bases tb;
+   threadgroup_bases_for(compute, block, &tb);
+   lower_kernel_inputs(cs, &tb, grid_slot, guarded);
+   /* strict: no kernel input may reach the backend after its lowering */
+   if (!refuse_unbacked(cs, "the kernel", false, why, why_size)) {
+      ralloc_free(cs);
+      return NULL;
+   }
+
+   void *cso = device->pipe->create_compute_state(device->pipe,
+      &(struct pipe_compute_state){
+         .ir_type = PIPE_SHADER_IR_NIR,
+         .prog = cs,
+         .static_shared_mem = cs->info.shared_size,
+      });
+   if (!cso) {
+      say(why, why_size, "%s would not make a compute pipeline of %s",
+          device->screen->get_name(device->screen),
+          compute->info.entry_point ? compute->info.entry_point : "the shader");
+      return NULL;
+   }
+   if (device->pipe->get_compute_state_info) {
+      struct pipe_compute_state_object_info si = { 0 };
+      device->pipe->get_compute_state_info(device->pipe, cso, &si);
+      unsigned threads = block[0] * block[1] * block[2];
+      if (si.max_threads && threads > si.max_threads) {
+         say(why, why_size, "this dispatch asks for %u threads in a threadgroup and the compiled "
+                            "shader takes at most %u", threads, si.max_threads);
+         device->pipe->bind_compute_state(device->pipe, NULL);
+         device->pipe->delete_compute_state(device->pipe, cso);
+         return NULL;
+      }
+   }
+   compute->cso = cso;
+   memcpy(compute->cso_block, block, sizeof(compute->cso_block));
+   compute->cso_guarded = guarded;
+   memcpy(compute->cso_tg_len, compute->threadgroup_len, sizeof(compute->threadgroup_len));
+   return cso;
+}
+
+/* ---- compute: create and destroy ------------------------------------------------------------ */
+
+#define RWA_MAX_TEXTURES 16   /* as air_metal.c: the texture and sampler slots this library binds */
+
+static unsigned module_constants(void *mem_ctx, const void *bitcode, size_t size,
+                                 struct air_constant_value **out);
+
+/* An inline sampler (the shader's own constexpr sampler word) as a Gallium state, with the enums
+ * of air_metal.c's sampler_state_from_air. What this slice does not bind is refused by name:
+ * bicubic filters, and a border colour other than transparent black (the only border Gallium's
+ * clamp-to-border gives here). */
+static void *
+inline_sampler_cso(struct rwa_device *device, const struct air_sampler_state *a, unsigned index,
+                   char *why, size_t why_size)
+{
+   static const unsigned wrap[] = {
+      [AIR_SAMPLER_CLAMP_TO_ZERO] = PIPE_TEX_WRAP_CLAMP_TO_BORDER,
+      [AIR_SAMPLER_CLAMP_TO_EDGE] = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      [AIR_SAMPLER_REPEAT] = PIPE_TEX_WRAP_REPEAT,
+      [AIR_SAMPLER_MIRRORED_REPEAT] = PIPE_TEX_WRAP_MIRROR_REPEAT,
+      [AIR_SAMPLER_CLAMP_TO_BORDER] = PIPE_TEX_WRAP_CLAMP_TO_BORDER,
+   };
+   /* the shader word's compare_func numbering (nir_air.h): 0 none, 1 less, 2 less_equal,
+    * 3 greater, 4 greater_equal, 5 equal, 6 not_equal, 7 always, 8 never (the default). 0 and 8
+    * make no comparison, so compare_mode stays off for them. */
+   static const unsigned compare[] = {
+      PIPE_FUNC_NEVER, PIPE_FUNC_LESS, PIPE_FUNC_LEQUAL, PIPE_FUNC_GREATER, PIPE_FUNC_GEQUAL,
+      PIPE_FUNC_EQUAL, PIPE_FUNC_NOTEQUAL, PIPE_FUNC_ALWAYS, PIPE_FUNC_NEVER,
+   };
+   for (unsigned i = 0; i < 3; i++) {
+      if (a->address[i] >= ARRAY_SIZE(wrap)) {
+         say(why, why_size, "the shader's own sampler at index %u carries address mode %u, "
+                            "which is none of the five its word can hold", index, a->address[i]);
+         return NULL;
+      }
+      if (a->address[i] == AIR_SAMPLER_CLAMP_TO_BORDER && a->border_color != 0) {
+         say(why, why_size, "the shader's own sampler at index %u clamps to border colour %u, "
+                            "and this slice binds only transparent black", index, a->border_color);
+         return NULL;
+      }
+   }
+   if (a->mag_filter == AIR_SAMPLER_BICUBIC || a->min_filter == AIR_SAMPLER_BICUBIC ||
+       a->mag_filter > AIR_SAMPLER_BICUBIC || a->min_filter > AIR_SAMPLER_BICUBIC ||
+       a->mip_filter > AIR_SAMPLER_MIP_LINEAR) {
+      say(why, why_size, "the shader's own sampler at index %u carries filters %u/%u/%u, which "
+                         "this slice does not bind (bicubic is neither Metal's nor this GPU's)",
+          index, a->mag_filter, a->min_filter, a->mip_filter);
+      return NULL;
+   }
+   if (a->compare_func >= ARRAY_SIZE(compare)) {
+      say(why, why_size, "the shader's own sampler at index %u carries compare_func %u, which is "
+                         "not one of its word's nine", index, a->compare_func);
+      return NULL;
+   }
+   static const unsigned mip[] = {
+      [AIR_SAMPLER_MIP_NONE] = PIPE_TEX_MIPFILTER_NONE,
+      [AIR_SAMPLER_MIP_NEAREST] = PIPE_TEX_MIPFILTER_NEAREST,
+      [AIR_SAMPLER_MIP_LINEAR] = PIPE_TEX_MIPFILTER_LINEAR,
+   };
+   struct pipe_sampler_state st = {
+      .wrap_s = wrap[a->address[0]],
+      .wrap_t = wrap[a->address[1]],
+      .wrap_r = wrap[a->address[2]],
+      .min_img_filter = a->min_filter == AIR_SAMPLER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+                                                            : PIPE_TEX_FILTER_NEAREST,
+      .mag_img_filter = a->mag_filter == AIR_SAMPLER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+                                                            : PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = mip[a->mip_filter],
+      .max_anisotropy = a->max_anisotropy ? a->max_anisotropy : 1,
+      .unnormalized_coords = a->pixel_coord,
+      .max_lod = 1000.0f,
+   };
+   if (a->compare_func >= 1 && a->compare_func <= 7) {
+      st.compare_mode = PIPE_TEX_COMPARE_R_TO_TEXTURE;
+      st.compare_func = compare[a->compare_func];
+   }
+   void *cso = device->pipe->create_sampler_state(device->pipe, &st);
+   if (!cso)
+      say(why, why_size, "%s would not make the shader's own sampler at index %u",
+          device->screen->get_name(device->screen), index);
+   return cso;
+}
+
+/* The module's constant tables (nir->constant_data, read with load_constant), as air_metal.c's
+ * constant_data_to_ubo does it: each load reads the constant buffer at AIR_CONSTANT_DATA_UBO, which
+ * the stage binds to the module's data, uploaded once per pipeline (upload_constant_data). */
+static bool
+constant_data_ubo_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_load_constant)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *off = nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_base(intr));
+   nir_def *v = nir_load_ubo(b, intr->def.num_components, intr->def.bit_size,
+                             nir_imm_int(b, AIR_CONSTANT_DATA_UBO), off,
+                             .align_mul = nir_intrinsic_align_mul(intr),
+                             .align_offset = nir_intrinsic_align_offset(intr),
+                             .range_base = 0, .range = ~0u);
+   nir_def_replace(&intr->def, v);
+   return true;
+}
+
+static bool
+lower_constant_data(nir_shader *nir)
+{
+   if (!nir->constant_data_size)
+      return false;
+   /* Only claim the constant-data UBO slot (31) when a load_constant actually survives: a module may
+    * carry a constant table that its function-constant specialisation reads nothing out of (CA's
+    * fixed_vert_lph_spc keeps a 64-byte table but, specialised, loads none of it). Bumping num_ubos to
+    * 32 for an unread table padded the vertex stage's UBO array out to the sysval/constant slots and the
+    * IDVS draw rasterised nothing -- the same shape drawn without the table (metal_render_api_test kL)
+    * drew. So the bump, the upload and the bind follow real use, not the table's mere presence. */
+   bool used = nir_shader_intrinsics_pass(nir, constant_data_ubo_instr, nir_metadata_control_flow, NULL);
+   if (used)
+      nir->info.num_ubos = MAX2(nir->info.num_ubos, AIR_CONSTANT_DATA_UBO + 1);
+   return used;
+}
+
+/* the module's constant data, in a buffer the stage binds at AIR_CONSTANT_DATA_UBO */
+static struct pipe_resource *
+upload_constant_data(struct rwa_device *device, const void *data, unsigned size, char *why,
+                     size_t why_size)
+{
+   struct pipe_resource *res = pipe_buffer_create(device->screen, PIPE_BIND_CONSTANT_BUFFER,
+                                                  PIPE_USAGE_DEFAULT, size);
+   if (!res) {
+      say(why, why_size, "no buffer for a module's %u bytes of constant data", size);
+      return NULL;
+   }
+   device->pipe->buffer_subdata(device->pipe, res, PIPE_MAP_WRITE, 0, size, data);
+   return res;
+}
+
+struct rwa_compute *
+rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size, const char *entry,
+                   struct rwa_compute_info *info, char *why, size_t why_size)
+{
+   if (!device || !bitcode || size < 4) {
+      say(why, why_size, "%zu bytes is not a shader module", size);
+      return NULL;
+   }
+   struct rwa_compute *compute = calloc(1, sizeof(*compute));
+   if (!compute) {
+      say(why, why_size, "out of memory compiling a shader");
+      return NULL;
+   }
+   compute->device = device;
+   compute->mem_ctx = ralloc_context(NULL);
+
+   /* Function constants: the values the driver registered for these bytes (as air_metal.c). Metal's
+    * specialization goes through -newFunctionWithConstantValues:, which the driver gets here as
+    * registered values, and the translator folds them. */
+   struct air_constant_value *constants = NULL;
+   unsigned num_constants = module_constants(compute->mem_ctx, bitcode, size, &constants);
+   const struct air_to_nir_options options = {
+      .constants = constants,
+      .num_constants = num_constants,
+   };
+   const char *error = NULL;
+   compute->nir = air_to_nir(compute->mem_ctx, bitcode, size, entry, &options,
+                             device->nir_options, &compute->info, &error);
+   if (!compute->nir) {
+      say(why, why_size, "%s", error ? error : "the module could not be translated");
+      goto fail;
+   }
+   if (compute->info.stage != MESA_SHADER_COMPUTE) {
+      say(why, why_size, "%s is not a compute kernel", compute->info.entry_point
+          ? compute->info.entry_point : "the function");
+      goto fail;
+   }
+   /* the system values first: the lowering of the I/O below can not see a variable made after it */
+   air_lower_sysvals_for_panfrost(compute->nir);
+   air_lower_for_panfrost(compute->nir);
+   compute->sysval_used = compute->nir->info.num_ubos > AIR_SYSVAL_UBO;
+   if (!refuse_unbacked(compute->nir, "the kernel", true, why, why_size))
+      goto fail;
+
+   /* what this slice cannot bind, refused by name rather than dispatched wrong */
+   for (unsigned i = 0; i < compute->info.num_resources; i++) {
+      const struct air_resource *r = &compute->info.resources[i];
+      if (r->unused)
+         continue;
+      switch (r->kind) {
+      case AIR_RESOURCE_TEXTURE:
+      case AIR_RESOURCE_IMAGE:
+         if (r->index >= PIPE_MAX_SHADER_SAMPLER_VIEWS || r->index >= PIPE_MAX_SHADER_IMAGES) {
+            say(why, why_size, "%s binds a texture at index %u, past the slots Gallium has",
+                compute->info.entry_point ? compute->info.entry_point : "the kernel", r->index);
+            goto fail;
+         }
+         break;
+      case AIR_RESOURCE_SAMPLER:
+         if (r->index >= PIPE_MAX_SAMPLERS) {
+            say(why, why_size, "%s binds a sampler at index %u, past the %u Gallium has",
+                compute->info.entry_point ? compute->info.entry_point : "the kernel", r->index,
+                (unsigned)PIPE_MAX_SAMPLERS);
+            goto fail;
+         }
+         if (r->inline_sampler) {
+            compute->inline_cso[r->index] =
+               inline_sampler_cso(device, &r->sampler, r->index, why, why_size);
+            if (!compute->inline_cso[r->index])
+               goto fail;
+         }
+         break;
+      case AIR_RESOURCE_THREADGROUP_BUFFER:
+         if (r->index != 0) {
+            say(why, why_size, "%s uses threadgroup buffer %u, and only buffer 0 is bound",
+                compute->info.entry_point ? compute->info.entry_point : "the kernel", r->index);
+            goto fail;
+         }
+         break;
+      default:
+         break;
+      }
+      if (r->argbuf_set != ~0u) {
+         say(why, why_size, "%s uses an argument buffer, which the panfrost compute slice does "
+                            "not bind yet", compute->info.entry_point ? compute->info.entry_point : "the kernel");
+         goto fail;
+      }
+   }
+   if (compute->info.constant_data_size) {
+      compute->cdata = upload_constant_data(device, compute->info.constant_data,
+                                            compute->info.constant_data_size, why, why_size);
+      if (!compute->cdata)
+         goto fail;
+   }
+
+   /* which samplers the kernel's shadow instructions read: those take the comparing state */
+   nir_foreach_function_impl(impl, compute->nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->is_shadow && tex->sampler_index < PIPE_MAX_SAMPLERS)
+               compute->shadow_samplers |= 1u << tex->sampler_index;
+         }
+      }
+   }
+   for (unsigned i = 0; i < compute->info.num_resources; i++) {
+      const struct air_resource *r = &compute->info.resources[i];
+      if (r->unused || r->kind != AIR_RESOURCE_SAMPLER || !r->inline_sampler)
+         continue;
+      if ((compute->shadow_samplers & (1u << r->index)) &&
+          (r->sampler.compare_func < 1 || r->sampler.compare_func > 7)) {
+         say(why, why_size, "%s compares through sampler %u, whose own word says compare_func "
+                            "%u, which is not a comparison",
+             compute->info.entry_point ? compute->info.entry_point : "the kernel", r->index,
+             r->sampler.compare_func);
+         goto fail;
+      }
+   }
+
+   if (info) {
+      memset(info, 0, sizeof(*info));
+      info->max_threads_per_group = device->max_threads_per_group;
+      info->thread_execution_width = device->thread_execution_width;
+      info->static_shared_bytes = compute->info.threadgroup_bytes;
+      for (unsigned i = 0; i < compute->info.num_resources; i++) {
+         const struct air_resource *r = &compute->info.resources[i];
+         if (r->unused)
+            continue;
+         if (r->kind == AIR_RESOURCE_CONSTANT_BUFFER || r->kind == AIR_RESOURCE_DEVICE_BUFFER)
+            info->buffers = MAX2(info->buffers, r->index + 1);
+      }
+   }
+   return compute;
+
+fail:
+   for (unsigned s = 0; s < PIPE_MAX_SAMPLERS; s++)
+      if (compute->inline_cso[s])
+         device->pipe->delete_sampler_state(device->pipe, compute->inline_cso[s]);
+   ralloc_free(compute->mem_ctx);
+   free(compute);
+   return NULL;
+}
+
+void
+rwa_compute_destroy(struct rwa_compute *compute)
+{
+   if (!compute)
+      return;
+   struct rwa_device *device = compute->device;
+   if (compute->cso) {
+      device->pipe->bind_compute_state(device->pipe, NULL);
+      device->pipe->delete_compute_state(device->pipe, compute->cso);
+   }
+   pipe_resource_reference(&compute->grid_res, NULL);
+   pipe_resource_reference(&compute->cdata, NULL);
+   for (unsigned s = 0; s < PIPE_MAX_SAMPLERS; s++)
+      if (compute->inline_cso[s])
+         device->pipe->delete_sampler_state(device->pipe, compute->inline_cso[s]);
+   ralloc_free(compute->mem_ctx);
+   free(compute);
+}
+
+/* ---- compute: dispatch and fences ----------------------------------------------------------- */
+
+static int
+wait_for_gpu(struct rwa_device *device, const char *what, char *why, size_t why_size)
+{
+   struct pipe_fence_handle *fence = NULL;
+   device->pipe->flush(device->pipe, &fence, 0);
+   if (!fence) {
+      say(why, why_size, "the GPU driver gave no fence for the %s, so nothing can tell whether it "
+                         "finished", what);
+      return -1;
+   }
+   bool done = device->screen->fence_finish(device->screen, NULL, fence, 5000000000ull);
+   device->screen->fence_reference(device->screen, &fence, NULL);
+   if (!done) {
+      say(why, why_size, "the GPU did not finish the %s within five seconds", what);
+      return -1;
+   }
+   return 0;
+}
+
+int
+rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bindings,
+                     const struct rwa_buffer_bind *table, unsigned table_count,
+                     const unsigned groups[3], const unsigned group_size[3], char *why,
+                     size_t why_size)
+{
+   struct rwa_device *device = compute->device;
+   struct pipe_context *pipe = device->pipe;
+   const char *name = compute->info.entry_point ? compute->info.entry_point : "the kernel";
+
+   if (!group_size[0] || !group_size[1] || !group_size[2]) {
+      say(why, why_size, "a threadgroup of zero threads");
+      return -1;
+   }
+   /* a threadgroup buffer the kernel takes needs a length, which only the dispatch can give */
+   unsigned variable_shared = ALIGN_POT(compute->info.imageblock_pixel_bytes * group_size[0] *
+                                        group_size[1], 16);
+   for (unsigned k = 0; k < 32; k++) {
+      if (!(compute->info.threadgroup_buffers & (1u << k)))
+         continue;
+      if (compute->threadgroup_len[k] == 0) {
+         say(why, why_size, "%s takes a threadgroup buffer at index %u whose size only the "
+                            "dispatch can give (Metal's -setThreadgroupMemoryLength:atIndex:), "
+                            "and none was given", name, k);
+         return -1;
+      }
+      variable_shared += ALIGN_POT(compute->threadgroup_len[k], 16);
+   }
+
+   /* a dispatch of threads the groups do not divide (Metal's -dispatchThreads:): the partial-group
+    * variant, its count given in a constant buffer at the first index past every one the kernel
+    * binds (as air_metal.c) */
+   bool guarded = false;
+   int grid_slot = -1;
+   for (unsigned i = 0; i < 3; i++)
+      if (compute->grid_threads[i] && compute->grid_threads[i] != groups[i] * group_size[i])
+         guarded = true;
+   if (guarded) {
+      for (unsigned i = 0; i < 3; i++) {
+         if (compute->grid_threads[i] == 0 || compute->grid_threads[i] > groups[i] * group_size[i] ||
+             compute->grid_threads[i] <= (groups[i] - 1) * group_size[i]) {
+            say(why, why_size, "%ux%ux%u threads are not covered by %ux%ux%u groups of %ux%ux%u "
+                               "with the last one partial", compute->grid_threads[0],
+                compute->grid_threads[1], compute->grid_threads[2], groups[0], groups[1],
+                groups[2], group_size[0], group_size[1], group_size[2]);
+            return -1;
+         }
+      }
+      unsigned slot = 0;
+      for (unsigned r = 0; r < compute->info.num_resources; r++)
+         if (compute->info.resources[r].kind == AIR_RESOURCE_CONSTANT_BUFFER)
+            slot = MAX2(slot, compute->info.resources[r].index + 1);
+      /* the module's constant data sits at AIR_CONSTANT_DATA_UBO: the threads' slot must not take it */
+      if (slot >= AIR_SYSVAL_UBO) {
+         say(why, why_size, "%s binds constant buffers up to index %u, which leaves none of the "
+                            "%u for the threads of a dispatch whose last groups are partial",
+             name, slot - 1, (unsigned)PIPE_MAX_CONSTANT_BUFFERS);
+         return -1;
+      }
+      grid_slot = (int)slot;
+   }
+
+   if (!compute_state_for(compute, group_size, grid_slot, guarded, why, why_size))
+      return -1;
+
+   struct pipe_shader_buffer sb[PIPE_MAX_SHADER_BUFFERS] = { 0 };
+   unsigned num_ssbo = 0, writable = 0;
+   struct pipe_constant_buffer cb[PIPE_MAX_CONSTANT_BUFFERS] = { 0 };
+   unsigned num_ubo = 0;
+   struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS] = { 0 };
+   struct pipe_image_view images[PIPE_MAX_SHADER_IMAGES] = { 0 };
+   void *samplers[PIPE_MAX_SAMPLERS] = { 0 };
+   unsigned num_views = 0, num_images = 0, num_samplers = 0;
+
+   for (unsigned i = 0; i < compute->info.num_resources; i++) {
+      const struct air_resource *r = &compute->info.resources[i];
+      if (r->unused)
+         continue;
+      if (r->kind != AIR_RESOURCE_DEVICE_BUFFER && r->kind != AIR_RESOURCE_CONSTANT_BUFFER)
+         continue;
+      struct rwa_buffer *b = r->index < bindings->buffer_count ? bindings->buffers[r->index] : NULL;
+      if (!b) {
+         say(why, why_size, "%s needs a buffer at index %u, and nothing is bound there", name, r->index);
+         return -1;
+      }
+      size_t off = 0;
+      if (table && r->index < table_count && table[r->index].buffer == b)
+         off = table[r->index].offset;
+      if (r->kind == AIR_RESOURCE_DEVICE_BUFFER) {
+         if (r->index >= ARRAY_SIZE(sb)) {
+            say(why, why_size, "%s binds a buffer at index %u, past the %u slots", name, r->index,
+                (unsigned)ARRAY_SIZE(sb));
+            return -1;
+         }
+         if (off % device->ssbo_offset_align) {
+            say(why, why_size, "buffer %u is bound at offset %zu, which the GPU cannot write from "
+                               "(a multiple of %u is needed)", r->index, off, device->ssbo_offset_align);
+            return -1;
+         }
+         sb[r->index].buffer = b->res;
+         sb[r->index].buffer_offset = (unsigned)off;
+         sb[r->index].buffer_size = (unsigned)(b->size - MIN2(b->size, off));
+         if (r->write)
+            writable |= 1u << r->index;
+         num_ssbo = MAX2(num_ssbo, r->index + 1);
+      } else {
+         if (r->index >= ARRAY_SIZE(cb)) {
+            say(why, why_size, "%s binds a constant buffer at index %u, past the %u slots", name,
+                r->index, (unsigned)ARRAY_SIZE(cb));
+            return -1;
+         }
+         if (off % device->ubo_offset_align) {
+            say(why, why_size, "constant buffer %u is bound at offset %zu, which the GPU cannot "
+                               "read from (a multiple of %u is needed)", r->index, off,
+                device->ubo_offset_align);
+            return -1;
+         }
+         cb[r->index].buffer = b->res;
+         cb[r->index].buffer_offset = (unsigned)off;
+         cb[r->index].buffer_size = (unsigned)(b->size - MIN2(b->size, off));
+         num_ubo = MAX2(num_ubo, r->index + 1);
+      }
+   }
+
+   /* textures, images and samplers, each at the index the shader declares (as bind_stage in
+    * air_metal.c): a texture is a sampler view, a writable one an image view, and a sampler is a
+    * state the shader's own word made, or the API one bound at that index */
+   for (unsigned i = 0; i < compute->info.num_resources; i++) {
+      const struct air_resource *r = &compute->info.resources[i];
+      if (r->unused)
+         continue;
+      if (r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE) {
+         unsigned src = r->alias ? r->alias_of : r->index;
+         struct rwa_texture *t = src < bindings->texture_count ? bindings->textures[src] : NULL;
+         if (!t) {
+            say(why, why_size, "%s reads texture %u, and nothing is bound there", name, src);
+            return -1;
+         }
+         if (r->kind == AIR_RESOURCE_TEXTURE) {
+            /* made once and kept with the texture: a view of it serves every kernel that samples it */
+            if (!t->view) {
+               struct pipe_sampler_view tmpl = { 0 };
+               u_sampler_view_default_template(&tmpl, t->res, t->fmt->pipe);
+               t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
+               if (!t->view) {
+                  say(why, why_size, "%s would not make a sampler view of texture %u",
+                      device->screen->get_name(device->screen), src);
+                  return -1;
+               }
+            }
+            views[r->index] = t->view;
+            num_views = MAX2(num_views, r->index + 1);
+         } else {
+            unsigned access = (r->read ? PIPE_IMAGE_ACCESS_READ : 0) |
+                              (r->write ? PIPE_IMAGE_ACCESS_WRITE : 0);
+            images[r->index] = (struct pipe_image_view){
+               .resource = t->res,
+               .format = t->fmt->pipe,
+               .access = access,
+               .shader_access = access,
+               .u.tex.level = 0,
+               .u.tex.first_layer = 0,
+               .u.tex.last_layer = util_max_layer(t->res, 0),
+            };
+            num_images = MAX2(num_images, r->index + 1);
+         }
+      } else if (r->kind == AIR_RESOURCE_SAMPLER) {
+         if (r->inline_sampler) {
+            samplers[r->index] = compute->inline_cso[r->index];
+         } else {
+            struct rwa_sampler *sm = r->index < bindings->sampler_count ? bindings->samplers[r->index]
+                                                                         : NULL;
+            if (!sm) {
+               say(why, why_size, "%s samples sampler %u, and nothing is bound there", name, r->index);
+               return -1;
+            }
+            samplers[r->index] = (compute->shadow_samplers & (1u << r->index)) ? sm->cmp_cso : sm->cso;
+         }
+         num_samplers = MAX2(num_samplers, r->index + 1);
+      }
+   }
+
+   if (grid_slot >= 0) {
+      if (!compute->grid_res) {
+         compute->grid_res = pipe_buffer_create(device->screen, PIPE_BIND_CONSTANT_BUFFER,
+                                                PIPE_USAGE_DEFAULT, 16);
+         if (!compute->grid_res) {
+            say(why, why_size, "no buffer for the threads of a partial dispatch");
+            return -1;
+         }
+      }
+      const uint32_t threads[3] = {
+         compute->grid_threads[0], compute->grid_threads[1], compute->grid_threads[2],
+      };
+      pipe->buffer_subdata(pipe, compute->grid_res, PIPE_MAP_WRITE, 0, sizeof(threads), threads);
+      cb[grid_slot].buffer = compute->grid_res;
+      cb[grid_slot].buffer_offset = 0;
+      cb[grid_slot].buffer_size = sizeof(threads);
+      num_ubo = MAX2(num_ubo, (unsigned)grid_slot + 1);
+   }
+   if (compute->cdata) {
+      cb[AIR_CONSTANT_DATA_UBO].buffer = compute->cdata;
+      cb[AIR_CONSTANT_DATA_UBO].buffer_offset = 0;
+      cb[AIR_CONSTANT_DATA_UBO].buffer_size = compute->info.constant_data_size;
+      num_ubo = MAX2(num_ubo, (unsigned)AIR_CONSTANT_DATA_UBO + 1);
+   }
+   /* the dispatch sizes and the threadgroup size, as a user buffer at AIR_SYSVAL_UBO (kept in this
+    * frame until the launch below reads it) */
+   unsigned sysval[AIR_SYSVAL_BYTES / 4] = { groups[0], groups[1], groups[2],
+                                             group_size[0], group_size[1], group_size[2] };
+   if (compute->sysval_used) {   /* only a kernel that reads a sysval binds the table */
+      if (cb[AIR_SYSVAL_UBO].buffer) {
+         say(why, why_size, "%s binds a constant buffer at index %u, where the system values are",
+             compute->info.entry_point ? compute->info.entry_point : "the kernel", AIR_SYSVAL_UBO);
+         return -1;
+      }
+      cb[AIR_SYSVAL_UBO].user_buffer = sysval;
+      cb[AIR_SYSVAL_UBO].buffer_size = AIR_SYSVAL_BYTES;
+      num_ubo = MAX2(num_ubo, (unsigned)AIR_SYSVAL_UBO + 1);
+   }
+
+   pipe->bind_compute_state(pipe, compute->cso);
+   if (num_ssbo)
+      pipe->set_shader_buffers(pipe, MESA_SHADER_COMPUTE, 0, num_ssbo, sb, writable);
+   for (unsigned i = 0; i < num_ubo; i++)
+      pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, i,
+                                cb[i].buffer || cb[i].user_buffer ? &cb[i] : NULL);
+   if (num_views)
+      pipe->set_sampler_views(pipe, MESA_SHADER_COMPUTE, 0, num_views, 0, views);
+   if (num_images)
+      pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, num_images, 0, images);
+   if (num_samplers)
+      pipe->bind_sampler_states(pipe, MESA_SHADER_COMPUTE, 0, num_samplers, samplers);
+
+   struct pipe_grid_info grid = {
+      .work_dim = 3,
+      .block = { group_size[0], group_size[1], group_size[2] },
+      .grid = { groups[0], groups[1], groups[2] },
+      .variable_shared_mem = variable_shared,
+   };
+   pipe->launch_grid(pipe, &grid);
+   int rc = wait_for_gpu(device, "dispatch", why, why_size);
+
+   /* take the bindings back: nothing bound after the dispatch is read by a later one by accident */
+   if (num_ssbo)
+      pipe->set_shader_buffers(pipe, MESA_SHADER_COMPUTE, 0, num_ssbo, NULL, 0);
+   for (unsigned i = 0; i < num_ubo; i++)
+      pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, i, NULL);
+   if (num_views)
+      pipe->set_sampler_views(pipe, MESA_SHADER_COMPUTE, 0, 0, num_views, NULL);
+   if (num_images)
+      pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 0, num_images, NULL);
+   if (num_samplers)
+      pipe->bind_sampler_states(pipe, MESA_SHADER_COMPUTE, 0, num_samplers, NULL);
+   return rc;
+}
+
+int
+rwa_dispatch(struct rwa_compute *compute, const struct rwa_bindings *bindings,
+             const unsigned groups[3], const unsigned group_size[3], char *why, size_t why_size)
+{
+   return rwa_dispatch_buffers(compute, bindings, NULL, 0, groups, group_size, why, why_size);
+}
+
+int
+rwa_finish(struct rwa_device *device, char *why, size_t why_size)
+{
+   return wait_for_gpu(device, "outstanding work", why, why_size);
+}
+
+void
+rwa_threadgroup_memory(struct rwa_compute *compute, unsigned bytes)
+{
+   rwa_threadgroup_memory_at(compute, 0, bytes);
+}
+
+void
+rwa_threadgroup_memory_at(struct rwa_compute *compute, unsigned index, unsigned bytes)
+{
+   if (index < 32)
+      compute->threadgroup_len[index] = bytes;
+}
+
+void
+rwa_grid_threads(struct rwa_compute *compute, const unsigned threads[3])
+{
+   for (unsigned i = 0; i < 3; i++)
+      compute->grid_threads[i] = threads ? threads[i] : 0;
+}
+
+
+/* -- function constants: rwa_constants_register ------------------------------------------- */
+
+/* as air_metal.c: the values a driver registered for a module's bytes, looked up when the module is
+ * translated (a constant the list does not name is undefined and reads as zero) */
+struct registered_constants {
+   const uint8_t *bitcode;
+   size_t size;
+   unsigned count;
+   struct rwa_constant *values;
+};
+static simple_mtx_t registered_lock = SIMPLE_MTX_INITIALIZER;
+static struct registered_constants *registered;
+static unsigned num_registered;
+
+void
+rwa_constants_register(const void *bitcode, size_t size, const struct rwa_constant *values,
+                       unsigned count)
+{
+   if (!bitcode || !size)
+      return;
+   simple_mtx_lock(&registered_lock);
+   struct registered_constants *r = NULL;
+   for (unsigned i = 0; i < num_registered && !r; i++)
+      if (registered[i].bitcode == bitcode)
+         r = &registered[i];
+   if (!r) {
+      struct registered_constants *grown =
+         realloc(registered, (num_registered + 1) * sizeof(*registered));
+      if (!grown) {
+         simple_mtx_unlock(&registered_lock);
+         return;
+      }
+      registered = grown;
+      r = &registered[num_registered++];
+   } else {
+      free(r->values);
+   }
+   r->bitcode = bitcode;
+   r->size = size;
+   r->count = count;
+   r->values = count ? malloc(count * sizeof(*values)) : NULL;
+   if (count && !r->values)
+      r->count = 0;
+   else if (count)
+      memcpy(r->values, values, count * sizeof(*values));
+   simple_mtx_unlock(&registered_lock);
+}
+
+/* air_module_function_constants, with the values a driver registered for these bytes put in */
+static unsigned
+module_constants(void *mem_ctx, const void *bitcode, size_t size,
+                 struct air_constant_value **out)
+{
+   unsigned n = air_module_function_constants(mem_ctx, bitcode, size, out);
+   const uint8_t *p = bitcode;
+   simple_mtx_lock(&registered_lock);
+   for (unsigned r = 0; r < num_registered; r++) {
+      const struct registered_constants *reg = &registered[r];
+      if (p < reg->bitcode || p >= reg->bitcode + reg->size)
+         continue;
+      for (unsigned i = 0; i < n; i++) {
+         struct air_constant_value *v = &(*out)[i];
+         const struct rwa_constant *given = NULL;
+         for (unsigned k = 0; k < reg->count; k++)
+            if (reg->values[k].index == v->index)
+               given = &reg->values[k];
+         if (!given) {
+            v->undefined = true;
+            continue;
+         }
+         uint64_t words[4] = { 0 };
+         memcpy(words, given->bytes, MIN2(given->size, sizeof(words)));
+         v->bits = words[0];
+         memcpy(v->more, &words[1], sizeof(v->more));
+         v->undefined = false;
+      }
+      break;
+   }
+   simple_mtx_unlock(&registered_lock);
+   return n;
+}
+
+void
+rwa_linked_register(const void *bitcode, size_t size, const struct rwa_linked_function *fns,
+                    unsigned count)
+{
+   STUB("rwa_linked_register");
+}
+
+void
+rwa_stage_in_register(const void *bitcode, size_t size, const struct rwa_stage_in *stage_in)
+{
+   STUB("rwa_stage_in_register");
+}
+
+/* ---- stubs: everything the compute slice does not bind yet ---------------------------------- */
+
+/* One texture, made from a descriptor (surface_id 0) or over an IOSurface's memory through the
+ * kernel (surface_id > 0: the same import as freedreno's, with the ID where a dmabuf fd goes). */
+static struct rwa_texture *
+texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape, int surface_id,
+             unsigned offset, unsigned row_bytes, char *why, size_t why_size)
+{
+   if (!shape) {
+      say(why, why_size, "a texture with no descriptor");
+      return NULL;
+   }
+   const struct rwa_pixel_format *fmt = pixel_format(shape->pixel_format);
+   if (!fmt) {
+      say_pixel_format(why, why_size, shape->pixel_format);
+      return NULL;
+   }
+   if (shape->sample_count > 1) {
+      say(why, why_size, "a texture of %u samples: the multisample textures of this panfrost "
+                         "slice are not bound yet", shape->sample_count);
+      return NULL;
+   }
+   /* a format the GPU cannot sample is refused by name here, not by a failed resource create */
+   if (!device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D, 0, 0,
+                                            PIPE_BIND_SAMPLER_VIEW)) {
+      say(why, why_size, "%s cannot sample %s (%s)", device->screen->get_name(device->screen),
+          fmt->name, util_format_short_name(fmt->pipe));
+      return NULL;
+   }
+   unsigned w = shape->width ? shape->width : 1;
+   unsigned h = shape->height ? shape->height : 1;
+   unsigned d = shape->depth ? shape->depth : 1;
+   unsigned layers = shape->array_length ? shape->array_length : 1;
+   unsigned mips = shape->mip_levels ? shape->mip_levels : 1;
+
+   enum pipe_texture_target target;
+   unsigned array_size = 1;
+   switch (shape->type) {
+   case RWA_TYPE_1D:
+      target = PIPE_TEXTURE_1D;
+      h = d = 1;
+      break;
+   case RWA_TYPE_1D_ARRAY:
+      target = PIPE_TEXTURE_1D_ARRAY;
+      h = d = 1;
+      array_size = layers;
+      break;
+   case RWA_TYPE_2D:
+      target = PIPE_TEXTURE_2D;
+      d = 1;
+      break;
+   case RWA_TYPE_2D_ARRAY:
+      target = PIPE_TEXTURE_2D_ARRAY;
+      d = 1;
+      array_size = layers;
+      break;
+   case RWA_TYPE_3D:
+      target = PIPE_TEXTURE_3D;
+      break;
+   default:
+      say(why, why_size, "texture type %u is not one this panfrost slice makes (1D, 1D array, "
+                         "2D, 2D array and 3D are)", shape->type);
+      return NULL;
+   }
+
+   struct pipe_resource templ = {
+      .target = target,
+      .format = fmt->pipe,
+      .width0 = w,
+      .height0 = h,
+      .depth0 = d,
+      .array_size = array_size,
+      .last_level = mips - 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW,
+   };
+   if (util_format_is_depth_or_stencil(fmt->pipe))
+      templ.bind |= PIPE_BIND_DEPTH_STENCIL;
+   else if (shape->usage & RWA_USAGE_RENDER_TARGET)
+      templ.bind |= PIPE_BIND_RENDER_TARGET;
+   if (shape->usage & RWA_USAGE_SHADER_WRITE)
+      templ.bind |= PIPE_BIND_SHADER_IMAGE;
+
+   struct rwa_texture *texture = calloc(1, sizeof(*texture));
+   if (!texture) {
+      say(why, why_size, "out of memory for a texture");
+      return NULL;
+   }
+   texture->device = device;
+   texture->fmt = fmt;
+   texture->shape = *shape;
+
+   if (surface_id > 0) {
+      /* the import takes one plane of one image: the IOSurface's own shape, nothing else */
+      if (mips != 1 || layers != 1 || d != 1 || shape->type != RWA_TYPE_2D || row_bytes == 0) {
+         say(why, why_size, "an IOSurface is one 2D plane of one mip level, with a row pitch; "
+                            "%ux%u %s with %u levels and %u slices is not that", w, h,
+             fmt->name, mips, layers);
+         free(texture);
+         return NULL;
+      }
+      struct winsys_handle whandle = {
+         .type = WINSYS_HANDLE_TYPE_FD,
+         .handle = (unsigned)surface_id,
+         .offset = offset,
+         .stride = row_bytes,
+         /* an IOSurface is linear: the modifier says so (DRM_FORMAT_MOD_LINEAR is 0), not AFBC or tiling */
+         .modifier = 0,
+      };
+      texture->res = device->screen->resource_from_handle(device->screen, &templ, &whandle,
+                                                          PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+      if (!texture->res) {
+         say(why, why_size, "the kernel would not give the GPU IOSurface %d as a %ux%u %s with "
+                            "%u bytes a row from offset %u", surface_id, w, h, fmt->name,
+             row_bytes, offset);
+         free(texture);
+         return NULL;
+      }
+      return texture;
+   }
+
+   texture->res = device->screen->resource_create(device->screen, &templ);
+   if (!texture->res) {
+      say(why, why_size, "the GPU driver would not allocate a %ux%ux%u %s of %s", w, h, d,
+          target == PIPE_TEXTURE_3D ? "3D texture" : "texture", fmt->name);
+      free(texture);
+      return NULL;
+   }
+   return texture;
+}
+
+struct rwa_texture *
+rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *shape, char *why,
+                   size_t why_size)
+{
+   return texture_make(device, shape, 0, 0, 0, why, why_size);
+}
+
+void
+rwa_texture_destroy(struct rwa_texture *texture)
+{
+   if (!texture)
+      return;
+   pipe_sampler_view_reference(&texture->view, NULL);
+   pipe_resource_reference(&texture->res, NULL);
+   free(texture);
+}
+
+struct rwa_texture *
+rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t why_size)
+{
+   const struct rwa_pixel_format *fmt = pixel_format(mtl_format);
+   if (!of || !fmt) {
+      if (fmt == NULL)
+         say_pixel_format(why, why_size, mtl_format);
+      else
+         say(why, why_size, "a view of no texture");
+      return NULL;
+   }
+   if (util_format_get_blocksize(fmt->pipe) != util_format_get_blocksize(of->res->format)) {
+      say(why, why_size, "a view in %s of a texture whose texels are another size", fmt->name);
+      return NULL;
+   }
+   struct rwa_texture *t = calloc(1, sizeof(*t));
+   if (!t)
+      return NULL;
+   *t = *of;
+   t->view = NULL;
+   t->res = NULL;
+   pipe_resource_reference(&t->res, of->res);
+   t->fmt = fmt;
+   t->shape.pixel_format = mtl_format;
+   return t;
+}
+
+struct rwa_texture *
+rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_shape *shape,
+                         int surface_id, unsigned offset, unsigned row_bytes, char *why,
+                         size_t why_size)
+{
+   if (surface_id <= 0) {
+      say(why, why_size, "IOSurface %d is not a surface: an ID of zero is what a surface that "
+                         "was never made shareable answers", surface_id);
+      return NULL;
+   }
+   return texture_make(device, shape, surface_id, offset, row_bytes, why, why_size);
+}
+
+/* The texel copy both ways: the transfer box is (origin, size) with the layer as z for an array
+ * (Gallium's box for an array is its slice) and the depth as z for a 3D texture. */
+static int
+texture_copy_texels(struct rwa_texture *texture, unsigned level, unsigned layer,
+                    const unsigned origin[3], const unsigned size[3], uint8_t *bytes,
+                    size_t stride, bool write, char *why, size_t why_size)
+{
+   struct pipe_context *pipe = texture->device->pipe;
+   struct pipe_resource *res = texture->res;
+   if (res->nr_samples > 1) {
+      say(why, why_size, "a multisample texture cannot be read or written by texel");
+      return -1;
+   }
+   if (util_format_is_depth_or_stencil(res->format)) {
+      say(why, why_size, "a depth or stencil texture has no texel to give: rwa_depth_read "
+                         "answers for it");
+      return -1;
+   }
+   unsigned bpt = util_format_get_blocksize(res->format);
+   size_t row = (size_t)size[0] * bpt;
+   if (stride == 0)
+      stride = row;
+   if (stride < row) {
+      say(why, why_size, "a stride of %zu bytes for a row of %zu", stride, row);
+      return -1;
+   }
+   bool is3d = res->target == PIPE_TEXTURE_3D;
+   unsigned z = is3d ? origin[2] : layer;
+   unsigned depth = is3d ? size[2] : 1;
+   struct pipe_transfer *xfer = NULL;
+   uint8_t *map = pipe_texture_map_3d(pipe, res, level, write ? PIPE_MAP_WRITE : PIPE_MAP_READ,
+                                      origin[0], origin[1], z, size[0], size[1], depth, &xfer);
+   if (!map || !xfer) {
+      say(why, why_size, "the GPU would not map the texture for a %s", write ? "write" : "read");
+      return -1;
+   }
+   for (unsigned k = 0; k < depth; k++)
+      for (unsigned y = 0; y < size[1]; y++) {
+         uint8_t *t = map + (size_t)k * xfer->layer_stride + (size_t)y * xfer->stride;
+         uint8_t *b = bytes + (size_t)k * stride * size[1] + (size_t)y * stride;
+         if (write)
+            memcpy(t, b, row);
+         else
+            memcpy(b, t, row);
+      }
+   pipe_texture_unmap(pipe, xfer);
+   return 0;
+}
+
+int
+rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
+                  const unsigned origin[3], const unsigned size[3], const void *bytes,
+                  size_t stride, char *why, size_t why_size)
+{
+   if (!texture) {
+      say(why, why_size, "a write to no texture");
+      return -1;
+   }
+   return texture_copy_texels(texture, level, layer, origin, size, (uint8_t *)bytes, stride,
+                              true, why, why_size);
+}
+
+int
+rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
+                 const unsigned origin[3], const unsigned size[3], void *bytes, size_t stride,
+                 char *why, size_t why_size)
+{
+   if (!texture) {
+      say(why, why_size, "a read of no texture");
+      return -1;
+   }
+   return texture_copy_texels(texture, level, layer, origin, size, bytes, stride, false, why,
+                              why_size);
+}
+
+/* The depth (and stencil) of a texel, unpacked from the four depth formats the panfrost slice
+ * reads: Z32_FLOAT, Z32_FLOAT_S8X24_UINT, Z16_UNORM and Z24_UNORM_S8_UINT. Depth is written to
+ * `depth` and stencil to `stencil` when it is not NULL, one value per texel, x fastest. */
+int
+rwa_depth_read(struct rwa_texture *texture, unsigned level, unsigned layer,
+               const unsigned origin[3], const unsigned size[3], float *depth, uint8_t *stencil,
+               char *why, size_t why_size)
+{
+   if (!texture) {
+      say(why, why_size, "a depth read of no texture");
+      return -1;
+   }
+   struct pipe_context *pipe = texture->device->pipe;
+   struct pipe_resource *res = texture->res;
+   enum pipe_format f = res->format;
+   if (f != PIPE_FORMAT_Z32_FLOAT && f != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT &&
+       f != PIPE_FORMAT_Z16_UNORM && f != PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+      say(why, why_size, "%s is not one of the depth formats panfrost reads", util_format_short_name(f));
+      return -1;
+   }
+   if (res->nr_samples > 1) {
+      say(why, why_size, "a multisample depth texture cannot be read");
+      return -1;
+   }
+   bool is3d = res->target == PIPE_TEXTURE_3D;
+   unsigned z = is3d ? origin[2] : layer;
+   unsigned depth_n = is3d ? size[2] : 1;
+   struct pipe_transfer *xfer = NULL;
+   uint8_t *map = pipe_texture_map_3d(pipe, res, level, PIPE_MAP_READ, origin[0], origin[1], z,
+                                      size[0], size[1], depth_n, &xfer);
+   if (!map || !xfer) {
+      say(why, why_size, "the GPU would not map the depth texture for a read");
+      return -1;
+   }
+   unsigned bpt = util_format_get_blocksize(f);
+   for (unsigned k = 0; k < depth_n; k++)
+      for (unsigned y = 0; y < size[1]; y++)
+         for (unsigned x = 0; x < size[0]; x++) {
+            const uint8_t *t = map + (size_t)k * xfer->layer_stride + (size_t)y * xfer->stride +
+                               (size_t)x * bpt;
+            size_t idx = ((size_t)k * size[1] + y) * size[0] + x;
+            float d = 0.0f;
+            uint8_t s = 0;
+            if (f == PIPE_FORMAT_Z32_FLOAT) {
+               memcpy(&d, t, 4);
+            } else if (f == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+               memcpy(&d, t, 4);
+               s = t[4];
+            } else if (f == PIPE_FORMAT_Z16_UNORM) {
+               uint16_t v;
+               memcpy(&v, t, 2);
+               d = v / 65535.0f;
+            } else {
+               uint32_t v;
+               memcpy(&v, t, 4);
+               d = (v & 0xffffff) / 16777215.0f;
+               s = (uint8_t)(v >> 24);
+            }
+            depth[idx] = d;
+            if (stencil)
+               stencil[idx] = s;
+         }
+   pipe_texture_unmap(pipe, xfer);
+   return 0;
+}
+
+int
+rwa_module_textures(struct rwa_device *device, const void *bitcode, size_t size, const char *entry,
+                    struct rwa_texture_decl *out, unsigned max, unsigned *count, char *why,
+                    size_t why_size)
+{
+   STUB("rwa_module_textures");
+   say(why, why_size, "textures are not implemented on panfrost yet");
+   return -1;
+}
+
+/* The sample-call sampler: Metal's descriptor as a Gallium state (air_metal.c's
+ * sampler_state_from_metal, for the same enums). compare_function only matters to sample_compare,
+ * which this slice does not bind, so it is not read here. */
+struct rwa_sampler *
+rwa_sampler_create(struct rwa_device *device, const struct rwa_sampler_state *state, char *why,
+                   size_t why_size)
+{
+   static const unsigned wrap[] = {
+      [RWA_ADDRESS_CLAMP_TO_EDGE] = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      [RWA_ADDRESS_MIRROR_CLAMP_TO_EDGE] = PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE,
+      [RWA_ADDRESS_REPEAT] = PIPE_TEX_WRAP_REPEAT,
+      [RWA_ADDRESS_MIRROR_REPEAT] = PIPE_TEX_WRAP_MIRROR_REPEAT,
+      [RWA_ADDRESS_CLAMP_TO_ZERO] = PIPE_TEX_WRAP_CLAMP_TO_BORDER,
+      [RWA_ADDRESS_CLAMP_TO_BORDER] = PIPE_TEX_WRAP_CLAMP_TO_BORDER,
+   };
+   static const unsigned mip[] = {
+      [RWA_MIP_NOT_MIPMAPPED] = PIPE_TEX_MIPFILTER_NONE,
+      [RWA_MIP_NEAREST] = PIPE_TEX_MIPFILTER_NEAREST,
+      [RWA_MIP_LINEAR] = PIPE_TEX_MIPFILTER_LINEAR,
+   };
+   for (unsigned i = 0; i < 3; i++)
+      if (state->address[i] >= ARRAY_SIZE(wrap)) {
+         say(why, why_size, "address mode %u is not one of MTLSamplerAddressMode's six",
+             state->address[i]);
+         return NULL;
+      }
+   if (state->min_filter > RWA_FILTER_LINEAR || state->mag_filter > RWA_FILTER_LINEAR ||
+       state->mip_filter > RWA_MIP_LINEAR) {
+      say(why, why_size, "a filter of %u, %u or %u that this panfrost slice does not bind",
+          state->min_filter, state->mag_filter, state->mip_filter);
+      return NULL;
+   }
+   if (state->max_anisotropy > 16 || !(state->lod_min <= state->lod_max)) {
+      say(why, why_size, "a maxAnisotropy of %u or a LOD clamp of [%g, %g] that Metal does not "
+                         "allow", state->max_anisotropy, (double)state->lod_min,
+          (double)state->lod_max);
+      return NULL;
+   }
+
+   struct rwa_sampler *sampler = calloc(1, sizeof(*sampler));
+   if (!sampler) {
+      say(why, why_size, "out of memory for a sampler");
+      return NULL;
+   }
+   sampler->device = device;
+   struct pipe_sampler_state st = {
+      .wrap_s = wrap[state->address[0]],
+      .wrap_t = wrap[state->address[1]],
+      .wrap_r = wrap[state->address[2]],
+      .min_img_filter = state->min_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+                                                               : PIPE_TEX_FILTER_NEAREST,
+      .mag_img_filter = state->mag_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+                                                               : PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = mip[state->mip_filter],
+      .min_lod = state->lod_min,
+      .max_lod = state->lod_max,
+      .max_anisotropy = state->max_anisotropy ? state->max_anisotropy : 1,
+      .unnormalized_coords = !state->normalized_coordinates,
+   };
+   sampler->cso = device->pipe->create_sampler_state(device->pipe, &st);
+   /* Gallium puts the comparison in the sampler, Metal in the instruction: the comparing state
+    * is the same object with compare_mode on, bound where the shader's shadow instructions sample
+    * (rwa_dispatch_buffers picks it). MTLCompareFunction: 0 Never, 1 Less, 2 Equal, 3 LessEqual,
+    * 4 Greater, 5 NotEqual, 6 GreaterEqual, 7 Always. */
+   static const unsigned compare[] = {
+      PIPE_FUNC_NEVER, PIPE_FUNC_LESS, PIPE_FUNC_EQUAL, PIPE_FUNC_LEQUAL, PIPE_FUNC_GREATER,
+      PIPE_FUNC_NOTEQUAL, PIPE_FUNC_GEQUAL, PIPE_FUNC_ALWAYS,
+   };
+   if (state->compare_function >= ARRAY_SIZE(compare)) {
+      say(why, why_size, "compare function %u is not one of MTLCompareFunction's eight",
+          state->compare_function);
+      goto fail;
+   }
+   st.compare_mode = PIPE_TEX_COMPARE_R_TO_TEXTURE;
+   st.compare_func = compare[state->compare_function];
+   sampler->cmp_cso = device->pipe->create_sampler_state(device->pipe, &st);
+   if (!sampler->cso || !sampler->cmp_cso) {
+      say(why, why_size, "the GPU driver would not make the sampler");
+      goto fail;
+   }
+   return sampler;
+
+fail:
+   if (sampler->cso)
+      device->pipe->delete_sampler_state(device->pipe, sampler->cso);
+   if (sampler->cmp_cso)
+      device->pipe->delete_sampler_state(device->pipe, sampler->cmp_cso);
+   free(sampler);
+   return NULL;
+}
+
+void
+rwa_sampler_destroy(struct rwa_sampler *sampler)
+{
+   if (!sampler)
+      return;
+   if (sampler->cso)
+      sampler->device->pipe->delete_sampler_state(sampler->device->pipe, sampler->cso);
+   if (sampler->cmp_cso)
+      sampler->device->pipe->delete_sampler_state(sampler->device->pipe, sampler->cmp_cso);
+   free(sampler);
+}
+
+int
+rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size, const char *entry,
+                   struct rwa_argbuf_layout *out, unsigned max, unsigned *count, char *why,
+                   size_t why_size)
+{
+   STUB("rwa_module_argbufs");
+   say(why, why_size, "argument buffers are not implemented on panfrost yet");
+   return -1;
+}
+
+int
+rwa_argbuf_encode_buffer(struct rwa_buffer *dest, size_t dest_offset, unsigned id,
+                         struct rwa_buffer *buffer, size_t offset, char *why, size_t why_size)
+{
+   STUB("rwa_argbuf_encode_buffer");
+   say(why, why_size, "argument buffers are not implemented on panfrost yet");
+   return -1;
+}
+
+int
+rwa_argbuf_encode_texture(struct rwa_buffer *dest, size_t dest_offset, unsigned id,
+                          struct rwa_texture *texture, char *why, size_t why_size)
+{
+   STUB("rwa_argbuf_encode_texture");
+   say(why, why_size, "argument buffers are not implemented on panfrost yet");
+   return -1;
+}
+
+int
+rwa_argbuf_encode_sampler(struct rwa_buffer *dest, size_t dest_offset, unsigned id,
+                          struct rwa_sampler *sampler, char *why, size_t why_size)
+{
+   STUB("rwa_argbuf_encode_sampler");
+   say(why, why_size, "argument buffers are not implemented on panfrost yet");
+   return -1;
+}
+
+unsigned
+rwa_argbuf_encoded_members(const struct rwa_buffer *dest, size_t dest_offset)
+{
+   STUB("rwa_argbuf_encoded_members");
+   return 0;
+}
+
+unsigned
+rwa_render_patch_vertices(const struct rwa_render *render)
+{
+   STUB("rwa_render_patch_vertices");
+   return 0;
+}
+
+/* Slices are layers (box z) for array and cube textures and depth for 3D ones (air_metal.c). */
+static unsigned
+layer_or_z(const struct rwa_texture *t, unsigned slice, unsigned z)
+{
+   return t->res->target == PIPE_TEXTURE_3D ? z : slice;
+}
+
+/* Texture to texture: resource_copy_region when the two formats have the same block size (a copy of
+ * bits, which is Metal's copy), a blit otherwise or for a multisample resolve. */
+int
+rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level,
+                 const unsigned src_origin[3], const unsigned size[3], struct rwa_texture *dst,
+                 unsigned dst_slice, unsigned dst_level, const unsigned dst_origin[3], char *why,
+                 size_t why_size)
+{
+   struct pipe_context *pipe = src->device->pipe;
+   enum pipe_format sf = src->res->format, df = dst->res->format;
+   struct pipe_box box;
+
+   if (src_level > src->res->last_level || dst_level > dst->res->last_level) {
+      say(why, why_size, "a copy from level %u of %u to level %u of %u", src_level,
+          src->res->last_level + 1, dst_level, dst->res->last_level + 1);
+      return -1;
+   }
+   u_box_3d(src_origin[0], src_origin[1], layer_or_z(src, src_slice, src_origin[2]),
+            size[0], size[1], MAX2(size[2], 1u), &box);
+   if (util_format_get_blocksize(sf) == util_format_get_blocksize(df) &&
+       MAX2(src->res->nr_samples, 1) == MAX2(dst->res->nr_samples, 1)) {
+      pipe->resource_copy_region(pipe, dst->res, dst_level, dst_origin[0], dst_origin[1],
+                                 layer_or_z(dst, dst_slice, dst_origin[2]), src->res,
+                                 src_level, &box);
+      return 0;
+   }
+   struct pipe_blit_info blit = { 0 };
+   blit.src.resource = src->res;
+   blit.src.format = sf;
+   blit.src.level = src_level;
+   blit.src.box = box;
+   blit.dst.resource = dst->res;
+   blit.dst.format = df;
+   blit.dst.level = dst_level;
+   u_box_3d(dst_origin[0], dst_origin[1], layer_or_z(dst, dst_slice, dst_origin[2]),
+            size[0], size[1], MAX2(size[2], 1u), &blit.dst.box);
+   blit.mask = PIPE_MASK_RGBA;
+   blit.filter = PIPE_TEX_FILTER_NEAREST;
+   pipe->blit(pipe, &blit);
+   return 0;
+}
+
+int
+rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *dst,
+                size_t dst_offset, size_t size, char *why, size_t why_size)
+{
+   if (src_offset + size > src->size || dst_offset + size > dst->size) {
+      say(why, why_size, "a copy of %zu bytes from offset %zu of %zu to offset %zu of %zu", size,
+          src_offset, src->size, dst_offset, dst->size);
+      return -1;
+   }
+   struct pipe_box box;
+   u_box_1d((int)src_offset, (int)size, &box);
+   src->device->pipe->resource_copy_region(src->device->pipe, dst->res, 0, (unsigned)dst_offset,
+                                           0, 0, src->res, 0, &box);
+   return 0;
+}
+
+int
+rwa_buffer_fill(struct rwa_buffer *dst, size_t offset, size_t size, uint8_t value, char *why,
+                size_t why_size)
+{
+   if (offset + size > dst->size) {
+      say(why, why_size, "a fill of %zu bytes at offset %zu of %zu", size, offset, dst->size);
+      return -1;
+   }
+   uint32_t word = value * 0x01010101u;
+   dst->device->pipe->clear_buffer(dst->device->pipe, dst->res, (unsigned)offset,
+                                   (unsigned)size, &word, 1);
+   return 0;
+}
+
+/* Buffer to texture and back, through the processor: Gallium copies with texture_subdata (write)
+ * and texture_map (read), whatever row pitch the buffer has. */
+int
+rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_per_row,
+                        size_t bytes_per_image, struct rwa_texture *texture, unsigned slice,
+                        unsigned level, const unsigned origin[3], const unsigned size[3],
+                        int to_texture, char *why, size_t why_size)
+{
+   struct pipe_context *pipe = buffer->device->pipe;
+   struct pipe_box box;
+   unsigned depth = MAX2(size[2], 1u);
+
+   u_box_3d(origin[0], origin[1], layer_or_z(texture, slice, origin[2]), size[0], size[1], depth,
+            &box);
+   if (!buffer->map || offset + bytes_per_image * (depth - 1) + bytes_per_row * size[1] >
+                       buffer->size + bytes_per_row) {
+      say(why, why_size, "a buffer copy past the buffer's %zu bytes", buffer->size);
+      return -1;
+   }
+   if (to_texture) {
+      pipe->texture_subdata(pipe, texture->res, level, PIPE_MAP_WRITE, &box,
+                            (const char *)buffer->map + offset, (unsigned)bytes_per_row,
+                            (uintptr_t)bytes_per_image);
+      return 0;
+   }
+   struct pipe_transfer *xfer = NULL;
+   const uint8_t *from = pipe->texture_map(pipe, texture->res, level, PIPE_MAP_READ, &box, &xfer);
+   if (!from) {
+      say(why, why_size, "the texture could not be read");
+      return -1;
+   }
+   unsigned row = util_format_get_stride(texture->res->format, size[0]);
+   unsigned rows = util_format_get_nblocksy(texture->res->format, size[1]);
+   for (unsigned z = 0; z < depth; z++)
+      for (unsigned y = 0; y < rows; y++)
+         memcpy((uint8_t *)buffer->map + offset + z * bytes_per_image + y * bytes_per_row,
+                from + z * xfer->layer_stride + y * xfer->stride, MIN2(row, bytes_per_row));
+   pipe->texture_unmap(pipe, xfer);
+   return 0;
+}
+
+/* Every level from the one above, halved with linear filtering (util_gen_mipmap, as air_metal.c). */
+int
+rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_size)
+{
+   struct pipe_resource *res = texture->res;
+
+   if (res->last_level == 0)
+      return 0;
+   if (!util_gen_mipmap(texture->device->pipe, res, res->format, 0, res->last_level, 0,
+                        res->target == PIPE_TEXTURE_3D ? 0 : util_max_layer(res, 0),
+                        PIPE_TEX_FILTER_LINEAR)) {
+      say(why, why_size, "the mipmaps of a %ux%u texture could not be made", res->width0,
+          res->height0);
+      return -1;
+   }
+   return 0;
+}
+
+/* ---- render: the states, the pipeline, the passes and the draws --------------------------- */
+
+/* A driver that shares the context with another thread gives rwa_set_pipe_lock its enter and leave;
+ * every draw and pass takes them around its Gallium calls. Nothing is taken when they are not set. */
+static void (*pipe_enter)(void);
+static void (*pipe_leave)(void);
+static void surface_init(struct pipe_surface *s, struct rwa_texture *t, unsigned level,
+                         unsigned layer);
+static void clear_attachments(struct rwa_device *device, struct pipe_surface *cs, unsigned count,
+                              unsigned clear_mask, const float (*clear_colors)[4],
+                              const float *clear_color, struct pipe_surface *zs,
+                              const float *clear_depth, const unsigned *clear_stencil);
+/* rwa_draw_wait: whether a draw waits for the GPU before it returns (the default) */
+static bool draws_wait = true;
+
+int
+rwa_clear_pass(struct rwa_texture *const *color, unsigned color_count, unsigned clear_mask,
+               const float (*clear_colors)[4], struct rwa_texture *depth, const float *clear_depth,
+               const unsigned *clear_stencil, char *why, size_t why_size)
+{
+   static const unsigned zero[16];
+   return rwa_clear_pass_levels(color, zero, zero, color_count, clear_mask, clear_colors, depth,
+                                clear_depth, clear_stencil, why, why_size);
+}
+
+int
+rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_level,
+                      const unsigned *color_layer, unsigned color_count, unsigned clear_mask,
+                      const float (*clear_colors)[4], struct rwa_texture *depth,
+                      const float *clear_depth, const unsigned *clear_stencil, char *why,
+                      size_t why_size)
+{
+   struct rwa_device *device = NULL;
+   struct pipe_surface cs[8] = { 0 }, zs = { 0 };
+   if (color_count > 8) {
+      say(why, why_size, "a pass with %u colour attachments, and Metal allows eight", color_count);
+      return -1;
+   }
+   for (unsigned i = 0; i < color_count; i++)
+      if (color[i]) {
+         device = color[i]->device;
+         break;
+      }
+   if (!device && depth)
+      device = depth->device;
+   if (!device) {
+      say(why, why_size, "a pass with no attachment");
+      return -1;
+   }
+   for (unsigned i = 0; i < color_count; i++)
+      if (color[i])
+         surface_init(&cs[i], color[i], color_level ? color_level[i] : 0,
+                      color_layer ? color_layer[i] : 0);
+   if (depth)
+      surface_init(&zs, depth, 0, 0);
+   if (pipe_enter)
+      pipe_enter();
+   clear_attachments(device, cs, color_count, clear_mask, clear_colors, NULL,
+                     depth ? &zs : NULL, clear_depth, clear_stencil);
+   if (pipe_leave)
+      pipe_leave();
+   return 0;
+}
+
+/* MTLPrimitiveType (0 Point .. 4 TriangleStrip) as mesa_prim */
+static bool
+mesa_prim_from_metal(unsigned p, enum mesa_prim *out, char *why, size_t why_size)
+{
+   switch (p) {
+   case 0: *out = MESA_PRIM_POINTS; return true;
+   case 1: *out = MESA_PRIM_LINES; return true;
+   case 2: *out = MESA_PRIM_LINE_STRIP; return true;
+   case 3: *out = MESA_PRIM_TRIANGLES; return true;
+   case 4: *out = MESA_PRIM_TRIANGLE_STRIP; return true;
+   default:
+      say(why, why_size, "primitive type %u is not one of MTLPrimitiveType's five", p);
+      return false;
+   }
+}
+
+/* MTLIndexType (UInt16 = 0, UInt32 = 1) as the index size in bytes */
+static bool
+index_size_from_metal(unsigned type, unsigned *out, char *why, size_t why_size)
+{
+   if (type > 1) {
+      say(why, why_size, "index type %u is neither MTLIndexTypeUInt16 (0) nor UInt32 (1)", type);
+      return false;
+   }
+   *out = type ? 4 : 2;
+   return true;
+}
+
+/* the viewport: MTLViewport's x, y, width, height (the draw's `viewport`, else the whole
+ * attachment) and its znear and zfar (`depth_range`, else 0 and 1), as air_metal.c sets them */
+static void
+viewport_for(const struct rwa_draw *draw, unsigned w, unsigned h, struct pipe_viewport_state *vp)
+{
+   float vx = 0, vy = 0, vw = w, vh = h, zn = 0, zf = 1;
+   if (draw->viewport) {
+      vx = draw->viewport[0];
+      vy = draw->viewport[1];
+      vw = draw->viewport[2];
+      vh = draw->viewport[3];
+   }
+   if (draw->depth_range) {
+      zn = draw->depth_range[0];
+      zf = draw->depth_range[1];
+   }
+   vp->scale[0] = vw / 2.0f;
+   vp->scale[1] = -(vh / 2.0f);
+   vp->scale[2] = zf - zn;
+   vp->translate[0] = vx + vw / 2.0f;
+   vp->translate[1] = vy + vh / 2.0f;
+   vp->translate[2] = zn;
+}
+
+/* the number of buffer, texture and sampler slots a stage's resources use: one past the highest */
+static void
+count_bindings(const struct air_shader_info *info, unsigned *buffers, unsigned *textures,
+               unsigned *samplers)
+{
+   *buffers = *textures = *samplers = 0;
+   for (unsigned i = 0; i < info->num_resources; i++) {
+      const struct air_resource *r = &info->resources[i];
+      if (r->unused)
+         continue;
+      if (r->kind == AIR_RESOURCE_DEVICE_BUFFER || r->kind == AIR_RESOURCE_CONSTANT_BUFFER)
+         *buffers = MAX2(*buffers, r->index + 1);
+      else if (r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE)
+         *textures = MAX2(*textures, r->index + 1);
+      else if (r->kind == AIR_RESOURCE_SAMPLER)
+         *samplers = MAX2(*samplers, r->index + 1);
+   }
+}
+
+struct rwa_depth_stencil {
+   struct rwa_device *device;
+   void *cso;                 /* the depth/stencil/alpha state, made once */
+};
+
+static bool compare_from_metal(unsigned f, unsigned *out, const char *what, char *why,
+                               size_t why_size);
+static bool stencil_face_from_metal(const struct rwa_stencil_face *in, struct pipe_stencil_state *out,
+                                    const char *what, char *why, size_t why_size);
+
+struct rwa_depth_stencil *
+rwa_depth_stencil_create(struct rwa_device *device, const struct rwa_depth_stencil_state *state,
+                         char *why, size_t why_size)
+{
+   if (!state) {
+      say(why, why_size, "a depth/stencil state with no descriptor");
+      return NULL;
+   }
+   struct pipe_depth_stencil_alpha_state dsa = { 0 };
+   unsigned func;
+   if (!compare_from_metal(state->depth_compare_function, &func, "the depth compare function",
+                           why, why_size))
+      return NULL;
+   dsa.depth_enabled = 1;
+   dsa.depth_func = func;
+   dsa.depth_writemask = state->depth_write_enabled != 0;
+   if (!stencil_face_from_metal(&state->front, &dsa.stencil[0], "front", why, why_size) ||
+       !stencil_face_from_metal(&state->back, &dsa.stencil[1], "back", why, why_size))
+      return NULL;
+   struct rwa_depth_stencil *ds = calloc(1, sizeof(*ds));
+   if (!ds) {
+      say(why, why_size, "out of memory for a depth/stencil state");
+      return NULL;
+   }
+   ds->device = device;
+   ds->cso = device->pipe->create_depth_stencil_alpha_state(device->pipe, &dsa);
+   if (!ds->cso) {
+      say(why, why_size, "the GPU driver would not make the depth/stencil state");
+      free(ds);
+      return NULL;
+   }
+   return ds;
+}
+
+void
+rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
+{
+   if (!state)
+      return;
+   if (state->cso)
+      state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso);
+   free(state);
+}
+
+/* ---- render: the state mappers and the stages ------------------------------------------------ */
+
+/* MTLVertexFormat as the vertex fetch reads it: Metal's number, the Gallium format it fetches
+ * with, the base type the shader must read it as, and its size in bytes. The rows are
+ * air_metal.c's rwa_vertex_formats. */
+struct rwa_vertex_format {
+   unsigned mtl;
+   const char *name;
+   enum pipe_format pipe;
+   enum air_attribute_base_type delivers;
+   unsigned size;
+};
+
+static const struct rwa_vertex_format rwa_vertex_formats[] = {
+   {  1, "MTLVertexFormatUChar2", PIPE_FORMAT_R8G8_UINT, AIR_ATTRIB_UINT, 2 },
+   {  2, "MTLVertexFormatUChar3", PIPE_FORMAT_R8G8B8_UINT, AIR_ATTRIB_UINT, 3 },
+   {  3, "MTLVertexFormatUChar4", PIPE_FORMAT_R8G8B8A8_UINT, AIR_ATTRIB_UINT, 4 },
+   {  4, "MTLVertexFormatChar2", PIPE_FORMAT_R8G8_SINT, AIR_ATTRIB_INT, 2 },
+   {  5, "MTLVertexFormatChar3", PIPE_FORMAT_R8G8B8_SINT, AIR_ATTRIB_INT, 3 },
+   {  6, "MTLVertexFormatChar4", PIPE_FORMAT_R8G8B8A8_SINT, AIR_ATTRIB_INT, 4 },
+   {  7, "MTLVertexFormatUChar2Normalized", PIPE_FORMAT_R8G8_UNORM, AIR_ATTRIB_FLOAT, 2 },
+   {  8, "MTLVertexFormatUChar3Normalized", PIPE_FORMAT_R8G8B8_UNORM, AIR_ATTRIB_FLOAT, 3 },
+   {  9, "MTLVertexFormatUChar4Normalized", PIPE_FORMAT_R8G8B8A8_UNORM, AIR_ATTRIB_FLOAT, 4 },
+   { 10, "MTLVertexFormatChar2Normalized", PIPE_FORMAT_R8G8_SNORM, AIR_ATTRIB_FLOAT, 2 },
+   { 11, "MTLVertexFormatChar3Normalized", PIPE_FORMAT_R8G8B8_SNORM, AIR_ATTRIB_FLOAT, 3 },
+   { 12, "MTLVertexFormatChar4Normalized", PIPE_FORMAT_R8G8B8A8_SNORM, AIR_ATTRIB_FLOAT, 4 },
+   { 13, "MTLVertexFormatUShort2", PIPE_FORMAT_R16G16_UINT, AIR_ATTRIB_UINT, 4 },
+   { 14, "MTLVertexFormatUShort3", PIPE_FORMAT_R16G16B16_UINT, AIR_ATTRIB_UINT, 6 },
+   { 15, "MTLVertexFormatUShort4", PIPE_FORMAT_R16G16B16A16_UINT, AIR_ATTRIB_UINT, 8 },
+   { 16, "MTLVertexFormatShort2", PIPE_FORMAT_R16G16_SINT, AIR_ATTRIB_INT, 4 },
+   { 17, "MTLVertexFormatShort3", PIPE_FORMAT_R16G16B16_SINT, AIR_ATTRIB_INT, 6 },
+   { 18, "MTLVertexFormatShort4", PIPE_FORMAT_R16G16B16A16_SINT, AIR_ATTRIB_INT, 8 },
+   { 19, "MTLVertexFormatUShort2Normalized", PIPE_FORMAT_R16G16_UNORM, AIR_ATTRIB_FLOAT, 4 },
+   { 20, "MTLVertexFormatUShort3Normalized", PIPE_FORMAT_R16G16B16_UNORM, AIR_ATTRIB_FLOAT, 6 },
+   { 21, "MTLVertexFormatUShort4Normalized", PIPE_FORMAT_R16G16B16A16_UNORM, AIR_ATTRIB_FLOAT, 8 },
+   { 22, "MTLVertexFormatShort2Normalized", PIPE_FORMAT_R16G16_SNORM, AIR_ATTRIB_FLOAT, 4 },
+   { 23, "MTLVertexFormatShort3Normalized", PIPE_FORMAT_R16G16B16_SNORM, AIR_ATTRIB_FLOAT, 6 },
+   { 24, "MTLVertexFormatShort4Normalized", PIPE_FORMAT_R16G16B16A16_SNORM, AIR_ATTRIB_FLOAT, 8 },
+   { 25, "MTLVertexFormatHalf2", PIPE_FORMAT_R16G16_FLOAT, AIR_ATTRIB_FLOAT, 4 },
+   { 26, "MTLVertexFormatHalf3", PIPE_FORMAT_R16G16B16_FLOAT, AIR_ATTRIB_FLOAT, 6 },
+   { 27, "MTLVertexFormatHalf4", PIPE_FORMAT_R16G16B16A16_FLOAT, AIR_ATTRIB_FLOAT, 8 },
+   { 28, "MTLVertexFormatFloat", PIPE_FORMAT_R32_FLOAT, AIR_ATTRIB_FLOAT, 4 },
+   { 29, "MTLVertexFormatFloat2", PIPE_FORMAT_R32G32_FLOAT, AIR_ATTRIB_FLOAT, 8 },
+   { 30, "MTLVertexFormatFloat3", PIPE_FORMAT_R32G32B32_FLOAT, AIR_ATTRIB_FLOAT, 12 },
+   { 31, "MTLVertexFormatFloat4", PIPE_FORMAT_R32G32B32A32_FLOAT, AIR_ATTRIB_FLOAT, 16 },
+   { 32, "MTLVertexFormatInt", PIPE_FORMAT_R32_SINT, AIR_ATTRIB_INT, 4 },
+   { 33, "MTLVertexFormatInt2", PIPE_FORMAT_R32G32_SINT, AIR_ATTRIB_INT, 8 },
+   { 34, "MTLVertexFormatInt3", PIPE_FORMAT_R32G32B32_SINT, AIR_ATTRIB_INT, 12 },
+   { 35, "MTLVertexFormatInt4", PIPE_FORMAT_R32G32B32A32_SINT, AIR_ATTRIB_INT, 16 },
+   { 36, "MTLVertexFormatUInt", PIPE_FORMAT_R32_UINT, AIR_ATTRIB_UINT, 4 },
+   { 37, "MTLVertexFormatUInt2", PIPE_FORMAT_R32G32_UINT, AIR_ATTRIB_UINT, 8 },
+   { 38, "MTLVertexFormatUInt3", PIPE_FORMAT_R32G32B32_UINT, AIR_ATTRIB_UINT, 12 },
+   { 39, "MTLVertexFormatUInt4", PIPE_FORMAT_R32G32B32A32_UINT, AIR_ATTRIB_UINT, 16 },
+   { 42, "MTLVertexFormatUChar4Normalized_BGRA", PIPE_FORMAT_B8G8R8A8_UNORM, AIR_ATTRIB_FLOAT, 4 },
+   { 45, "MTLVertexFormatUChar", PIPE_FORMAT_R8_UINT, AIR_ATTRIB_UINT, 1 },
+   { 46, "MTLVertexFormatChar", PIPE_FORMAT_R8_SINT, AIR_ATTRIB_INT, 1 },
+   { 47, "MTLVertexFormatUCharNormalized", PIPE_FORMAT_R8_UNORM, AIR_ATTRIB_FLOAT, 1 },
+   { 48, "MTLVertexFormatCharNormalized", PIPE_FORMAT_R8_SNORM, AIR_ATTRIB_FLOAT, 1 },
+   { 49, "MTLVertexFormatUShort", PIPE_FORMAT_R16_UINT, AIR_ATTRIB_UINT, 2 },
+   { 50, "MTLVertexFormatShort", PIPE_FORMAT_R16_SINT, AIR_ATTRIB_INT, 2 },
+   { 51, "MTLVertexFormatUShortNormalized", PIPE_FORMAT_R16_UNORM, AIR_ATTRIB_FLOAT, 2 },
+   { 52, "MTLVertexFormatShortNormalized", PIPE_FORMAT_R16_SNORM, AIR_ATTRIB_FLOAT, 2 },
+   { 53, "MTLVertexFormatHalf", PIPE_FORMAT_R16_FLOAT, AIR_ATTRIB_FLOAT, 2 },
+};
+
+static const struct rwa_vertex_format *
+vertex_format(unsigned mtl)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(rwa_vertex_formats); i++)
+      if (rwa_vertex_formats[i].mtl == mtl)
+         return &rwa_vertex_formats[i];
+   return NULL;
+}
+
+/* MTLCompareFunction (0 Never .. 7 Always) as PIPE_FUNC_x */
+static bool
+compare_from_metal(unsigned f, unsigned *out, const char *what, char *why, size_t why_size)
+{
+   static const unsigned funcs[] = {
+      PIPE_FUNC_NEVER, PIPE_FUNC_LESS, PIPE_FUNC_EQUAL, PIPE_FUNC_LEQUAL,
+      PIPE_FUNC_GREATER, PIPE_FUNC_NOTEQUAL, PIPE_FUNC_GEQUAL, PIPE_FUNC_ALWAYS,
+   };
+   if (f >= ARRAY_SIZE(funcs)) {
+      say(why, why_size, "%s is %u, which is not one of MTLCompareFunction's eight", what, f);
+      return false;
+   }
+   *out = funcs[f];
+   return true;
+}
+
+/* MTLStencilOperation (0 Keep .. 7 DecrementWrap) as PIPE_STENCIL_OP_x: not the identity, as
+ * air_metal.c's stencil_op_from_metal says (Invert is 5 here and PIPE's 7) */
+static bool
+stencil_op_from_metal(unsigned op, unsigned *out, const char *what, char *why, size_t why_size)
+{
+   static const unsigned ops[] = {
+      PIPE_STENCIL_OP_KEEP, PIPE_STENCIL_OP_ZERO, PIPE_STENCIL_OP_REPLACE,
+      PIPE_STENCIL_OP_INCR, PIPE_STENCIL_OP_DECR, PIPE_STENCIL_OP_INVERT,
+      PIPE_STENCIL_OP_INCR_WRAP, PIPE_STENCIL_OP_DECR_WRAP,
+   };
+   if (op >= ARRAY_SIZE(ops)) {
+      say(why, why_size, "%s is %u, which is not one of MTLStencilOperation's eight", what, op);
+      return false;
+   }
+   *out = ops[op];
+   return true;
+}
+
+static bool
+stencil_face_from_metal(const struct rwa_stencil_face *in, struct pipe_stencil_state *out,
+                        const char *what, char *why, size_t why_size)
+{
+   char name[64];
+   unsigned func, fail, zfail, pass;
+   snprintf(name, sizeof(name), "the %s face's compare function", what);
+   if (!compare_from_metal(in->compare_function, &func, name, why, why_size))
+      return false;
+   snprintf(name, sizeof(name), "the %s face's stencil fail operation", what);
+   if (!stencil_op_from_metal(in->stencil_fail_operation, &fail, name, why, why_size))
+      return false;
+   snprintf(name, sizeof(name), "the %s face's depth fail operation", what);
+   if (!stencil_op_from_metal(in->depth_fail_operation, &zfail, name, why, why_size))
+      return false;
+   snprintf(name, sizeof(name), "the %s face's pass operation", what);
+   if (!stencil_op_from_metal(in->depth_stencil_pass_operation, &pass, name, why, why_size))
+      return false;
+   out->enabled = !(func == PIPE_FUNC_ALWAYS && fail == PIPE_STENCIL_OP_KEEP &&
+                    zfail == PIPE_STENCIL_OP_KEEP && pass == PIPE_STENCIL_OP_KEEP);
+   out->func = func;
+   out->fail_op = fail;
+   out->zfail_op = zfail;
+   out->zpass_op = pass;
+   out->valuemask = in->read_mask & 0xff;
+   out->writemask = in->write_mask & 0xff;
+   return true;
+}
+
+/* MTLBlendFactor (0 Zero .. 10 SourceAlphaSaturated, 11..14 the blend colour, 15..18 the second
+ * source) as PIPE_BLENDFACTOR_x. The blend colour and the second source need state panfrost is
+ * not given by this contract, so they are refused by name; so is any colour factor in the alpha
+ * channel, which Metal does not allow either. */
+static bool
+blend_factor_from_metal(unsigned f, bool alpha, unsigned *out, const char *what, char *why,
+                        size_t why_size)
+{
+   static const unsigned factors[] = {
+      PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_ONE,
+      PIPE_BLENDFACTOR_SRC_COLOR, PIPE_BLENDFACTOR_INV_SRC_COLOR,
+      PIPE_BLENDFACTOR_SRC_ALPHA, PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+      PIPE_BLENDFACTOR_DST_COLOR, PIPE_BLENDFACTOR_INV_DST_COLOR,
+      PIPE_BLENDFACTOR_DST_ALPHA, PIPE_BLENDFACTOR_INV_DST_ALPHA,
+   };
+   if (f == 10) {
+      say(why, why_size, "%s is MTLBlendFactorSourceAlphaSaturated, which panfrost's blend does "
+                         "not take yet", what);
+      return false;
+   }
+   if (f >= 11) {
+      say(why, why_size, "%s is blend factor %u, which needs a blend colour or a second source "
+                         "this slice does not bind", what, f);
+      return false;
+   }
+   if (alpha && (f == 2 || f == 3 || f == 6 || f == 7)) {
+      say(why, why_size, "%s is a colour factor in the alpha channel, which Metal does not allow",
+          what);
+      return false;
+   }
+   *out = factors[f];
+   return true;
+}
+
+static uint32_t
+shadow_mask_of(nir_shader *nir)
+{
+   uint32_t mask = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->is_shadow && tex->sampler_index < PIPE_MAX_SAMPLERS)
+               mask |= 1u << tex->sampler_index;
+         }
+      }
+   }
+   return mask;
+}
+
+static bool
+fragment_writes_depth(nir_shader *fs)
+{
+   nir_foreach_variable_with_modes(v, fs, nir_var_shader_out) {
+      if (v->data.location == FRAG_RESULT_DEPTH || v->data.location == FRAG_RESULT_STENCIL)
+         return true;
+   }
+   return false;
+}
+
+/* Push a stage's hardware-section varyings (location below VARYING_SLOT_VAR0: position, point size,
+ * layer, clip/cull ...) to driver_locations at or above `first`, so they never share an index with a
+ * generic varying. panfrost's varying layout is one array indexed by driver_location across BOTH
+ * sections (pan_build_varying_layout places a hardware slot at slots[driver_location]); the generic
+ * varyings must stay 0-based and contiguous (the fragment reads generic slot i as descriptor i and the
+ * vertex writes the generic buffer by the same packing), so the hardware slots take the indices after
+ * them. position sharing generic index 0 overwrote the position slot and the draw rasterised nothing
+ * once a fragment read a varying, or, numbered the other way, the value never reached it
+ * (metal_render_api_test kM). */
+static void
+relocate_hw_varyings(nir_shader *s, nir_variable_mode mode, unsigned first)
+{
+   unsigned next = first;
+   nir_foreach_variable_with_modes(v, s, mode) {
+      if (v->data.location < VARYING_SLOT_VAR0)
+         v->data.driver_location = next++;
+   }
+}
+
+static bool
+link_varyings(nir_shader *vs, nir_shader *fs, char *why, size_t why_size)
+{
+   /* Generic varyings (VAR0 and up) are numbered 0, 1, 2 ... contiguously, a matched pair taking the
+    * same index on both stages so the fragment's descriptor i points at the vertex's generic offset i.
+    * The hardware-section varyings (position, point size, frag_coord) are moved above this range
+    * afterwards, because air2nir / sysval lowering had handed one of them driver_location 0 -- the index
+    * a generic varying needs. */
+   unsigned next = 0;
+   nir_foreach_variable_with_modes(f, fs, nir_var_shader_in) {
+      if (f->data.location < VARYING_SLOT_VAR0)
+         continue;
+      nir_variable *match = NULL;
+      nir_foreach_variable_with_modes(o, vs, nir_var_shader_out) {
+         if (o->data.location == f->data.location) {
+            match = o;
+            break;
+         }
+      }
+      if (!match) {
+         say(why, why_size, "the fragment function reads varying %u, which the vertex function "
+                            "does not write", f->data.location - VARYING_SLOT_VAR0);
+         return false;
+      }
+      f->data.driver_location = next;
+      match->data.driver_location = next;
+      next++;
+   }
+   nir_foreach_variable_with_modes(o, vs, nir_var_shader_out) {
+      if (o->data.location < VARYING_SLOT_VAR0)
+         continue;
+      bool read = false;
+      nir_foreach_variable_with_modes(f, fs, nir_var_shader_in)
+         read |= f->data.location == o->data.location;
+      if (!read)
+         o->data.driver_location = next++;
+   }
+   /* the generic varyings now hold [0, next); the hardware slots follow, on each stage */
+   relocate_hw_varyings(vs, nir_var_shader_out, next);
+   relocate_hw_varyings(fs, nir_var_shader_in, next);
+   fs->num_inputs = next;
+   vs->num_outputs = MAX2(vs->num_outputs, next);
+   return true;
+}
+
+/* One stage's resources as the draw binds them: the buffers, the constant buffers, the views,
+ * the images and the samplers, at the indices the function declares. */
+struct stage_bind {
+   struct pipe_resource *realigned[PIPE_MAX_CONSTANT_BUFFERS]; /* UBO copies made for a Metal offset off the GPU's alignment */
+   struct pipe_shader_buffer sb[PIPE_MAX_SHADER_BUFFERS];
+   unsigned num_sb, writable;
+   struct pipe_constant_buffer cb[PIPE_MAX_CONSTANT_BUFFERS];
+   unsigned num_cb;
+   struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   unsigned num_views;
+   struct pipe_image_view images[PIPE_MAX_SHADER_IMAGES];
+   unsigned num_images;
+   void *samplers[PIPE_MAX_SAMPLERS];
+   unsigned num_samplers;
+};
+
+/* A graphics function's resources that this slice does not bind are refused at create, not at draw:
+ * the constant table, threadgroup memory, argument buffers, and constexpr samplers. */
+static bool
+refuse_graphics_resources(const struct air_shader_info *info, const char *name, char *why,
+                          size_t why_size)
+{
+   if (info->num_argbuf_sets) {
+      say(why, why_size, "%s takes an argument buffer, which the panfrost graphics slice does not "
+                         "bind yet", name);
+      return false;
+   }
+   for (unsigned i = 0; i < info->num_resources; i++) {
+      const struct air_resource *r = &info->resources[i];
+      if (r->unused)
+         continue;
+      if (r->kind == AIR_RESOURCE_THREADGROUP_BUFFER) {
+         say(why, why_size, "%s takes threadgroup memory, which only a kernel has", name);
+         return false;
+      }
+   }
+   return true;
+}
+
+static int
+bind_render_stage(struct rwa_device *device, const struct air_shader_info *info,
+                  const struct rwa_bindings *b, uint32_t shadows, void *const *inline_cso,
+                  struct pipe_resource *cdata,
+                  const struct rwa_buffer_bind *table, unsigned table_count,
+                  struct stage_bind *out,
+                  const char *name, char *why, size_t why_size)
+{
+   struct pipe_context *pipe = device->pipe;
+   memset(out, 0, sizeof(*out));
+   if (cdata) {
+      out->cb[AIR_CONSTANT_DATA_UBO] = (struct pipe_constant_buffer){ .buffer = cdata,
+                                                                      .buffer_size = info->constant_data_size };
+      out->num_cb = MAX2(out->num_cb, AIR_CONSTANT_DATA_UBO + 1);
+   }
+   if (b->buffer_count && !b->buffers) {
+      say(why, why_size, "%s was given buffers without a table", name);
+      return -1;
+   }
+   for (unsigned i = 0; i < info->num_resources; i++) {
+      const struct air_resource *r = &info->resources[i];
+      if (r->unused)
+         continue;
+      if (r->kind == AIR_RESOURCE_DEVICE_BUFFER || r->kind == AIR_RESOURCE_CONSTANT_BUFFER) {
+         struct rwa_buffer *buf = r->index < b->buffer_count ? b->buffers[r->index] : NULL;
+         if (!buf) {
+            say(why, why_size, "%s needs a buffer at index %u, and nothing is bound there", name,
+                r->index);
+            return -1;
+         }
+         /* Metal's offset: the table names this index's buffer and offset (the compute path reads it the
+          * same way). The buffer and the table must agree on which buffer this is. */
+         size_t off = 0;
+         if (table && r->index < table_count && table[r->index].buffer) {
+            if (table[r->index].buffer != buf) {
+               say(why, why_size, "%s: the buffer table and the bindings disagree about index %u", name, r->index);
+               return -1;
+            }
+            off = table[r->index].offset;
+         }
+         if (off > buf->size) {
+            say(why, why_size, "%s reads index %u at offset %zu, past its %zu bytes", name, r->index, off, buf->size);
+            return -1;
+         }
+         size_t remaining = buf->size - off;
+         if (r->kind == AIR_RESOURCE_DEVICE_BUFFER) {
+            if (r->index >= PIPE_MAX_SHADER_BUFFERS) {
+               say(why, why_size, "%s writes buffer %u, past the shader buffers Gallium has",
+                   name, r->index);
+               return -1;
+            }
+            if (off % device->ssbo_offset_align) {
+               say(why, why_size, "%s writes index %u at offset %zu, which is not a multiple of %u",
+                   name, r->index, off, device->ssbo_offset_align);
+               return -1;
+            }
+            out->sb[r->index] = (struct pipe_shader_buffer){ .buffer = buf->res, .buffer_offset = (unsigned)off,
+                                                             .buffer_size = (unsigned)remaining };
+            out->num_sb = MAX2(out->num_sb, r->index + 1);
+            if (r->write)
+               out->writable |= 1u << r->index;
+         } else {
+            if (r->index >= PIPE_MAX_CONSTANT_BUFFERS) {
+               say(why, why_size, "%s binds constant buffer %u, past the slots Gallium has",
+                   name, r->index);
+               return -1;
+            }
+            if (off % device->ubo_offset_align) {
+               /* the GPU wants 16-byte offsets for a UBO, and CoreAnimation's are not all of them: the
+                * tail from the offset is copied (on the GPU, in order) into a buffer that starts at 0.
+                * A constant buffer is never written, so the copy is the same data. */
+               struct pipe_resource *t = pipe_buffer_create(device->screen, PIPE_BIND_CONSTANT_BUFFER,
+                                                            PIPE_USAGE_DEFAULT, (unsigned)remaining);
+               if (!t) {
+                  say(why, why_size, "%s: no buffer for the %zu bytes at offset %zu of index %u",
+                      name, remaining, off, r->index);
+                  return -1;
+               }
+               struct pipe_box box = { .x = (int)off, .y = 0, .z = 0, .width = (int)remaining, .height = 1, .depth = 1 };
+               pipe->resource_copy_region(pipe, t, 0, 0, 0, 0, buf->res, 0, &box);
+               out->realigned[r->index] = t;
+               out->cb[r->index] = (struct pipe_constant_buffer){ .buffer = t, .buffer_size = (unsigned)remaining };
+            } else {
+               out->cb[r->index] = (struct pipe_constant_buffer){ .buffer = buf->res, .buffer_offset = (unsigned)off,
+                                                                  .buffer_size = (unsigned)remaining };
+            }
+            out->num_cb = MAX2(out->num_cb, r->index + 1);
+         }
+         continue;
+      }
+      if (r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE) {
+         unsigned src = r->alias ? r->alias_of : r->index;
+         struct rwa_texture *t = src < b->texture_count ? b->textures[src] : NULL;
+         if (!t) {
+            say(why, why_size, "%s reads texture %u, and nothing is bound there", name, src);
+            return -1;
+         }
+         if (r->kind == AIR_RESOURCE_TEXTURE) {
+            if (r->index >= PIPE_MAX_SHADER_SAMPLER_VIEWS) {
+               say(why, why_size, "%s samples texture slot %u, past the views Gallium has", name,
+                   r->index);
+               return -1;
+            }
+            if (!t->view) {
+               struct pipe_sampler_view tmpl = { 0 };
+               u_sampler_view_default_template(&tmpl, t->res, t->fmt->pipe);
+               t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
+               if (!t->view) {
+                  say(why, why_size, "%s would not make a sampler view of texture %u", name, src);
+                  return -1;
+               }
+            }
+            out->views[r->index] = t->view;
+            out->num_views = MAX2(out->num_views, r->index + 1);
+         } else {
+            if (r->index >= PIPE_MAX_SHADER_IMAGES) {
+               say(why, why_size, "%s writes image slot %u, past the images Gallium has", name,
+                   r->index);
+               return -1;
+            }
+            unsigned access = (r->read ? PIPE_IMAGE_ACCESS_READ : 0) |
+                              (r->write ? PIPE_IMAGE_ACCESS_WRITE : 0);
+            out->images[r->index] = (struct pipe_image_view){
+               .resource = t->res,
+               .format = t->fmt->pipe,
+               .access = access,
+               .shader_access = access,
+               .u.tex.level = 0,
+               .u.tex.first_layer = 0,
+               .u.tex.last_layer = util_max_layer(t->res, 0),
+            };
+            out->num_images = MAX2(out->num_images, r->index + 1);
+         }
+         continue;
+      }
+      if (r->kind == AIR_RESOURCE_SAMPLER && r->inline_sampler) {
+         /* the shader's own constexpr sampler: its state object was made at pipeline create */
+         if (r->index >= PIPE_MAX_SAMPLERS || !inline_cso[r->index]) {
+            say(why, why_size, "%s has constexpr sampler %u with no state", name, r->index);
+            return -1;
+         }
+         out->samplers[r->index] = inline_cso[r->index];
+         out->num_samplers = MAX2(out->num_samplers, r->index + 1);
+         continue;
+      }
+      if (r->kind == AIR_RESOURCE_SAMPLER) {
+         unsigned src = r->alias ? r->alias_of : r->index;
+         struct rwa_sampler *sm = src < b->sampler_count ? b->samplers[src] : NULL;
+         if (!sm || r->index >= PIPE_MAX_SAMPLERS) {
+            say(why, why_size, "%s samples sampler %u, and nothing is bound there", name, src);
+            return -1;
+         }
+         out->samplers[r->index] = (shadows & (1u << r->index)) ? sm->cmp_cso : sm->cso;
+         out->num_samplers = MAX2(out->num_samplers, r->index + 1);
+      }
+   }
+   return 0;
+}
+
+static void
+apply_stage(struct pipe_context *pipe, mesa_shader_stage stage, struct stage_bind *st)
+{
+   if (st->num_sb)
+      pipe->set_shader_buffers(pipe, stage, 0, st->num_sb, st->sb, st->writable);
+   for (unsigned i = 0; i < st->num_cb; i++)
+      pipe->set_constant_buffer(pipe, stage, i, st->cb[i].buffer || st->cb[i].user_buffer ? &st->cb[i] : NULL);
+   if (st->num_views)
+      pipe->set_sampler_views(pipe, stage, 0, st->num_views, 0, st->views);
+   if (st->num_images)
+      pipe->set_shader_images(pipe, stage, 0, st->num_images, 0, st->images);
+   if (st->num_samplers)
+      pipe->bind_sampler_states(pipe, stage, 0, st->num_samplers, st->samplers);
+}
+
+static void
+release_stage(struct pipe_context *pipe, mesa_shader_stage stage, const struct stage_bind *st)
+{
+   if (st->num_sb)
+      pipe->set_shader_buffers(pipe, stage, 0, st->num_sb, NULL, 0);
+   for (unsigned i = 0; i < st->num_cb; i++)
+      pipe->set_constant_buffer(pipe, stage, i, NULL);
+   if (st->num_views)
+      pipe->set_sampler_views(pipe, stage, 0, 0, st->num_views, NULL);
+   if (st->num_images)
+      pipe->set_shader_images(pipe, stage, 0, 0, st->num_images, NULL);
+   if (st->num_samplers)
+      pipe->bind_sampler_states(pipe, stage, 0, st->num_samplers, NULL);
+}
+
+/* A one-level view of a texture for a colour or depth attachment. This Gallium has no surface
+ * factory: a pipe_surface is a plain struct the caller holds for the length of the call. */
+static void
+surface_init(struct pipe_surface *s, struct rwa_texture *t, unsigned level, unsigned layer)
+{
+   memset(s, 0, sizeof(*s));
+   s->format = t->res->format;
+   s->texture = t->res;
+   s->level = level;
+   s->first_layer = layer;
+   s->last_layer = layer;
+}
+
+/* The load actions of a pass, as the draw states them: clear_colors[i] on attachment i when bit i
+ * of clear_mask is set, else clear_color on every attachment when it is given (the older form),
+ * and the depth and stencil clears when their values are given. */
+/* cs[i].texture NULL is an attachment that is not there; zs NULL is no depth attachment */
+static void
+clear_attachments(struct rwa_device *device, struct pipe_surface *cs, unsigned count,
+                  unsigned clear_mask, const float (*clear_colors)[4], const float *clear_color,
+                  struct pipe_surface *zs, const float *clear_depth, const unsigned *clear_stencil)
+{
+   struct pipe_context *pipe = device->pipe;
+   for (unsigned i = 0; i < count && i < 8; i++) {
+      if (!cs[i].texture)
+         continue;
+      const float *c = NULL;
+      if (clear_colors && (clear_mask & (1u << i)))
+         c = clear_colors[i];
+      else if (!clear_colors && clear_color)
+         c = clear_color;
+      if (!c)
+         continue;
+      union pipe_color_union col;
+      for (unsigned k = 0; k < 4; k++)
+         col.f[k] = c[k];
+      pipe->clear_render_target(pipe, &cs[i], &col, 0, 0,
+                                u_minify(cs[i].texture->width0, cs[i].level),
+                                u_minify(cs[i].texture->height0, cs[i].level), false);
+   }
+   if (!zs || !zs->texture || (!clear_depth && !clear_stencil))
+      return;
+   const struct util_format_description *desc = util_format_description(zs->texture->format);
+   unsigned flags = 0;
+   if (clear_depth && util_format_has_depth(desc))
+      flags |= PIPE_CLEAR_DEPTH;
+   if (clear_stencil && util_format_has_stencil(desc))
+      flags |= PIPE_CLEAR_STENCIL;
+   if (flags)
+      pipe->clear_depth_stencil(pipe, zs, flags, clear_depth ? *clear_depth : 0.0,
+                                clear_stencil ? *clear_stencil & 0xff : 0, 0, 0,
+                                u_minify(zs->texture->width0, zs->level),
+                                u_minify(zs->texture->height0, zs->level), false);
+}
+
+struct rwa_render {
+   struct rwa_device *device;
+   void *mem_ctx;                   /* the translated functions; their CSOs are clones */
+   struct air_shader_info vinfo, finfo;
+   void *vs_cso, *fs_cso, *velem, *blend, *dsa_none;
+   void *rast;                      /* the rasterizer of the last draw (each draw makes its own) */
+   uint32_t vs_shadow, fs_shadow;   /* the samplers each function takes through sample_compare */
+   unsigned color_count;
+   void *inline_cso[2][PIPE_MAX_SAMPLERS]; /* constexpr samplers: [0] the vertex's, [1] the fragment's */
+   struct pipe_resource *cdata[2];  /* the module's constant tables of each stage, at AIR_CONSTANT_DATA_UBO */
+   bool sysval_used[2];             /* each stage reads a system value (the table at AIR_SYSVAL_UBO) */
+   unsigned stride[RWA_MAX_VERTEX_BUFFERS];
+   unsigned blend_enabled_mask, color_write_masks, writes_depth;
+   double times_ms[RWA_RENDER_TIMES];
+};
+
+struct rwa_render *
+rwa_render_create(struct rwa_device *device, const void *vertex_bitcode, size_t vertex_size,
+                  const char *vertex_entry, const void *fragment_bitcode, size_t fragment_size,
+                  const char *fragment_entry, const struct rwa_render_shape *shape,
+                  struct rwa_render_info *info, char *why, size_t why_size)
+{
+   if (!vertex_bitcode || vertex_size < 4) {
+      say(why, why_size, "a render pipeline with no vertex function: the generated quad stage is "
+                         "not built on panfrost yet");
+      return NULL;
+   }
+   if (!fragment_bitcode || fragment_size < 4) {
+      say(why, why_size, "%zu bytes is not a fragment shader module", fragment_size);
+      return NULL;
+   }
+   if (!shape || shape->color_count > 8 || shape->color_blend_count < shape->color_count) {
+      say(why, why_size, "a pipeline with %u colour attachments and blend state for %u",
+          shape ? shape->color_count : 0, shape ? shape->color_blend_count : 0);
+      return NULL;
+   }
+   if (shape->sample_count > 1) {
+      say(why, why_size, "%u samples per pixel: multisampled attachments are not implemented on "
+                         "panfrost yet", shape->sample_count);
+      return NULL;
+   }
+   if (shape->depth_format && shape->stencil_format &&
+       shape->depth_format != shape->stencil_format) {
+      say(why, why_size, "separate depth and stencil formats: panfrost takes one combined format");
+      return NULL;
+   }
+   struct pipe_screen *screen = device->screen;
+   struct pipe_context *pipe = device->pipe;
+   struct rwa_render *render = calloc(1, sizeof(*render));
+   if (!render) {
+      say(why, why_size, "out of memory for a render pipeline");
+      return NULL;
+   }
+   render->device = device;
+   render->mem_ctx = ralloc_context(NULL);
+   render->color_count = shape->color_count;
+
+   for (unsigned i = 0; i < shape->color_count; i++) {
+      const struct rwa_pixel_format *fmt = pixel_format(shape->color_format[i]);
+      if (!fmt) {
+         say_pixel_format(why, why_size, shape->color_format[i]);
+         goto fail;
+      }
+      if (!screen->is_format_supported(screen, fmt->pipe, PIPE_TEXTURE_2D, 0, 0,
+                                       PIPE_BIND_RENDER_TARGET)) {
+         say(why, why_size, "%s cannot render to %s", screen->get_name(screen),
+             util_format_short_name(fmt->pipe));
+         goto fail;
+      }
+   }
+   unsigned zs_mtl = shape->depth_format ? shape->depth_format : shape->stencil_format;
+   if (zs_mtl) {
+      const struct rwa_pixel_format *fmt = pixel_format(zs_mtl);
+      if (!fmt) {
+         say_pixel_format(why, why_size, zs_mtl);
+         goto fail;
+      }
+      if (!screen->is_format_supported(screen, fmt->pipe, PIPE_TEXTURE_2D, 0, 0,
+                                       PIPE_BIND_DEPTH_STENCIL)) {
+         say(why, why_size, "%s cannot render depth to %s", screen->get_name(screen),
+             util_format_short_name(fmt->pipe));
+         goto fail;
+      }
+   }
+
+   /* the fragment function, then the vertex function, both through the frontend the kernels use */
+   const char *error = NULL;
+   struct air_constant_value *ffc = NULL;
+   unsigned nfc = module_constants(render->mem_ctx, fragment_bitcode, fragment_size, &ffc);
+   const struct air_to_nir_options fopts = { .constants = ffc, .num_constants = nfc };
+   nir_shader *fs = air_to_nir(render->mem_ctx, fragment_bitcode, fragment_size, fragment_entry,
+                               &fopts, device->nir_options, &render->finfo, &error);
+   if (!fs) {
+      say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
+      goto fail;
+   }
+   if (render->finfo.stage != MESA_SHADER_FRAGMENT) {
+      say(why, why_size, "%s is not a fragment function",
+          fragment_entry ? fragment_entry : "the function");
+      goto fail;
+   }
+
+   /* the vertex function reads its [[stage_in]] attributes from the descriptor's layouts */
+   struct air_stage_in si = { 0 };
+   for (unsigned i = 0; i < RWA_MAX_VERTEX_ATTRIBUTES; i++) {
+      si.attribute[i].format = shape->vertex_attribute[i].format;
+      si.attribute[i].offset = shape->vertex_attribute[i].offset;
+      si.attribute[i].buffer_index = shape->vertex_attribute[i].buffer_index;
+   }
+   for (unsigned k = 0; k < RWA_MAX_VERTEX_BUFFERS; k++) {
+      si.layout[k].stride = shape->vertex_layout[k].stride;
+      si.layout[k].step_function = shape->vertex_layout[k].step_function;
+      si.layout[k].step_rate = shape->vertex_layout[k].step_rate;
+   }
+   struct air_constant_value *vfc = NULL;
+   unsigned nvfc = module_constants(render->mem_ctx, vertex_bitcode, vertex_size, &vfc);
+   const struct air_to_nir_options vopts = { .constants = vfc, .num_constants = nvfc,
+                                             .stage_in = &si };
+   nir_shader *vs = air_to_nir(render->mem_ctx, vertex_bitcode, vertex_size, vertex_entry, &vopts,
+                               device->nir_options, &render->vinfo, &error);
+   if (!vs) {
+      say(why, why_size, "%s", error ? error : "the vertex module could not be translated");
+      goto fail;
+   }
+   if (render->vinfo.stage != MESA_SHADER_VERTEX) {
+      say(why, why_size, "%s is not a vertex function", vertex_entry ? vertex_entry : "the function");
+      goto fail;
+   }
+
+   if (!refuse_graphics_resources(&render->vinfo, "the vertex function", why, why_size) ||
+       !refuse_graphics_resources(&render->finfo, "the fragment function", why, why_size))
+      goto fail;
+   air_lower_sysvals_for_panfrost(vs);
+   air_lower_sysvals_for_panfrost(fs);
+   /* Metal lets a vertex function write varyings the fragment function does not read (CA's
+    * fixed_vert_lph_spc writes a colour the attachment-clear fragment ignores). Left in, the extra
+    * generic varying desynced the IDVS position/varying layout and the whole draw rasterised nothing
+    * (metal_render_api_test kK: one unread half4 out and the triangle vanished). Drop the vertex outputs
+    * the fragment does not read, as a GL/VK linker does; the pass skips everything below VARYING_SLOT_VAR0,
+    * so gl_Position and the point size are kept. Run after sysval lowering gave the fragment its
+    * frag_coord position input, so a fragment that samples it still pins the slot. */
+   nir_remove_unused_varyings(vs, fs);
+   air_lower_for_panfrost(vs);
+   air_lower_for_panfrost(fs);
+   render->sysval_used[0] = vs->info.num_ubos > AIR_SYSVAL_UBO;
+   render->sysval_used[1] = fs->info.num_ubos > AIR_SYSVAL_UBO;
+   bool cdata_used[2];
+   cdata_used[0] = lower_constant_data(vs);
+   cdata_used[1] = lower_constant_data(fs);
+   if (!refuse_unbacked(vs, "the vertex function", false, why, why_size) ||
+       !refuse_unbacked(fs, "the fragment function", false, why, why_size))
+      goto fail;
+   /* each stage's module constant data, uploaded once, bound at AIR_CONSTANT_DATA_UBO at draw -- but
+    * only when a load_constant actually survived specialisation (cdata_used). Uploading and binding it
+    * for an unread table padded the stage's constant-buffer array to slot 31 and the draw drew nothing. */
+   for (unsigned s = 0; s < 2; s++) {
+      const struct air_shader_info *si = s == 0 ? &render->vinfo : &render->finfo;
+      if (!cdata_used[s] || !si->constant_data_size)
+         continue;
+      render->cdata[s] = upload_constant_data(device, si->constant_data, si->constant_data_size,
+                                              why, why_size);
+      if (!render->cdata[s])
+         goto fail;
+   }
+   /* each stage's constexpr samplers: one state object per declared sampler, made now */
+   for (unsigned s = 0; s < 2; s++) {
+      const struct air_shader_info *si = s == 0 ? &render->vinfo : &render->finfo;
+      for (unsigned i = 0; i < si->num_resources; i++) {
+         const struct air_resource *r = &si->resources[i];
+         if (r->unused || r->kind != AIR_RESOURCE_SAMPLER || !r->inline_sampler)
+            continue;
+         if (r->index >= PIPE_MAX_SAMPLERS) {
+            say(why, why_size, "%s constexpr sampler %u is past the samplers Gallium has",
+                s == 0 ? "the vertex function" : "the fragment function", r->index);
+            goto fail;
+         }
+         render->inline_cso[s][r->index] = inline_sampler_cso(device, &r->sampler, r->index, why, why_size);
+         if (!render->inline_cso[s][r->index])
+            goto fail;
+      }
+   }
+   if (!link_varyings(vs, fs, why, why_size))
+      goto fail;
+   render->vs_shadow = shadow_mask_of(vs);
+   render->fs_shadow = shadow_mask_of(fs);
+   render->writes_depth = fragment_writes_depth(fs) ? 1 : 0;
+
+   /* the vertex elements: each used attribute is fetched in the format its descriptor names, from
+    * the buffer the descriptor names, at the step the layout gives */
+   struct pipe_vertex_element elems[PIPE_MAX_ATTRIBS] = { 0 };
+   unsigned count = 0;
+   for (unsigned i = 0; i < render->vinfo.num_vertex_attributes; i++) {
+      const struct air_vertex_attribute *a = &render->vinfo.vertex_attributes[i];
+      if (!a->used || a->driver_location == ~0u)
+         continue;
+      if (a->index >= RWA_MAX_VERTEX_ATTRIBUTES || a->driver_location >= PIPE_MAX_ATTRIBS) {
+         say(why, why_size, "vertex attribute %u is out of range", a->index);
+         goto fail;
+      }
+      const struct rwa_vertex_attribute *d = &shape->vertex_attribute[a->index];
+      const char *shown = a->type_name ? a->type_name : (a->name ? a->name : "unnamed");
+      if (d->format == 0) {
+         say(why, why_size, "vertex attribute %u (%s) is read, and the vertex descriptor configures "
+                            "no format for it", a->index, shown);
+         goto fail;
+      }
+      const struct rwa_vertex_format *f = vertex_format(d->format);
+      if (!f) {
+         say(why, why_size, "vertex attribute %u: MTLVertexFormat %u is not one this panfrost "
+                            "slice fetches", a->index, d->format);
+         goto fail;
+      }
+      if (f->delivers != a->base_type) {
+         say(why, why_size, "vertex attribute %u (%s) is read as a different base type from %s, "
+                            "which delivers one", a->index, shown, f->name);
+         goto fail;
+      }
+      if (d->buffer_index >= RWA_MAX_VERTEX_BUFFERS || d->offset > 0xffff) {
+         say(why, why_size, "vertex attribute %u: buffer %u at offset %u is out of range",
+             a->index, d->buffer_index, d->offset);
+         goto fail;
+      }
+      const struct rwa_vertex_layout *l = &shape->vertex_layout[d->buffer_index];
+      unsigned divisor;
+      if (l->step_function == 1)            /* MTLVertexStepFunctionPerVertex */
+         divisor = 0;
+      else if (l->step_function == 2)       /* MTLVertexStepFunctionPerInstance */
+         divisor = l->step_rate ? l->step_rate : 1;
+      else {
+         say(why, why_size, "buffer %u steps by MTLVertexStepFunction %u, and panfrost binds "
+                            "per-vertex and per-instance steps only", d->buffer_index,
+             l->step_function);
+         goto fail;
+      }
+      elems[a->driver_location] = (struct pipe_vertex_element){
+         .src_format = f->pipe,
+         .src_offset = d->offset,
+         .src_stride = l->stride,
+         .vertex_buffer_index = d->buffer_index,
+         .instance_divisor = divisor,
+      };
+      render->stride[d->buffer_index] = l->stride;
+      count = MAX2(count, a->driver_location + 1);
+   }
+   render->velem = pipe->create_vertex_elements_state(pipe, count, elems);
+   if (!render->velem) {
+      say(why, why_size, "the GPU driver would not make the vertex elements");
+      goto fail;
+   }
+
+   /* the blend state of each colour attachment, as air_metal.c's blend_state_from_metal reads it */
+   static const unsigned ops[] = {
+      PIPE_BLEND_ADD, PIPE_BLEND_SUBTRACT, PIPE_BLEND_REVERSE_SUBTRACT, PIPE_BLEND_MIN,
+      PIPE_BLEND_MAX,
+   };
+   struct pipe_blend_state blend = { 0 };
+   blend.independent_blend_enable = shape->color_count > 1;
+   blend.max_rt = shape->color_count ? shape->color_count - 1 : 0;
+   for (unsigned i = 0; i < shape->color_count; i++) {
+      const struct rwa_color_blend *b = &shape->color_blend[i];
+      struct pipe_rt_blend_state *rt = &blend.rt[i];
+      char what[96];
+      if (b->write_mask > 0xf) {
+         say(why, why_size, "colour attachment %u writes with mask 0x%x, and MTLColorWriteMask is "
+                            "four bits", i, b->write_mask);
+         goto fail;
+      }
+      /* MTLColorWriteMask has Red at bit 3 and Alpha at bit 0; Gallium's PIPE_MASK_R is 0x1 and
+       * PIPE_MASK_A is 0x8. The info keeps Metal's order, as air_metal.h's color_write_masks does. */
+      rt->colormask = ((b->write_mask & 8) >> 3) | ((b->write_mask & 4) >> 1) |
+                      ((b->write_mask & 2) << 1) | ((b->write_mask & 1) << 3);
+      render->color_write_masks |= b->write_mask << (4 * i);
+      if (!b->blending_enabled)
+         continue;
+      unsigned sf, df, asf, adf;
+      if (b->rgb_blend_operation >= ARRAY_SIZE(ops) || b->alpha_blend_operation >= ARRAY_SIZE(ops)) {
+         say(why, why_size, "colour attachment %u blends with an operation past MTLBlendOperation's "
+                            "five", i);
+         goto fail;
+      }
+      snprintf(what, sizeof(what), "colour attachment %u's source colour factor", i);
+      if (!blend_factor_from_metal(b->source_rgb_blend_factor, false, &sf, what, why, why_size))
+         goto fail;
+      snprintf(what, sizeof(what), "colour attachment %u's destination colour factor", i);
+      if (!blend_factor_from_metal(b->destination_rgb_blend_factor, false, &df, what, why, why_size))
+         goto fail;
+      snprintf(what, sizeof(what), "colour attachment %u's source alpha factor", i);
+      if (!blend_factor_from_metal(b->source_alpha_blend_factor, true, &asf, what, why, why_size))
+         goto fail;
+      snprintf(what, sizeof(what), "colour attachment %u's destination alpha factor", i);
+      if (!blend_factor_from_metal(b->destination_alpha_blend_factor, true, &adf, what, why,
+                                   why_size))
+         goto fail;
+      rt->blend_enable = 1;
+      rt->rgb_func = ops[b->rgb_blend_operation];
+      rt->rgb_src_factor = sf;
+      rt->rgb_dst_factor = df;
+      rt->alpha_func = ops[b->alpha_blend_operation];
+      rt->alpha_src_factor = asf;
+      rt->alpha_dst_factor = adf;
+      render->blend_enabled_mask |= 1u << i;
+   }
+   render->blend = pipe->create_blend_state(pipe, &blend);
+   if (!render->blend) {
+      say(why, why_size, "the GPU driver would not make the blend state");
+      goto fail;
+   }
+   /* a draw that names no depth/stencil state is given this one: no test, no write */
+   render->dsa_none = pipe->create_depth_stencil_alpha_state(pipe,
+      &(struct pipe_depth_stencil_alpha_state){ 0 });
+   if (!render->dsa_none) {
+      say(why, why_size, "the GPU driver would not make the depth/stencil state");
+      goto fail;
+   }
+
+   /* the shaders: the CSOs take their own clones, and the translated functions stay with mem_ctx */
+   render->vs_cso = pipe->create_vs_state(pipe, &(struct pipe_shader_state){
+      .type = PIPE_SHADER_IR_NIR, .ir.nir = nir_shader_clone(NULL, vs) });
+   render->fs_cso = pipe->create_fs_state(pipe, &(struct pipe_shader_state){
+      .type = PIPE_SHADER_IR_NIR, .ir.nir = nir_shader_clone(NULL, fs) });
+   if (!render->vs_cso || !render->fs_cso) {
+      say(why, why_size, "the GPU driver would not compile the pipeline's %s",
+          !render->vs_cso ? "vertex function" : "fragment function");
+      goto fail;
+   }
+
+   if (info) {
+      memset(info, 0, sizeof(*info));
+      unsigned vtex, vsmp;
+      count_bindings(&render->vinfo, &info->vertex_buffers, &vtex, &vsmp);
+      count_bindings(&render->finfo, &info->fragment_buffers, &info->fragment_textures,
+                     &info->fragment_samplers);
+      info->generated_vertex_stage = 0;
+      info->fragment_writes_depth = render->writes_depth;
+      info->blend_enabled_mask = render->blend_enabled_mask;
+      info->color_write_masks = render->color_write_masks;
+      info->vertex_attribute_count = 0;
+      for (unsigned i = 0; i < render->vinfo.num_vertex_attributes; i++) {
+         const struct air_vertex_attribute *a = &render->vinfo.vertex_attributes[i];
+         if (!a->used)
+            continue;
+         info->vertex_attribute_count++;
+         if (a->driver_location < 16)
+            info->vertex_attribute_index[a->driver_location] = a->index;
+         info->vertex_streams = MAX2(info->vertex_streams,
+                                     shape->vertex_attribute[a->index].buffer_index + 1);
+         info->vertex_stream_mask |= 1u << shape->vertex_attribute[a->index].buffer_index;
+      }
+      info->vertex_buffers = MAX2(info->vertex_buffers, info->vertex_streams);
+   }
+   return render;
+
+fail:
+   rwa_render_destroy(render);
+   return NULL;
+}
+
+void
+rwa_render_destroy(struct rwa_render *render)
+{
+   if (!render)
+      return;
+   struct pipe_context *pipe = render->device->pipe;
+   /* unbind before deleting: a state the context still holds is not deleted under it */
+   if (render->vs_cso || render->fs_cso) {
+      pipe->bind_vs_state(pipe, NULL);
+      pipe->bind_fs_state(pipe, NULL);
+   }
+   if (render->rast) {
+      pipe->bind_rasterizer_state(pipe, NULL);
+      pipe->delete_rasterizer_state(pipe, render->rast);
+   }
+   if (render->vs_cso)
+      pipe->delete_vs_state(pipe, render->vs_cso);
+   if (render->fs_cso)
+      pipe->delete_fs_state(pipe, render->fs_cso);
+   if (render->velem) {
+      pipe->bind_vertex_elements_state(pipe, NULL);
+      pipe->delete_vertex_elements_state(pipe, render->velem);
+   }
+   if (render->blend) {
+      pipe->bind_blend_state(pipe, NULL);
+      pipe->delete_blend_state(pipe, render->blend);
+   }
+   if (render->dsa_none) {
+      pipe->bind_depth_stencil_alpha_state(pipe, NULL);
+      pipe->delete_depth_stencil_alpha_state(pipe, render->dsa_none);
+   }
+   for (unsigned s = 0; s < 2; s++) {
+      pipe_resource_reference(&render->cdata[s], NULL);
+      for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; i++)
+         if (render->inline_cso[s][i])
+            pipe->delete_sampler_state(pipe, render->inline_cso[s][i]);
+   }
+   ralloc_free(render->mem_ctx);
+   free(render);
+}
+
+void
+rwa_set_pipe_lock(void (*enter)(void), void (*leave)(void))
+{
+   pipe_enter = enter;
+   pipe_leave = leave;
+}
+
+void
+rwa_render_times(const struct rwa_render *render, double ms[RWA_RENDER_TIMES])
+{
+   /* the translation times are not measured on panfrost: each reads as zero */
+   for (unsigned i = 0; i < RWA_RENDER_TIMES; i++)
+      ms[i] = render ? render->times_ms[i] : 0.0;
+}
+
+void
+rwa_draw_wait(int wait)
+{
+   draws_wait = wait != 0;
+}
+
+int
+rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *why, size_t why_size)
+{
+   struct rwa_device *device = render->device;
+   struct pipe_context *pipe = device->pipe;
+   struct pipe_surface cs[8] = { 0 }, zs = { 0 };
+   struct stage_bind vst, fst;
+   bool vbound = false, fbound = false;
+   enum mesa_prim prim;
+   unsigned index_size = 0;
+   int rc = -1;
+
+   if (!draw) {
+      say(why, why_size, "a draw with no description");
+      return -1;
+   }
+   if (draw->color_count != render->color_count) {
+      say(why, why_size, "this draw has %u colour attachments and the pipeline has %u",
+          draw->color_count, render->color_count);
+      return -1;
+   }
+   if (!mesa_prim_from_metal(draw->primitive, &prim, why, why_size))
+      return -1;
+   if (draw->index_buffer) {
+      if (!index_size_from_metal(draw->index_type, &index_size, why, why_size))
+         return -1;
+      if (draw->index_buffer_offset % index_size) {
+         say(why, why_size, "an index buffer offset of %zu is not a multiple of the %u-byte index",
+             draw->index_buffer_offset, index_size);
+         return -1;
+      }
+      if (draw->vertex_start) {
+         say(why, why_size, "an indexed draw starts at vertex %u, and must start at zero",
+             draw->vertex_start);
+         return -1;
+      }
+   } else if (draw->base_vertex) {
+      say(why, why_size, "a non-indexed draw with base vertex %d, which must be zero", draw->base_vertex);
+      return -1;
+   }
+
+   struct rwa_texture *first = draw->color_count ? draw->color[0] : draw->depth;
+   if (!first) {
+      say(why, why_size, "a draw with no attachment");
+      return -1;
+   }
+   unsigned level0 = draw->color_count && draw->color_level ? draw->color_level[0] : 0;
+   unsigned w = u_minify(first->res->width0, level0);
+   unsigned h = u_minify(first->res->height0, level0);
+
+   for (unsigned i = 0; i < draw->color_count; i++) {
+      if (!draw->color[i]) {
+         say(why, why_size, "colour attachment %u has no texture", i);
+         return -1;
+      }
+      surface_init(&cs[i], draw->color[i], draw->color_level ? draw->color_level[i] : 0,
+                   draw->color_layer ? draw->color_layer[i] : 0);
+   }
+   if (draw->depth)
+      surface_init(&zs, draw->depth, 0, 0);
+
+   /* the load actions run before the draw, as Metal's do at the start of the pass */
+   if (pipe_enter)
+      pipe_enter();
+   clear_attachments(device, cs, draw->color_count, draw->clear_mask, draw->clear_colors,
+                     draw->clear_color, draw->depth ? &zs : NULL, draw->clear_depth,
+                     draw->clear_stencil);
+
+   struct pipe_framebuffer_state fb = { 0 };
+   fb.width = w;
+   fb.height = h;
+   fb.layers = 1;
+   fb.nr_cbufs = draw->color_count;
+   for (unsigned i = 0; i < draw->color_count; i++)
+      fb.cbufs[i] = cs[i];
+   if (draw->depth)
+      fb.zsbuf = zs;
+   /* bound only when it changes: the batch of the previous draw of this pass stays open (see fb_bound) */
+   if (!fb_same(&device->fb_bound, &fb)) {
+      util_copy_framebuffer_state(&device->fb_bound, &fb);
+      pipe->set_framebuffer_state(pipe, &fb);
+   }
+
+   struct pipe_viewport_state vp = { 0 };
+   viewport_for(draw, w, h, &vp);
+   pipe->set_viewport_states(pipe, 0, 1, &vp);
+   struct pipe_scissor_state sc = { .minx = 0, .miny = 0, .maxx = w, .maxy = h };
+   if (draw->scissor) {
+      sc.minx = draw->scissor[0];
+      sc.miny = draw->scissor[1];
+      sc.maxx = draw->scissor[0] + draw->scissor[2];
+      sc.maxy = draw->scissor[1] + draw->scissor[3];
+   }
+   pipe->set_scissor_states(pipe, 0, 1, &sc);
+
+   pipe->bind_blend_state(pipe, render->blend);
+   pipe->bind_depth_stencil_alpha_state(pipe,
+      draw->depth_stencil ? draw->depth_stencil->cso : render->dsa_none);
+   pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){
+      .ref_value = { (uint8_t)draw->stencil_reference[0], (uint8_t)draw->stencil_reference[1] } });
+
+   /* the rasterizer is made for each draw from its raster state: the one that was bound is
+    * replaced, and deleted only after the new one is bound */
+   struct pipe_rasterizer_state rst = { 0 };
+   rst.cull_face = draw->cull_mode == 1 ? PIPE_FACE_FRONT
+                   : draw->cull_mode == 2 ? PIPE_FACE_BACK : PIPE_FACE_NONE;
+   rst.front_ccw = draw->winding == 1;
+   rst.fill_front = rst.fill_back = draw->fill_mode == 1 ? PIPE_POLYGON_MODE_LINE
+                                                          : PIPE_POLYGON_MODE_FILL;
+   rst.depth_clip_near = rst.depth_clip_far = draw->depth_clamp ? 0 : 1;
+   rst.offset_tri = draw->depth_bias != 0 || draw->depth_slope_scale != 0;
+   rst.offset_units = draw->depth_bias;
+   rst.offset_scale = draw->depth_slope_scale;
+   rst.offset_clamp = draw->depth_bias_clamp;
+   rst.half_pixel_center = 1;
+   rst.bottom_edge_rule = 1;
+   void *rast = pipe->create_rasterizer_state(pipe, &rst);
+   if (!rast) {
+      say(why, why_size, "the GPU driver would not make the rasterizer state");
+      goto out;
+   }
+   pipe->bind_rasterizer_state(pipe, rast);
+   if (render->rast)
+      pipe->delete_rasterizer_state(pipe, render->rast);
+   render->rast = rast;
+
+   struct pipe_vertex_buffer vbs[PIPE_MAX_ATTRIBS] = { 0 };
+   unsigned nvb = MIN2(draw->vertex_stream_count, (unsigned)PIPE_MAX_ATTRIBS);
+   for (unsigned k = 0; k < nvb; k++) {
+      const struct rwa_vertex_stream *s = &draw->vertex_streams[k];
+      if (!s->buffer)
+         continue;
+      vbs[k].buffer.resource = s->buffer->res;
+      vbs[k].buffer_offset = (unsigned)s->offset;
+   }
+   pipe->set_vertex_buffers(pipe, nvb, vbs);
+   pipe->bind_vertex_elements_state(pipe, render->velem);
+
+   if (bind_render_stage(device, &render->vinfo, &draw->vertex, render->vs_shadow, render->inline_cso[0], render->cdata[0],
+                         draw->vertex_buffer_table, draw->vertex_buffer_table_count,
+                         &vst, "the vertex function", why, why_size) < 0)
+      goto out;
+   vbound = true;
+   if (bind_render_stage(device, &render->finfo, &draw->fragment, render->fs_shadow, render->inline_cso[1], render->cdata[1],
+                         draw->fragment_buffer_table, draw->fragment_buffer_table_count,
+                         &fst, "the fragment function", why, why_size) < 0)
+      goto out;
+   fbound = true;
+   /* the vertex stage's base instance, as a user buffer at AIR_SYSVAL_UBO for this draw only */
+   unsigned sysval_vs[AIR_SYSVAL_BYTES / 4] = { draw->base_instance };
+   if (render->sysval_used[0]) {   /* only a vertex function that reads a sysval binds the table */
+      if (vst.cb[AIR_SYSVAL_UBO].buffer) {
+         say(why, why_size, "%s binds a constant buffer at index %u, where the system values are",
+             "the vertex function", AIR_SYSVAL_UBO);
+         goto out;
+      }
+      vst.cb[AIR_SYSVAL_UBO].user_buffer = sysval_vs;
+      vst.cb[AIR_SYSVAL_UBO].buffer_size = AIR_SYSVAL_BYTES;
+      vst.num_cb = MAX2(vst.num_cb, AIR_SYSVAL_UBO + 1);
+   }
+   apply_stage(pipe, MESA_SHADER_VERTEX, &vst);
+   apply_stage(pipe, MESA_SHADER_FRAGMENT, &fst);
+   pipe->bind_vs_state(pipe, render->vs_cso);
+   pipe->bind_fs_state(pipe, render->fs_cso);
+
+   struct pipe_draw_info info = { 0 };
+   info.mode = prim;
+   info.index_size = index_size;
+   info.instance_count = draw->instance_count ? draw->instance_count : 1;
+   info.start_instance = draw->base_instance;
+   info.max_index = ~0u;
+   if (draw->index_buffer)
+      info.index.resource = draw->index_buffer->res;
+   struct pipe_draw_start_count_bias dr = {
+      .start = index_size ? (unsigned)(draw->index_buffer_offset / index_size) : draw->vertex_start,
+      .count = draw->vertex_count,
+      .index_bias = index_size ? draw->base_vertex : 0,
+   };
+   pipe->draw_vbo(pipe, &info, 0, NULL, &dr, 1);
+
+   if (draws_wait) {
+      rc = wait_for_gpu(device, "draw", why, why_size);
+   } else {
+      pipe->flush(pipe, NULL, 0);
+      rc = 0;
+   }
+
+out:
+   if (vbound) {
+      release_stage(pipe, MESA_SHADER_VERTEX, &vst);
+      for (unsigned i = 0; i < PIPE_MAX_CONSTANT_BUFFERS; i++)
+         pipe_resource_reference(&vst.realigned[i], NULL);
+   }
+   if (fbound) {
+      release_stage(pipe, MESA_SHADER_FRAGMENT, &fst);
+      for (unsigned i = 0; i < PIPE_MAX_CONSTANT_BUFFERS; i++)
+         pipe_resource_reference(&fst.realigned[i], NULL);
+   }
+   if (pipe_leave)
+      pipe_leave();
+   return rc;
+}
+
+int
+rwa_ir3_cost(const void *bitcode, size_t size, const char *entry, unsigned chip_id,
+             struct rwa_ir3_cost *cost, char *why, size_t why_size)
+{
+   STUB("rwa_ir3_cost (an Adreno cost model; there is none for panfrost)");
+   say(why, why_size, "the Adreno cost model does not apply to panfrost");
+   return -1;
+}
+
+int
+rwa_ir3_pair_cost(const void *vertex_bitcode, size_t vertex_size, const char *vertex_entry,
+                  const void *fragment_bitcode, size_t fragment_size, const char *fragment_entry,
+                  unsigned chip_id, struct rwa_ir3_cost *vcost, struct rwa_ir3_cost *fcost,
+                  unsigned *linked, unsigned *inputs, char *why, size_t why_size)
+{
+   STUB("rwa_ir3_pair_cost (an Adreno cost model; there is none for panfrost)");
+   say(why, why_size, "the Adreno cost model does not apply to panfrost");
+   return -1;
+}

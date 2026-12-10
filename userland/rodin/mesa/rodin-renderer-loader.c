@@ -187,7 +187,11 @@ static void
 run_test(char *const argv[])
 {
 	pid_t pid = 0;
-	int e = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, 2, 1);    /* their verdict lines (stdout) into the console log too */
+	int e = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
+	posix_spawn_file_actions_destroy(&fa);
 	if (e) {
 		fprintf(stderr, "RODIN METAL: %s did not start: %s\n", argv[0], strerror(e));
 		return;
@@ -252,6 +256,15 @@ load_rodin_renderer(void)
 		seconds = atoi(value);
 	}
 	if (!wait_for_gpu(seconds)) {
+		return;
+	}
+	/* rodinmetal=3: CoreAnimation on Metal alone, no OpenGL ES library beside it in this process (the tests still run) */
+	if (bootarg("rodinmetal", value, sizeof(value)) && strcmp(value, "3") == 0) {
+		pthread_t thread;
+		if (pthread_create(&thread, NULL, metal_tests, NULL) == 0) {
+			pthread_detach(thread);
+		}
+		fputs("RODIN METAL: rodinmetal=3: no EAGL, CoreAnimation on Metal; tests in 20 s\n", stderr);
 		return;
 	}
 	void *library = dlopen("/sweet/lib/libSweetEAGL.dylib", RTLD_NOW | RTLD_LOCAL);

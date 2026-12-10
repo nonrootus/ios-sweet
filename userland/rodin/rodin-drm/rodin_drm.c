@@ -391,7 +391,8 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout, unsig
 	if (!r && first) {
 		*first = w.first_signaled;
 	}
-	return r;
+	/* libdrm returns -errno here (Mesa checks for -ETIME): not -1 */
+	return r ? -errno : 0;
 }
 
 int
@@ -404,7 +405,8 @@ drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned cou
 	if (!r && first) {
 		*first = w.first_signaled;
 	}
-	return r;
+	/* libdrm returns -errno here (Mesa checks for -ETIME): not -1 */
+	return r ? -errno : 0;
 }
 
 int

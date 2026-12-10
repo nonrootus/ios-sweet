@@ -364,9 +364,13 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp 
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'bound to core %u' > /dev/null
 # 0352 (rodin): samples what the bound render thread does (rodinprof=1); shows the GPU's operating points and raises
 # the GPU's clock only when asked (rodingpumhz=N), with a temperature guard.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0352-rodin-render-thread-sampler-gpu-points.patch"
-strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PROF: sampling cpu' > /dev/null
+# 0354 changed these files of 0352.
+git -C dxb/xnu apply --reverse --check --exclude=osfmk/arm/rtclock.c --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0352-rodin-render-thread-sampler-gpu-points.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PROF: image 0x%llx' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN GPU: operating points' > /dev/null
 # 0353 (rodin): waits for the GPU look every 20 us, then nap 100 us (rodingpuspin, rodingpunap), not 1 ms.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0353-rodin-mali-short-waits.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: waits for the GPU' > /dev/null
+# 0354 (rodin): the sampler (0352) on both bound threads, reported by any thread of their task.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0354-rodin-sampler-both-threads.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PROF: sampling thread %u' > /dev/null

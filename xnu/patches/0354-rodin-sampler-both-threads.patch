@@ -1,0 +1,108 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index d324532..ac7b8b6 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -1427,9 +1427,7 @@ bind_render_thread(void)
+ 			rodin_thread_block(NULL);
+ 			IOLog("RODIN MALI GPU: thread %d of %s bound to core %u (cpu %d)\n", k + 1, name, core,
+ 			    topology->cpus[i].cpu_id);
+-			if (k == 0) {
+-				rodin_prof_start();
+-			}
++			rodin_prof_start();             /* 0354: both threads */
+ 		}
+ 		return;
+ 	}
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+index df6608c..86f3bc1 100644
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -543,8 +543,9 @@ struct rodin_prof_slot {
+ };
+ static struct rodin_prof_slot rodin_prof_tab[RODIN_PROF_SLOTS];
+ static uint32_t rodin_prof_user, rodin_prof_kernel, rodin_prof_other, rodin_prof_idle, rodin_prof_lost;
+-static thread_t rodin_prof_thread;
+-static timer_call_data_t rodin_prof_timer;
++static thread_t rodin_prof_threads[2];      /* 0354: both bound threads, each sampled on its own core */
++static task_t rodin_prof_task;
++static timer_call_data_t rodin_prof_timers[2];
+ static uint64_t rodin_prof_period, rodin_prof_last;
+ extern void rodin_prof_start(void);
+ extern void rodin_prof_report(void);
+@@ -566,12 +567,13 @@ rodin_prof_add(uint64_t key)
+ }
+ 
+ static void
+-rodin_prof_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
++rodin_prof_tick(timer_call_param_t p0, __unused timer_call_param_t p1)
+ {
++	uint32_t which = (uint32_t)(uintptr_t)p0;
+ 	struct arm_saved_state *regs = getCpuDatap()->cpu_int_state;
+ 	thread_t self = current_thread();
+ 
+-	if (self == rodin_prof_thread && regs != NULL) {
++	if (self == rodin_prof_threads[which] && regs != NULL) {
+ 		uint64_t pc = get_saved_state_pc(regs);
+ 		if (PSR64_IS_USER(get_saved_state_cpsr(regs))) {
+ 			rodin_prof_user++;
+@@ -585,7 +587,7 @@ rodin_prof_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
+ 	} else {
+ 		rodin_prof_other++;
+ 	}
+-	timer_call_enter(&rodin_prof_timer, mach_absolute_time() + rodin_prof_period,
++	timer_call_enter(&rodin_prof_timers[which], mach_absolute_time() + rodin_prof_period,
+ 	    TIMER_CALL_SYS_CRITICAL | TIMER_CALL_LOCAL);
+ }
+ 
+@@ -595,17 +597,22 @@ rodin_prof_start(void)
+ {
+ 	int on = 0;
+ 
+-	if (rodin_prof_thread != NULL || !PE_parse_boot_argn("rodinprof", &on, sizeof(on)) || !on) {
++	uint32_t which = rodin_prof_threads[0] == NULL ? 0 : 1;
++
++	if (rodin_prof_threads[1] != NULL || !PE_parse_boot_argn("rodinprof", &on, sizeof(on)) || !on) {
+ 		return;
+ 	}
+-	rodin_prof_thread = current_thread();
+-	thread_reference(rodin_prof_thread);    /* kept: the pointer is compared for as long as the timer runs */
+-	nanoseconds_to_absolutetime(500000ULL, &rodin_prof_period);
+-	rodin_prof_last = mach_absolute_time();
+-	timer_call_setup(&rodin_prof_timer, rodin_prof_tick, NULL);
++	rodin_prof_threads[which] = current_thread();
++	thread_reference(current_thread());     /* kept: the pointer is compared for as long as the timer runs */
++	if (which == 0) {
++		rodin_prof_task = current_task();
++		nanoseconds_to_absolutetime(500000ULL, &rodin_prof_period);
++		rodin_prof_last = mach_absolute_time();
++	}
++	timer_call_setup(&rodin_prof_timers[which], rodin_prof_tick, (timer_call_param_t)(uintptr_t)which);
+ 	disable_preemption();
+-	printf("RODIN PROF: sampling cpu %d every 0.5 ms\n", cpu_number());
+-	timer_call_enter(&rodin_prof_timer, mach_absolute_time() + rodin_prof_period,
++	printf("RODIN PROF: sampling thread %u on cpu %d every 0.5 ms\n", which + 1, cpu_number());
++	timer_call_enter(&rodin_prof_timers[which], mach_absolute_time() + rodin_prof_period,
+ 	    TIMER_CALL_SYS_CRITICAL | TIMER_CALL_LOCAL);
+ 	enable_preemption();
+ }
+@@ -619,14 +626,18 @@ rodin_prof_report(void)
+ 	uint64_t ns = 0, now = mach_absolute_time();
+ 	uint32_t nim = 0, shown = 0;
+ 
+-	if (rodin_prof_thread == NULL || current_thread() != rodin_prof_thread) {
++	/* 0354: any thread of the task (xnu86 printed no report: the first bound
++	 * thread seems not to submit again 20 s after its start) */
++	if (rodin_prof_task == NULL || current_task() != rodin_prof_task) {
+ 		return;
+ 	}
+ 	absolutetime_to_nanoseconds(now - rodin_prof_last, &ns);
+ 	if (ns < 20000000000ULL) {
+ 		return;
+ 	}
+-	rodin_prof_last = now;
++	if (!OSCompareAndSwap64(rodin_prof_last, now, &rodin_prof_last)) {
++		return;
++	}
+ 	printf("RODIN PROF: %llu ms: user %u kernel %u other threads %u idle %u lost %u\n", ns / 1000000,
+ 	    rodin_prof_user, rodin_prof_kernel, rodin_prof_other, rodin_prof_idle, rodin_prof_lost);
+ 	while (shown < 96) {

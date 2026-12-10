@@ -1,0 +1,175 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index ac7b8b6..41b3a0f 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -30,6 +30,7 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
++#include "SweetSurface.h"
+ #include <libkern/libkern.h>
+ #include <libkern/OSAtomic.h>
+ #include <sys/systm.h>
+@@ -100,9 +101,18 @@ enum : uint32_t {
+ 	kSyncobjCreate = 0xbf, kSyncobjDestroy = 0xc0, kSyncobjWait = 0xc3, kSyncobjReset = 0xc4,
+ 	kSyncobjSignal = 0xc5, kSyncobjTimelineWait = 0xca, kSyncobjQuery = 0xcb, kSyncobjTransfer = 0xcc,
+ 	kSyncobjTimelineSignal = 0xcd,
++	kSurface = 0x7e,                /* 0357: not panthor's: an IOSurface as a buffer (sweet's redwood_surface) */
+ 	kUserMMIO = 0xffff0001u,
+ };
+ struct obj_array { uint32_t stride, count; uint64_t array; };
++/* 0357: in: the IOSurface's ID and handle 0 (a buffer) or kSurfaceDescribe (only what it is); out: the rest */
++struct surface_import {
++	uint32_t surface, handle;
++	uint64_t size;
++	uint32_t offset, row_bytes, width, height, pixel_format, planes;
++};
++static_assert(sizeof(surface_import) == 40, "sweet's redwood_surface");
++static constexpr uint32_t kSurfaceDescribe = 0xffffffffu;
+ struct sync_op { uint32_t flags, handle; uint64_t timeline_value; };
+ struct gpu_info {
+ 	uint32_t gpu_id, gpu_rev, csf_id, l2_features, tiler_features, mem_features, mmu_features,
+@@ -173,6 +183,7 @@ struct RMBo {
+ 	uint64_t size;
+ 	uint32_t flags;
+ 	RodinMaliUserClient *owner;
++	SweetSurface *surface;          /* 0357: the IOSurface this buffer is (held while the buffer is), or NULL */
+ };
+ 
+ struct RMVm {
+@@ -522,6 +533,7 @@ bo_alloc(RMBo *bo, uint64_t size, RodinMaliUserClient *owner)
+ 	}
+ 	bo->size = size;
+ 	bo->owner = owner;
++	bo->surface = NULL;
+ 	return true;
+ }
+ 
+@@ -532,6 +544,7 @@ bo_release(RMBo *bo)
+ 		bo->mem->complete();
+ 	}
+ 	OSSafeReleaseNULL(bo->mem);
++	OSSafeReleaseNULL(bo->surface);
+ 	bo->size = 0;
+ }
+ 
+@@ -596,6 +609,7 @@ public:
+ 	IOReturn vmBind(vm_bind *r);
+ 	IOReturn boCreate(bo_create *r);
+ 	IOReturn gemClose(uint32_t handle);
++	IOReturn surfaceImport(surface_import *r);
+ 	IOReturn groupCreate(group_create *r);
+ 	IOReturn groupDestroy(uint32_t handle);
+ 	IOReturn groupSubmit(group_submit *r);
+@@ -1052,6 +1066,87 @@ RodinMaliUserClient::boCreate(bo_create *r)
+ 	return ok ? kIOReturnSuccess : kIOReturnNoMemory;
+ }
+ 
++/*
++ * 0357: an IOSurface as a buffer, its own memory: EAGL then samples surfaces in place and has the GPU copy a frame into
++ * its surface (glBlitFramebuffer into a texture that is the surface), where the CPU copied 11 MB a frame out of GL
++ * (xnu88-90's sampler: _mesa_readpixels' memcpy, the largest single cost of the render thread). One plane of BGRA in
++ * wired kernel memory (IOBufferMemoryDescriptor), rows a multiple of 64 bytes, as sweet's SweetAdreno takes them;
++ * anything else stays a copy (kIOReturnUnsupported). The GPU is coherent with the CPU's caches here (ACE-Lite, BO_SYNC
++ * is a no-op), so nothing is cleaned. A surface this client has already is the same buffer again, as Mesa's handle
++ * table expects. rodingpusurf=0: no surface is a buffer.
++ */
++static int surface_buffers = 1;
++static uint32_t surfaces_told;
++
++IOReturn
++RodinMaliUserClient::surfaceImport(surface_import *r)
++{
++	if (!surface_buffers) {
++		return kIOReturnUnsupported;
++	}
++	SweetSurface *sf = sweet_surface_copy(r->surface);
++	if (!sf) {
++		return kIOReturnNotFound;
++	}
++	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, sf->memory);
++	const uint64_t bytes = buffer ? buffer->getLength() & ~0xfffULL : 0;
++	const uint64_t used = (uint64_t)sf->offset + (uint64_t)sf->bytesPerRow * sf->height;
++	if (!buffer || sf->pixelFormat != 0x42475241u || sf->planeCount || sf->bytesPerElement != 4 || sf->elementWidth != 1 ||
++	    sf->elementHeight != 1 || !sf->width || !sf->height || (sf->bytesPerRow & 63u) || sf->bytesPerRow < sf->width * 4u ||
++	    !bytes || used > bytes || bytes > (1ULL << 30)) {
++		sf->release();
++		return kIOReturnUnsupported;
++	}
++	r->size = bytes;
++	r->offset = sf->offset;
++	r->row_bytes = sf->bytesPerRow;
++	r->width = sf->width;
++	r->height = sf->height;
++	r->pixel_format = sf->pixelFormat;
++	r->planes = 0;
++	if (r->handle == kSurfaceDescribe) {
++		r->handle = 0;
++		sf->release();
++		return kIOReturnSuccess;
++	}
++	IOLockLock(dev_lock);
++	uint32_t h = 1;
++	for (; h < kMaxHandles; h++) {
++		if (bos[h].mem && bos[h].surface == sf) {
++			break;
++		}
++	}
++	if (h < kMaxHandles) {
++		IOLockUnlock(dev_lock);
++		sf->release();
++		r->handle = h;
++		return kIOReturnSuccess;
++	}
++	h = 1;
++	while (h < kMaxHandles && bos[h].mem) {
++		h++;
++	}
++	if (h == kMaxHandles || buffer->prepare() != kIOReturnSuccess) {
++		IOLockUnlock(dev_lock);
++		sf->release();
++		return kIOReturnNoResources;
++	}
++	buffer->retain();
++	bos[h].mem = buffer;
++	bos[h].size = bytes;
++	bos[h].flags = 0;
++	bos[h].owner = this;
++	bos[h].surface = sf;            /* (the reference of sweet_surface_copy, kept until the buffer goes) */
++	IOLockUnlock(dev_lock);
++	r->handle = h;
++	if (surfaces_told < 12) {
++		surfaces_told++;
++		IOLog("RODIN MALI GPU: IOSurface %u %ux%u (%u bytes a row, at %u) is buffer %u, %llu KiB\n", r->surface,
++		    sf->width, sf->height, sf->bytesPerRow, sf->offset, h, bytes >> 10);
++	}
++	return kIOReturnSuccess;
++}
++
+ IOReturn
+ RodinMaliUserClient::gemClose(uint32_t handle)
+ {
+@@ -2199,6 +2294,7 @@ RodinMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments
+ 		syncobj_array sa;
+ 		syncobj_timeline_array sta;
+ 		syncobj_transfer st;
++		surface_import si;
+ 		uint8_t raw[64];
+ 	} r;
+ 	if (!args->structureInput || args->structureInputSize > sizeof(r)) {
+@@ -2238,6 +2334,7 @@ RodinMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments
+ 	case kBoSync: res = kIOReturnSuccess; break;     /* memory is coherent (ACE-Lite) */
+ 	case kBoQueryInfo: res = kIOReturnSuccess; break;
+ 	case kGemClose: res = gemClose(r.cl.handle); break;
++	case kSurface: res = surfaceImport(&r.si); break;
+ 	case kSyncobjCreate: {
+ 		IOLockLock(dev_lock);
+ 		uint32_t h = 1;
+@@ -2507,6 +2604,7 @@ RodinMaliStart(void)
+ 	(void)PE_parse_boot_argn("rodingpudepth", &submit_depth, sizeof(submit_depth));
+ 	(void)PE_parse_boot_argn("rodingpubind", &bind_cores, sizeof(bind_cores));
+ 	(void)PE_parse_boot_argn("rodingpuspin", &wait_spin, sizeof(wait_spin));
++	(void)PE_parse_boot_argn("rodingpusurf", &surface_buffers, sizeof(surface_buffers));
+ 	(void)PE_parse_boot_argn("rodingpunap", &wait_nap, sizeof(wait_nap));
+ 	IOLog("RODIN MALI GPU: waits for the GPU: %u us of looking every 20 us, then naps of %u us\n", wait_spin, wait_nap);
+ 	IOLog("RODIN MALI GPU: submissions: %s, at most %u jobs a queue\n",

@@ -310,7 +310,8 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0339-rodin-mali-uncached-syncs-ring.patch"
 # 0340 (rodin): a new BO's zeros flushed out of the CPU cache (dirty lines were written back over the GPU's
 # writes: xnu54's lost sequence number).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0340-rodin-mali-bo-cache-flush.patch"
+# 0357 changed these files of 0340.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0340-rodin-mali-bo-cache-flush.patch"
 # 0341 (rodin): GPU caches flushed (GPU_COMMAND) before every job, whatever the flush ID; user BO mappings
 # write-combined and GPU attribute index 6 by default (hakios-klimt's way).
 # 0342 changed 0341's RodinMali.cpp.
@@ -369,7 +370,8 @@ git -C dxb/xnu apply --reverse --check --exclude=osfmk/arm/rtclock.c --exclude=i
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PROF: image 0x%llx' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN GPU: operating points' > /dev/null
 # 0353 (rodin): waits for the GPU look every 20 us, then nap 100 us (rodingpuspin, rodingpunap), not 1 ms.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0353-rodin-mali-short-waits.patch"
+# 0357 changed these files of 0353.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0353-rodin-mali-short-waits.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: waits for the GPU' > /dev/null
 # 0354 (rodin): the sampler (0352) on both bound threads, reported by any thread of their task.
 # 0355 changed these files of 0354.
@@ -379,3 +381,6 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0355-rodin-sampler-callers.patch"
 # 0356 (rodin): mach message signatures with a keyed 64-bit hash instead of SHA-256 (no pointer authentication here).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0356-rodin-kmsg-signature-hash.patch"
+# 0357 (rodin): an IOSurface as a buffer of RodinMaliGPU (request 0x7e).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0357-rodin-mali-iosurface-buffers.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'bytes a row, at %u) is buffer %u' > /dev/null

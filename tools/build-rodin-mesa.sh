@@ -159,6 +159,27 @@ PY
 else
     echo "HakiosMetal.bundle: NOT built:"; grep -E "error|rw_null_air" "$out/metal-build.log" | head -40
 fi
+# Metal's tests on the RAM disk: their modules as bitcode (llvmlite, else Xcode's clang), the .metallib for the
+# Metal.framework test, and the programs; libhakios-air and the bundle beside EAGL in /sweet/lib
+mt="$here/metal/tests"
+mkdir -p "$disk/metal"
+for m in buffer_compare rast_tri rast_frag; do
+    if "$work/venv/bin/python" -c 'import llvmlite' 2>/dev/null; then
+        "$work/venv/bin/python" -c 'import sys, llvmlite.binding as l; open(sys.argv[2], "wb").write(l.parse_assembly(open(sys.argv[1]).read()).as_bitcode())' \
+            "$mt/$m.ll" "$disk/metal/$m.bc" >> "$out/metal-build.log" 2>&1
+    else
+        "$cc" -c -emit-llvm -x ir "$mt/$m.ll" -o "$disk/metal/$m.bc" >> "$out/metal-build.log" 2>&1
+    fi
+done
+python3 "$mt/mkmetallib.py" "$disk/metal/buffer_compare.metallib" bc "$disk/metal/buffer_compare.bc" >> "$out/metal-build.log" 2>&1 || true
+"$cc" -target arm64-apple-ios16.0 -isysroot "$sdk" -O1 -fobjc-arc -framework Foundation -framework Metal \
+    -o "$disk/rodin_metal_test" "$mt/rodin_metal_test.m" >> "$out/metal-build.log" 2>&1 || true
+[ -f "$out/libhakios-air.dylib" ] && cp "$out/libhakios-air.dylib" "$out/metal_compute_test" "$out/metal_render_test" "$disk/"
+[ -f "$out/HakiosMetal.bundle/HakiosMetal" ] && cp -R "$out/HakiosMetal.bundle" "$disk/"
+for f in "$disk/metal_compute_test" "$disk/metal_render_test" "$disk/rodin_metal_test"; do
+    [ -f "$f" ] && codesign --force --sign - --timestamp=none "$f"
+done
+echo "Metal on the disk: $(cd "$disk" && ls -d libhakios-air.dylib HakiosMetal.bundle metal_compute_test metal_render_test rodin_metal_test metal/* 2>/dev/null | tr '\n' ' ')"
 # names for the kernel's sampler (rodinprof=1), which reports addresses in the stripped file
 xcrun nm -n -U "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib" | gzip -9 > "$out/libOSMesa.symbols.txt.gz"
 xcrun strip -x -o "$disk/libOSMesa.8.dylib" "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib"

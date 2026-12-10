@@ -23,7 +23,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
+#include <spawn.h>
+#include <pthread.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
@@ -171,6 +175,51 @@ wait_for_gpu(int seconds)
 	}
 }
 
+/*
+ * Boot-arg rodinmetaltest=1: hakios-klimt's Metal tests, one process each, 20 s after CoreAnimation's renderer is up:
+ * libhakios-air on panfrost directly (compute, then a triangle), then the compute kernel through Metal.framework (its
+ * device needs rodinmetal=1 and metal_procs=rodin_metal_test). Their lines ("mali-metal: ok=...") go to backboardd's
+ * stderr, the console log.
+ */
+extern char **environ;
+
+static void
+run_test(char *const argv[])
+{
+	pid_t pid = 0;
+	int e = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
+	if (e) {
+		fprintf(stderr, "RODIN METAL: %s did not start: %s\n", argv[0], strerror(e));
+		return;
+	}
+	int status = 0;
+	for (int i = 0; i < 600 && waitpid(pid, &status, WNOHANG) == 0; i++) {
+		usleep(100000);
+	}
+	if (waitpid(pid, &status, WNOHANG) == 0) {
+		kill(pid, SIGKILL);
+		waitpid(pid, &status, 0);
+		fprintf(stderr, "RODIN METAL: %s killed after 60 s\n", argv[0]);
+		return;
+	}
+	fprintf(stderr, "RODIN METAL: %s ended: %s %d\n", argv[0], WIFEXITED(status) ? "exit" : "signal",
+	    WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
+}
+
+static void *
+metal_tests(void *arg)
+{
+	(void)arg;
+	sleep(20);
+	char *compute[] = { "/sweet/lib/metal_compute_test", "/sweet/lib/metal/buffer_compare.bc", NULL };
+	char *render[] = { "/sweet/lib/metal_render_test", "/sweet/lib/metal/rast_tri.bc", "/sweet/lib/metal/rast_frag.bc", NULL };
+	char *framework[] = { "/sweet/lib/rodin_metal_test", "/sweet/lib/metal/buffer_compare.metallib", NULL };
+	run_test(compute);
+	run_test(render);
+	run_test(framework);
+	return NULL;
+}
+
 __attribute__((constructor)) static void
 load_rodin_renderer(void)
 {
@@ -211,4 +260,11 @@ load_rodin_renderer(void)
 		return;
 	}
 	fputs("RODIN CA: EAGL library loaded (Mesa behind CoreAnimation's OpenGL ES renderer)\n", stderr);
+	if (bootarg("rodinmetaltest", value, sizeof(value)) && strcmp(value, "1") == 0) {
+		pthread_t thread;
+		if (pthread_create(&thread, NULL, metal_tests, NULL) == 0) {
+			pthread_detach(thread);
+			fputs("RODIN METAL: tests in 20 s (rodinmetaltest=1)\n", stderr);
+		}
+	}
 }

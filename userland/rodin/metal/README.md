@@ -19,3 +19,9 @@ library is `/sweet/lib/libhakios-air.dylib`.
 `userland/userland/src/drawable.m` with `board/drawable.h` (a texture over an IOSurface). These keep HakiOS's licence,
 APSL 2.0 (`driver/LICENSE-APSL-2.0`). rodin changes: libhakios-air from `/sweet/lib`, drawable.h next to the file.
 Built as `HakiosMetal.bundle` (the executable, Info.plist).
+
+`tests/`: from the same commit, `components/metal/tools/air/{buffer_compare,rast_tri,rast_frag}.ll` and `mkmetallib.py`
+(MIT), and `userland/userland/src/metal_compute_test.m` as `rodin_metal_test.m` (APSL): the compute kernel through
+Metal.framework, the program the device is shown to (boot-arg metal_procs=rodin_metal_test). On the phone with boot-arg
+rodinmetaltest=1 the renderer loader runs metal_compute_test, metal_render_test and rodin_metal_test one after the other;
+each prints "mali-metal: ok=1" or "ok=0" with the step that failed.

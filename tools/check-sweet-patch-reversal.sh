@@ -372,5 +372,8 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0353-rodin-mali-short-waits.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: waits for the GPU' > /dev/null
 # 0354 (rodin): the sampler (0352) on both bound threads, reported by any thread of their task.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0354-rodin-sampler-both-threads.patch"
+# 0355 changed these files of 0354.
+git -C dxb/xnu apply --reverse --check --exclude=osfmk/arm/rtclock.c "$GITHUB_WORKSPACE/xnu/patches/0354-rodin-sampler-both-threads.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PROF: sampling thread %u' > /dev/null
+# 0355 (rodin): the sampler also counts callers (kernel return addresses, the user LR).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0355-rodin-sampler-callers.patch"

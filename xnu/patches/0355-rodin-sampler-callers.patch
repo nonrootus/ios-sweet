@@ -1,0 +1,98 @@
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+index 86f3bc1..73f909d 100644
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -45,6 +45,7 @@
+ #include <kern/spl.h>
+ #include <kern/timer_queue.h>
+ #include <kern/timer_call.h>
++#include <kern/backtrace.h>
+ #include <vm/vm_map.h>
+ 
+ #include <kern/host_notify.h>
+@@ -536,9 +537,9 @@ machine_delay_until(uint64_t interval,
+  * kernel (by 64-byte piece of code), another thread, or idle. Every 20 s the thread itself prints the counts and where
+  * the images they fall into start. Nothing is sampled on other cores.
+  */
+-#define RODIN_PROF_SLOTS 4096u
++#define RODIN_PROF_SLOTS 16384u
+ struct rodin_prof_slot {
+-	uint64_t key;                           /* code address / 64, bit 63: in the kernel (unslid) */
++	uint64_t key;                           /* code address / 64, bit 63: in the kernel (unslid), bit 62: a caller */
+ 	uint32_t n;
+ };
+ static struct rodin_prof_slot rodin_prof_tab[RODIN_PROF_SLOTS];
+@@ -553,7 +554,7 @@ extern void rodin_prof_report(void);
+ static void
+ rodin_prof_add(uint64_t key)
+ {
+-	uint32_t at = (uint32_t)((key * 0x9e3779b97f4a7c15ULL) >> 52);
++	uint32_t at = (uint32_t)((key * 0x9e3779b97f4a7c15ULL) >> 50);
+ 
+ 	for (uint32_t i = 0; i < 32; i++) {
+ 		struct rodin_prof_slot *s = &rodin_prof_tab[(at + i) % RODIN_PROF_SLOTS];
+@@ -578,9 +579,19 @@ rodin_prof_tick(timer_call_param_t p0, __unused timer_call_param_t p1)
+ 		if (PSR64_IS_USER(get_saved_state_cpsr(regs))) {
+ 			rodin_prof_user++;
+ 			rodin_prof_add(pc >> 6);
++			/* 0355: who called it, if it is a leaf (memcpy and the like): the link register */
++			rodin_prof_add((get_saved_state_lr(regs) >> 6) | (1ULL << 62));
+ 		} else {
+ 			rodin_prof_kernel++;
+ 			rodin_prof_add((VM_KERNEL_UNSLIDE(pc) >> 6) | (1ULL << 63));
++			/* 0355: the interrupted kernel stack's first return addresses, each counted once a sample */
++			uintptr_t bt[6];
++			struct backtrace_control ctl = BTCTL_INIT;
++			ctl.btc_flags = BTF_KERN_INTERRUPTED;
++			unsigned int n = backtrace(bt, 6, &ctl, NULL);
++			for (unsigned int i = 1; i < n; i++) {
++				rodin_prof_add((VM_KERNEL_UNSLIDE(bt[i]) >> 6) | (3ULL << 62));
++			}
+ 		}
+ 	} else if (self->state & TH_IDLE) {
+ 		rodin_prof_idle++;
+@@ -622,7 +633,7 @@ void
+ rodin_prof_report(void)
+ {
+ 	static struct { uint64_t start, size; uint32_t n; } im[12];
+-	static uint64_t done[96];
++	static uint64_t done[200];
+ 	uint64_t ns = 0, now = mach_absolute_time();
+ 	uint32_t nim = 0, shown = 0;
+ 
+@@ -640,7 +651,7 @@ rodin_prof_report(void)
+ 	}
+ 	printf("RODIN PROF: %llu ms: user %u kernel %u other threads %u idle %u lost %u\n", ns / 1000000,
+ 	    rodin_prof_user, rodin_prof_kernel, rodin_prof_other, rodin_prof_idle, rodin_prof_lost);
+-	while (shown < 96) {
++	while (shown < 200) {
+ 		uint32_t best = 0, slot = 0;
+ 		for (uint32_t i = 0; i < RODIN_PROF_SLOTS; i++) {
+ 			if (rodin_prof_tab[i].n <= best) {
+@@ -661,7 +672,7 @@ rodin_prof_report(void)
+ 		uint64_t key = rodin_prof_tab[slot].key;
+ 		done[shown++] = key;
+ 		if (!(key >> 63)) {
+-			vm_map_offset_t start = (vm_map_offset_t)(key << 6);
++			vm_map_offset_t start = (vm_map_offset_t)((key & ~(1ULL << 62)) << 6);
+ 			vm_map_size_t size = 0;
+ 			vm_region_basic_info_data_64_t info;
+ 			mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+@@ -677,13 +688,14 @@ rodin_prof_report(void)
+ 					im[nim].size = size;
+ 					im[nim++].n = 0;
+ 				}
+-				if (k < nim) {
++				if (k < nim && !(key >> 62)) {
+ 					im[k].n += best;
+ 				}
+ 			}
+ 		}
+-		printf("%s%s%llx:%u", (shown - 1) % 12 ? " " : "RODIN PROF: top ", key >> 63 ? "K" : "",
+-		    key << 6, best);
++		/* K: kernel code, C: a caller (user LR or kernel return address), KC both */
++		printf("%s%s%s%llx:%u", (shown - 1) % 12 ? " " : "RODIN PROF: top ", key >> 63 ? "K" : "",
++		    (key >> 62) & 1 ? "C" : "", (key & ~(3ULL << 62)) << 6 | (key >> 63 ? 0xc000000000000000ULL : 0), best);
+ 		if (shown % 12 == 0) {
+ 			printf("\n");
+ 		}

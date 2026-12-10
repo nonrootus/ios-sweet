@@ -1552,11 +1552,13 @@ rw_bisect_within(void)
 	uint64_t _copiedAt, _copiedHash;
 	unsigned _copiedStable;
 	uint32_t _copiedSeed;      /* the surface's seed when last copied: a writer that locked it changes it */
+	NSUInteger _copiedPlane;   /* rodin: the plane copied (a YCbCr picture's CbCr is plane 1) */
 	IOSurfaceRef _surface;     /* the IOSurface this texture IS (shared, not a copy): the drawable check */
 }
 - (void)hakiosNoteSurface:(IOSurfaceRef)surface;
 - (IOSurfaceRef)hakiosSurface;
 - (void)copyFromSurface:(IOSurfaceRef)surface;
+- (void)setCopiedPlane:(NSUInteger)plane;
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row;
 - (void)writeBackToSurface;
 @property (readonly) struct rwa_texture *mesaTexture;
@@ -3185,14 +3187,25 @@ static NSMutableDictionary *rw_pipeline_cache;
 		 * What that loses is the sharing: a later change to the surface is not seen. The
 		 * surfaces this happens to are icons and other pictures made once and shown.
 		 */
-		id copy = (p == 0 && [d textureType] == MTLTextureType2D) ? [self newTextureWithDescriptor:d] : nil;
+		/* rodin: any plane, not plane 0 alone: a YCbCr picture's CbCr plane left out drew it green */
+		id copy = ([d textureType] == MTLTextureType2D &&
+			   (p == 0 || p < IOSurfaceGetPlaneCount((IOSurfaceRef)s))) ? [self newTextureWithDescriptor:d] : nil;
 
 		if (copy != nil && [copy isKindOfClass:[HakiosMetalTexture class]]) {
-			const void *base = IOSurfaceGetBaseAddress((IOSurfaceRef)s);
-			size_t row = IOSurfaceGetBytesPerRow((IOSurfaceRef)s);
+			const void *base = IOSurfaceGetPlaneCount((IOSurfaceRef)s) > 0
+			    ? IOSurfaceGetBaseAddressOfPlane((IOSurfaceRef)s, p) : IOSurfaceGetBaseAddress((IOSurfaceRef)s);
+			size_t row = IOSurfaceGetPlaneCount((IOSurfaceRef)s) > 0
+			    ? IOSurfaceGetBytesPerRowOfPlane((IOSurfaceRef)s, p) : IOSurfaceGetBytesPerRow((IOSurfaceRef)s);
 
 			/* copied now, and again while its owner is still drawing into it (-mesaTexture) */
+			[(HakiosMetalTexture *)copy setCopiedPlane:p];
 			[(HakiosMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s];
+			if (p != 0) {
+				RW_ONCE("rodin: plane %lu of surface %u (format %08x, %lux%lu, MTLPixelFormat %lu) copied for the "
+					"GPU\n", (unsigned long)p, (unsigned)IOSurfaceGetID((IOSurfaceRef)s),
+					(unsigned)IOSurfaceGetPixelFormat((IOSurfaceRef)s), (unsigned long)[d width],
+					(unsigned long)[d height], (unsigned long)[d pixelFormat]);
+			}
 			if (base != NULL && row != 0) {
 				RW_AGAIN("a surface the GPU cannot take as it is, copied instead (%s)\n", why);
 				return copy;
@@ -3884,13 +3897,33 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 	return h;
 }
 
+- (void)setCopiedPlane:(NSUInteger)plane
+{
+	_copiedPlane = plane;
+}
 - (void)copyFromSurface:(IOSurfaceRef)surface
 {
 	BOOL locked = IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
 	const void *base = IOSurfaceGetBaseAddress(surface);
 	size_t row = IOSurfaceGetBytesPerRow(surface);
 
-	if (base != NULL && row != 0) {
+	/* rodin: a planar surface (a YCbCr picture: Y in plane 0, CbCr in plane 1) is copied plane by plane */
+	if (IOSurfaceGetPlaneCount(surface) > 0) {
+		base = IOSurfaceGetBaseAddressOfPlane(surface, _copiedPlane);
+		row = IOSurfaceGetBytesPerRowOfPlane(surface, _copiedPlane);
+	}
+	if (_copiedPlane != 0 && base != NULL && row != 0) {
+		uint64_t h = rw_bytes_hash_all((const uint8_t *)base, row * (_shape.height ? _shape.height : 1));
+
+		if (_copiedFrom != NULL && h == _copiedHash) {
+			_copiedStable++;
+		} else {
+			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0
+				  withBytes:base bytesPerRow:row];
+			_copiedStable = 0;
+			_copiedHash = h;
+		}
+	} else if (base != NULL && row != 0) {
 		uint64_t h = rw_surface_hash(surface, _shape.height, MIN(row, (size_t)_shape.width * 4));
 
 		if (_copiedFrom != NULL && h == _copiedHash) {
@@ -3934,7 +3967,7 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 		}
 		return;
 	}
-	if (_copiedFrom == NULL) {
+	if (_copiedFrom == NULL || _copiedPlane != 0) {
 		return;
 	}
 	BOOL locked = IOSurfaceLock(_copiedFrom, 0, NULL) == kIOReturnSuccess;
@@ -6701,7 +6734,11 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	}
 	if (_commandBuffer->_drawableSurface != NULL) {
 		unsigned n = ++_commandBuffer->_drawableDraws;
-		if (n <= 3) {
+		static unsigned dumped_buffers;   /* rodin: the first two command buffers only (xnu101's log wrapped on it) */
+		if (n == 1) {
+			dumped_buffers++;
+		}
+		if (n <= 3 && dumped_buffers <= 2) {
 			rw_print("drawable draw %u: prim %lu, %lu vertices, %lu instances (base %lu), %s; buffers:",
 			         n, (unsigned long)primitive, (unsigned long)count, (unsigned long)instances,
 			         (unsigned long)baseInstance, indexBuffer != nil ? "indexed" : "not indexed");

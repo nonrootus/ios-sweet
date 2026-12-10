@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <pthread.h>
@@ -189,7 +190,9 @@ run_test(char *const argv[])
 	pid_t pid = 0;
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
-	posix_spawn_file_actions_adddup2(&fa, 2, 1);    /* their verdict lines (stdout) into the console log too */
+	/* their lines straight to the console, which the kernel's log keeps (backboardd's own stderr did not reach it) */
+	posix_spawn_file_actions_addopen(&fa, 1, "/dev/console", O_WRONLY, 0);
+	posix_spawn_file_actions_adddup2(&fa, 1, 2);
 	int e = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
 	posix_spawn_file_actions_destroy(&fa);
 	if (e) {

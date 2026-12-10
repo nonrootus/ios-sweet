@@ -1,0 +1,35 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index ee01789..3a512ab 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -1553,6 +1553,8 @@ queue_signals(const RMQueue *q, uint32_t handle, uint64_t point)
+ 	return false;
+ }
+ 
++static void stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done);
++
+ IOReturn
+ RodinMaliUserClient::groupSubmit(group_submit *r)
+ {
+@@ -1635,6 +1637,21 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 			absolutetime_to_nanoseconds(mach_absolute_time() - full_at, &full_ns);
+ 		}
+ 		if (q->job_count >= room) {
++			/* 0360: what the queue holds and what the GPU says (xnu98: backboardd's CoreAnimation on Metal, a full
++			 * queue every 5 s and no stall report) */
++			static uint32_t full_told = 6;
++			if (full_told) {
++				full_told--;
++				char who[32] = {};
++				proc_selfname(who, (int)sizeof(who));
++				rodin_mali_gpu_to_cpu(bo_pa(&g->syncs, 0), 16 * kMaxQueues);
++				const volatile uint64_t *seq = (const volatile uint64_t *)g->syncs.mem->getBytesNoCopy();
++				IOLog("RODIN MALI GPU: %s: group %u queue %u full for 5 s: %u jobs (head seqno %llu), submitted %llu, "
++				    "completed %llu, the GPU's sequence word %llu, error word %llx, stalled %u\n", who, r->group_handle,
++				    qs.queue_index, q->job_count, q->jobs[q->job_head].seqno, q->submitted, q->completed,
++				    seq[2 * qs.queue_index], seq[2 * qs.queue_index + 1], q->stalled);
++				stall_report(g, r->group_handle - 1, qs.queue_index, seq[2 * qs.queue_index]);
++			}
+ 			IOLockUnlock(dev_lock);
+ 			return kIOReturnBusy;
+ 		}

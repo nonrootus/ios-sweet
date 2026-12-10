@@ -1553,12 +1553,14 @@ rw_bisect_within(void)
 	unsigned _copiedStable;
 	uint32_t _copiedSeed;      /* the surface's seed when last copied: a writer that locked it changes it */
 	NSUInteger _copiedPlane;   /* rodin: the plane copied (a YCbCr picture's CbCr is plane 1) */
+	BOOL _copiedYCbCr;         /* rodin: a 4:2:0 biplanar surface converted to BGRA8 on every copy */
 	IOSurfaceRef _surface;     /* the IOSurface this texture IS (shared, not a copy): the drawable check */
 }
 - (void)hakiosNoteSurface:(IOSurfaceRef)surface;
 - (IOSurfaceRef)hakiosSurface;
 - (void)copyFromSurface:(IOSurfaceRef)surface;
 - (void)setCopiedPlane:(NSUInteger)plane;
+- (void)setCopiedYCbCr;
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row;
 - (void)writeBackToSurface;
 @property (readonly) struct rwa_texture *mesaTexture;
@@ -3171,6 +3173,32 @@ static NSMutableDictionary *rw_pipeline_cache;
 	shape.mip_levels = (unsigned)[d mipmapLevelCount];
 	shape.sample_count = (unsigned)[d sampleCount];
 	shape.usage = (unsigned)[d usage];
+	/*
+	 * rodin: YCbCr 4:2:0 in two planes asked for as ONE texture (MTLPixelFormatYCBCR8_420_2P, 500; 520 its sRGB twin): the
+	 * window server's wallpaper and other decoded pictures. An Apple GPU samples it as RGB; here it is a BGRA8 copy
+	 * converted on the CPU, and converted again when the surface changes. Refused, the home screen was lime green.
+	 */
+	if (([d pixelFormat] == 500 || [d pixelFormat] == 520) && p == 0 && IOSurfaceGetPlaneCount((IOSurfaceRef)s) == 2 &&
+	    [d textureType] == MTLTextureType2D) {
+		MTLTextureDescriptor *rgb = [[d copy] autorelease];
+		id copy;
+
+		[rgb setPixelFormat:[d pixelFormat] == 520 ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm];
+		copy = [self newTextureWithDescriptor:rgb];
+		if (copy != nil && [copy isKindOfClass:[HakiosMetalTexture class]]) {
+			[(HakiosMetalTexture *)copy setCopiedYCbCr];
+			[(HakiosMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s];
+			RW_AGAIN("rodin: YCbCr surface %u ('%c%c%c%c', %lux%lu) converted to BGRA8 for the GPU\n",
+				 (unsigned)IOSurfaceGetID((IOSurfaceRef)s),
+				 (int)(IOSurfaceGetPixelFormat((IOSurfaceRef)s) >> 24) & 0xff,
+				 (int)(IOSurfaceGetPixelFormat((IOSurfaceRef)s) >> 16) & 0xff,
+				 (int)(IOSurfaceGetPixelFormat((IOSurfaceRef)s) >> 8) & 0xff,
+				 (int)IOSurfaceGetPixelFormat((IOSurfaceRef)s) & 0xff,
+				 (unsigned long)[d width], (unsigned long)[d height]);
+			return copy;
+		}
+		[copy release];
+	}
 	texture = rwd_texture_for_surface(_mesa, s, p, (const struct rwd_texture_shape *)&shape,
 					  &took, why, sizeof(why));
 	if (texture != NULL)
@@ -3901,11 +3929,78 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 {
 	_copiedPlane = plane;
 }
+- (void)setCopiedYCbCr
+{
+	_copiedYCbCr = YES;
+}
+/*
+ * rodin: Y in plane 0, CbCr pairs in plane 1 at half the width and height, to BGRA8. A '420f'-style full-range surface is
+ * taken as BT.601 (what a decoded JPEG or HEIC picture is), a video-range one as BT.709. 16.16 fixed point.
+ */
+static void
+rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t width, size_t height)
+{
+	const uint8_t *y0 = IOSurfaceGetBaseAddressOfPlane(surface, 0), *c0 = IOSurfaceGetBaseAddressOfPlane(surface, 1);
+	size_t yr = IOSurfaceGetBytesPerRowOfPlane(surface, 0), cr = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
+	size_t cw = IOSurfaceGetWidthOfPlane(surface, 1), ch = IOSurfaceGetHeightOfPlane(surface, 1);
+	uint32_t fourcc = IOSurfaceGetPixelFormat(surface);
+	bool full = (fourcc & 0xff) == 'f';
+	/* R = Y + a Cr; G = Y - b Cb - c Cr; B = Y + d Cb */
+	int32_t a = full ? 91881 : 103206, bb = full ? 22554 : 12276, c = full ? 46802 : 30679, d = full ? 116130 : 121609;
+	int32_t ys = full ? 65536 : 76309, yo = full ? 0 : 16;
+	int32_t cs = full ? 65536 : 74711;   /* 255/224 for video range */
+
+	if (y0 == NULL || c0 == NULL || cw == 0 || ch == 0) {
+		return;
+	}
+	for (size_t y = 0; y < height; y++) {
+		const uint8_t *yl = y0 + y * yr, *cl = c0 + MIN(y / 2, ch - 1) * cr;
+		uint8_t *o = out + y * out_row;
+		for (size_t x = 0; x < width; x++) {
+			size_t cx = MIN(x / 2, cw - 1);
+			int32_t Y = ((int32_t)yl[x] - yo) * ys;
+			int32_t Cb = (((int32_t)cl[2 * cx] - 128) * cs) >> 16, Cr = (((int32_t)cl[2 * cx + 1] - 128) * cs) >> 16;
+			int32_t R = (Y + a * Cr) >> 16, G = (Y - bb * Cb - c * Cr) >> 16, B = (Y + d * Cb) >> 16;
+			o[4 * x + 0] = (uint8_t)(B < 0 ? 0 : B > 255 ? 255 : B);
+			o[4 * x + 1] = (uint8_t)(G < 0 ? 0 : G > 255 ? 255 : G);
+			o[4 * x + 2] = (uint8_t)(R < 0 ? 0 : R > 255 ? 255 : R);
+			o[4 * x + 3] = 255;
+		}
+	}
+}
 - (void)copyFromSurface:(IOSurfaceRef)surface
 {
 	BOOL locked = IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
 	const void *base = IOSurfaceGetBaseAddress(surface);
 	size_t row = IOSurfaceGetBytesPerRow(surface);
+
+	if (_copiedYCbCr) {
+		const uint8_t *luma = IOSurfaceGetBaseAddressOfPlane(surface, 0);
+		size_t lrow = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
+		uint64_t h = luma != NULL ? rw_bytes_hash_all(luma, lrow * (_shape.height ? _shape.height : 1)) : 0;
+
+		if (_copiedFrom != NULL && h == _copiedHash) {
+			_copiedStable++;
+		} else if (luma != NULL) {
+			size_t w = MIN((size_t)_shape.width, IOSurfaceGetWidth(surface));
+			size_t hh = MIN((size_t)_shape.height, IOSurfaceGetHeight(surface));
+			uint8_t *bgra = malloc(w * 4 * hh);
+
+			if (bgra != NULL) {
+				rw_ycbcr420_to_bgra(surface, bgra, w * 4, w, hh);
+				[self replaceRegion:MTLRegionMake2D(0, 0, w, hh) mipmapLevel:0 withBytes:bgra bytesPerRow:w * 4];
+				free(bgra);
+			}
+			_copiedStable = 0;
+			_copiedHash = h;
+		}
+		base = NULL;
+	}
+	/* rodin: a planar surface (a YCbCr picture: Y in plane 0, CbCr in plane 1) is copied plane by plane */
+	else if (IOSurfaceGetPlaneCount(surface) > 0) {
+		base = IOSurfaceGetBaseAddressOfPlane(surface, _copiedPlane);
+		row = IOSurfaceGetBytesPerRowOfPlane(surface, _copiedPlane);
+	}
 
 	/* rodin: a planar surface (a YCbCr picture: Y in plane 0, CbCr in plane 1) is copied plane by plane */
 	if (IOSurfaceGetPlaneCount(surface) > 0) {
@@ -3967,7 +4062,7 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 		}
 		return;
 	}
-	if (_copiedFrom == NULL || _copiedPlane != 0) {
+	if (_copiedFrom == NULL || _copiedPlane != 0 || _copiedYCbCr) {
 		return;
 	}
 	BOOL locked = IOSurfaceLock(_copiedFrom, 0, NULL) == kIOReturnSuccess;

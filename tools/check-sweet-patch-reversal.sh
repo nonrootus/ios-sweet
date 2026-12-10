@@ -382,7 +382,8 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0355-rodin
 # 0356 (rodin): mach message signatures with a keyed 64-bit hash instead of SHA-256 (no pointer authentication here).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0356-rodin-kmsg-signature-hash.patch"
 # 0357 (rodin): an IOSurface as a buffer of RodinMaliGPU (request 0x7e).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0357-rodin-mali-iosurface-buffers.patch"
+# 0361 changed these files of 0357.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0357-rodin-mali-iosurface-buffers.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'bytes a row, at %u) is buffer %u' > /dev/null
 # 0358 (rodin): IOAcceleratorES for Metal's discovery (rodinmetal=1), the plug-in on /sweet/lib.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0358-rodin-metal-accelerator.patch"
@@ -390,4 +391,8 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0359 (rodin): a submission that waited 5 s for a sync point names it.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0359-rodin-mali-submit-wait-told.patch"
 # 0360 (rodin): a submission refused for a full queue reports the queue and the GPU.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0360-rodin-mali-full-queue-told.patch"
+# 0361 changed these files of 0360.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0360-rodin-mali-full-queue-told.patch"
+# 0361 (rodin): a CSG priority of its own for every group (backboardd's highest); a full queue lists all groups.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0361-rodin-mali-csg-priority.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'CSG priority %u' > /dev/null

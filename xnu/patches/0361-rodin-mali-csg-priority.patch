@@ -1,0 +1,81 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 3a512ab..a481b5d 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -1076,6 +1076,7 @@ RodinMaliUserClient::boCreate(bo_create *r)
+  * table expects. rodingpusurf=0: no surface is a buffer.
+  */
+ static int surface_buffers = 1;
++static int unique_prio = 1;              /* 0361: rodingpuprio */
+ static uint32_t surfaces_told;
+ 
+ IOReturn
+@@ -1260,8 +1261,21 @@ RodinMaliUserClient::groupCreate(group_create *r)
+ 	g->csg_in[0x28 / 4] = (uint32_t)fm;
+ 	g->csg_in[0x2c / 4] = (uint32_t)(fm >> 32);
+ 	g->csg_in[0x30 / 4] = (uint32_t)(r->tiler_core_mask & tiler);
++	/*
++	 * 0361: a priority of its own for every group, as panthor gives each resident group (its scheduler numbers the slots
++	 * it programs): with the same priority on all of them the firmware left a group with no endpoint at all while others
++	 * held them (xnu99: backboardd on Metal, EP current 0 of 0x00080808, its stream blocked on REQ_RESOURCE, for ever).
++	 * backboardd, which draws the screen, gets 15; the others 14 down by slot. rodingpuprio=0: Mesa's priority, as before.
++	 */
++	uint32_t csg_prio = (uint32_t)((r->priority & 3) * 4 + 3);
++	if (unique_prio) {
++		char who[32] = {};
++		proc_selfname(who, (int)sizeof(who));
++		csg_prio = strncmp(who, "backboardd", sizeof(who)) == 0 ? 15 : 14 - (slot < 14 ? slot : 13);
++		IOLog("RODIN MALI GPU: group %u of %s: CSG priority %u\n", slot + 1, who, csg_prio);
++	}
+ 	g->csg_in[0x34 / 4] = r->max_compute_cores | r->max_fragment_cores << 8 | (r->max_tiler_cores & 0xf) << 16 |
+-	    (uint32_t)((r->priority & 3) * 4 + 3) << 28;
++	    csg_prio << 28;
+ 	g->csg_in[0x38 / 4] = 0;
+ 	g->csg_in[0x40 / 4] = zmcu;                     /* normal suspend buffer */
+ 	g->csg_in[0x44 / 4] = 0;
+@@ -1555,6 +1569,29 @@ queue_signals(const RMQueue *q, uint32_t handle, uint64_t point)
+ 
+ static void stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done);
+ 
++/* 0361: every group's endpoints and every busy queue's blocked reason (under dev_lock) */
++static void
++groups_report(void)
++{
++	sh_from_gpu();
++	for (uint32_t s = 0; s < kMaxGroups; s++) {
++		RMGroup *g = &groups[s];
++		if (!g->used) {
++			continue;
++		}
++		IOLog("RODIN MALI GPU:   group %u: EP current %08x request %08x state %08x, priority %u\n", s + 1,
++		    g->csg_out[0x10 / 4], g->csg_in[0x34 / 4], g->csg_out[0x18 / 4], g->csg_in[0x34 / 4] >> 28);
++		for (uint32_t i = 0; i < g->nq; i++) {
++			RMQueue *q = &g->q[i];
++			if (q->job_count) {
++				const volatile uint32_t *o = q->cs_out;
++				IOLog("RODIN MALI GPU:     queue %u: %u jobs, WAIT %08x REQ_RESOURCE %08x BLOCKED %08x\n", i, q->job_count,
++				    o[0x48 / 4], o[0x4c / 4], o[0x60 / 4]);
++			}
++		}
++	}
++}
++
+ IOReturn
+ RodinMaliUserClient::groupSubmit(group_submit *r)
+ {
+@@ -1651,6 +1688,7 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 				    qs.queue_index, q->job_count, q->jobs[q->job_head].seqno, q->submitted, q->completed,
+ 				    seq[2 * qs.queue_index], seq[2 * qs.queue_index + 1], q->stalled);
+ 				stall_report(g, r->group_handle - 1, qs.queue_index, seq[2 * qs.queue_index]);
++				groups_report();
+ 			}
+ 			IOLockUnlock(dev_lock);
+ 			return kIOReturnBusy;
+@@ -2671,6 +2709,7 @@ RodinMaliStart(void)
+ 	(void)PE_parse_boot_argn("rodingpubind", &bind_cores, sizeof(bind_cores));
+ 	(void)PE_parse_boot_argn("rodingpuspin", &wait_spin, sizeof(wait_spin));
+ 	(void)PE_parse_boot_argn("rodingpusurf", &surface_buffers, sizeof(surface_buffers));
++	(void)PE_parse_boot_argn("rodingpuprio", &unique_prio, sizeof(unique_prio));
+ 	(void)PE_parse_boot_argn("rodingpunap", &wait_nap, sizeof(wait_nap));
+ 	IOLog("RODIN MALI GPU: waits for the GPU: %u us of looking every 20 us, then naps of %u us\n", wait_spin, wait_nap);
+ 	IOLog("RODIN MALI GPU: submissions: %s, at most %u jobs a queue\n",

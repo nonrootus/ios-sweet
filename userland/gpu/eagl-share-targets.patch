@@ -1,0 +1,26 @@
+diff --git a/userland/gpu/eagl.c b/userland/gpu/eagl.c
+index 5b557ff..6ef5b55 100644
+--- a/userland/gpu/eagl.c
++++ b/userland/gpu/eagl.c
+@@ -356,8 +356,11 @@ static uint32_t slot_calls[SLOTS];
+ static uint64_t slot_us[SLOTS];         /* topaz: time spent in each entry */
+ static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
+ static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
+-/* sweet: a surface drawn into keeps a texture of the library's own; only shown ones are shared */
+-static int share_targets = 0;
++/*
++ * sweet: a surface drawn into keeps a texture of the library's own; only shown ones are shared. rodin (kernel 0357):
++ * mirrored again, the GPU copies the frame into the surface (blit_targets); boot-arg glsharetargets=0: as sweet's.
++ */
++static int share_targets = 1;
+ /*
+  * A frame is not drawn into its surface's memory but into a texture of the library's own, and the
+  * GPU copies it into the surface at the frame's end (one blit; the display's driver waits for that
+@@ -4167,6 +4170,7 @@ install(void)
+ 			shown_texture = (GLuint)strtoul(argument + 7, NULL, 10);
+ 		}
+ 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
++		share_targets = strstr(arguments, "glsharetargets=0") == NULL;
+ 		blit_targets = strstr(arguments, "glblit=0") == NULL;
+ 		sync_frames = strstr(arguments, "glsync=0") == NULL;
+ 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {

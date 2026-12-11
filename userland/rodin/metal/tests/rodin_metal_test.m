@@ -34,9 +34,13 @@ describe(NSError *error)
 
 /*
  * rodin: CoreAnimation's two-attachment pass in small (xnu104: an offscreen pass whose attachment 1 held the shape and
- * attachment 0 stayed empty). Draw 1 (fbw) writes red to colour 1 only; draw 2 (fbf) framebuffer-fetches colour 1 and
- * writes it to colour 0. Attachment 0 is cleared blue first: blue after = draw 2 wrote nothing, black = it fetched
- * zero, red = right. Variant 0: attachment 1 shared and stored; variant 1: memoryless, as CoreAnimation's is.
+ * attachment 0 stayed empty; xnu105: draw 2 read zero from colour 1). Draw 1 writes red, draw 2 framebuffer-fetches
+ * it and writes it to colour 0. Attachment 0 is cleared blue first unless said otherwise.
+ *   0  fbw to colour 1 (colour 0 masked off), fbf from colour 1 to colour 0 (colour 1 masked off); attachment 1 stored
+ *   1  the same, attachment 1 memoryless and not stored, as CoreAnimation's is
+ *   2  one attachment, cleared black: rf red to colour 0, then fbs fetches colour 0 and swaps red and blue: blue right
+ *   3  as 0 with no write mask on either attachment in either pipeline
+ *   4  as 0 with blending (one, zero) on in both pipelines, which keeps a later draw from killing an earlier one
  */
 static int
 fetch_test(id<MTLDevice> device, id<MTLCommandQueue> queue, NSString *path, int variant)
@@ -47,23 +51,39 @@ fetch_test(id<MTLDevice> device, id<MTLCommandQueue> queue, NSString *path, int 
 		printf("mali-metal: fetch%d ok=0 library: %s\n", variant, [describe(error) UTF8String]);
 		return 1;
 	}
-	id<MTLFunction> rv = [lib newFunctionWithName:@"rv"], fbw = [lib newFunctionWithName:@"fbw"],
-	    fbf = [lib newFunctionWithName:@"fbf"];
-	if (rv == nil || fbw == nil || fbf == nil) {
-		printf("mali-metal: fetch%d ok=0 functions rv %d fbw %d fbf %d\n", variant, rv != nil, fbw != nil, fbf != nil);
+	bool one = variant == 2;
+	id<MTLFunction> rv = [lib newFunctionWithName:@"rv"];
+	id<MTLFunction> f1 = [lib newFunctionWithName:one ? @"rf" : @"fbw"], f2 = [lib newFunctionWithName:one ? @"fbs" : @"fbf"];
+	if (rv == nil || f1 == nil || f2 == nil) {
+		printf("mali-metal: fetch%d ok=0 functions %d %d %d\n", variant, rv != nil, f1 != nil, f2 != nil);
 		return 1;
 	}
 	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
 	d.vertexFunction = rv;
 	d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-	d.colorAttachments[1].pixelFormat = MTLPixelFormatBGRA8Unorm;
-	d.fragmentFunction = fbw;
-	d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
-	d.colorAttachments[1].writeMask = MTLColorWriteMaskAll;
+	if (!one) {
+		d.colorAttachments[1].pixelFormat = MTLPixelFormatBGRA8Unorm;
+	}
+	if (variant == 4) {
+		for (int i = 0; i < 2; i++) {
+			d.colorAttachments[i].blendingEnabled = YES;
+			d.colorAttachments[i].sourceRGBBlendFactor = MTLBlendFactorOne;
+			d.colorAttachments[i].sourceAlphaBlendFactor = MTLBlendFactorOne;
+			d.colorAttachments[i].destinationRGBBlendFactor = MTLBlendFactorZero;
+			d.colorAttachments[i].destinationAlphaBlendFactor = MTLBlendFactorZero;
+		}
+	}
+	d.fragmentFunction = f1;
+	if (!one && variant != 3) {
+		d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+		d.colorAttachments[1].writeMask = MTLColorWriteMaskAll;
+	}
 	id<MTLRenderPipelineState> pw = [device newRenderPipelineStateWithDescriptor:d error:&error];
-	d.fragmentFunction = fbf;
-	d.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
-	d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+	d.fragmentFunction = f2;
+	if (!one && variant != 3) {
+		d.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+		d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+	}
 	id<MTLRenderPipelineState> pf = [device newRenderPipelineStateWithDescriptor:d error:&error];
 	if (pw == nil || pf == nil) {
 		printf("mali-metal: fetch%d ok=0 pipelines %d %d: %s\n", variant, pw != nil, pf != nil, [describe(error) UTF8String]);
@@ -77,22 +97,24 @@ fetch_test(id<MTLDevice> device, id<MTLCommandQueue> queue, NSString *path, int 
 	if (variant == 1) {
 		t.storageMode = MTLStorageModeMemoryless;
 	}
-	id<MTLTexture> a1 = [device newTextureWithDescriptor:t];
+	id<MTLTexture> a1 = one ? nil : [device newTextureWithDescriptor:t];
 	float corners[24] = { -1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1, -1, 1, 0, 1 };
 	id<MTLBuffer> vb = [device newBufferWithBytes:corners length:sizeof(corners) options:MTLResourceStorageModeShared];
-	if (a0 == nil || a1 == nil || vb == nil) {
+	if (a0 == nil || (!one && a1 == nil) || vb == nil) {
 		printf("mali-metal: fetch%d ok=0 textures %d %d buffer %d\n", variant, a0 != nil, a1 != nil, vb != nil);
 		return 1;
 	}
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 	rp.colorAttachments[0].texture = a0;
 	rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-	rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
+	rp.colorAttachments[0].clearColor = one ? MTLClearColorMake(0, 0, 0, 1) : MTLClearColorMake(0, 0, 1, 1);
 	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-	rp.colorAttachments[1].texture = a1;
-	rp.colorAttachments[1].loadAction = MTLLoadActionClear;
-	rp.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
-	rp.colorAttachments[1].storeAction = variant == 1 ? MTLStoreActionDontCare : MTLStoreActionStore;
+	if (!one) {
+		rp.colorAttachments[1].texture = a1;
+		rp.colorAttachments[1].loadAction = MTLLoadActionClear;
+		rp.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
+		rp.colorAttachments[1].storeAction = variant == 1 ? MTLStoreActionDontCare : MTLStoreActionStore;
+	}
 	id<MTLCommandBuffer> cb = [queue commandBuffer];
 	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
 	[e setVertexBuffer:vb offset:0 atIndex:0];
@@ -105,12 +127,13 @@ fetch_test(id<MTLDevice> device, id<MTLCommandQueue> queue, NSString *path, int 
 	[cb waitUntilCompleted];
 	uint32_t c0 = 0, c1 = 0;
 	[a0 getBytes:&c0 bytesPerRow:4 fromRegion:MTLRegionMake2D(32, 32, 1, 1) mipmapLevel:0];
-	if (variant == 0) {
+	if (!one && variant != 1) {
 		[a1 getBytes:&c1 bytesPerRow:4 fromRegion:MTLRegionMake2D(32, 32, 1, 1) mipmapLevel:0];
 	}
-	int ok = c0 == 0xffff0000u;
-	printf("mali-metal: fetch%d ok=%d status %ld attachment0 %08x (red ffff0000, blue = nothing written, black = fetched 0)"
-	       " attachment1 %08x\n", variant, ok, (long)[cb status], c0, c1);
+	uint32_t want = one ? 0xff0000ffu : 0xffff0000u;
+	int ok = c0 == want;
+	printf("mali-metal: fetch%d ok=%d status %ld attachment0 %08x (want %08x; ff0000ff blue, ffff0000 red, 0 = fetched "
+	       "zero) attachment1 %08x\n", variant, ok, (long)[cb status], c0, want, c1);
 	return ok ? 0 : 1;
 }
 
@@ -187,8 +210,9 @@ main(int argc, char **argv)
 		printf("mali-metal: ok=%d dst=%u,%u expected 2,4\n", ok, d[0], d[1]);
 		NSString *fetch = [[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"fetch.metallib"];
 		if ([[NSFileManager defaultManager] fileExistsAtPath:fetch]) {
-			fetch_test(device, queue, fetch, 0);
-			fetch_test(device, queue, fetch, 1);
+			for (int v = 0; v <= 4; v++) {
+				fetch_test(device, queue, fetch, v);
+			}
 		}
 		return ok ? 0 : 1;
 	}

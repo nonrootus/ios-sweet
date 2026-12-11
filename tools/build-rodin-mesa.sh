@@ -163,7 +163,7 @@ fi
 # Metal.framework test, and the programs; libhakios-air and the bundle beside EAGL in /sweet/lib
 mt="$here/metal/tests"
 mkdir -p "$disk/metal"
-for m in buffer_compare rast_tri rast_frag fb_write1 fb_fetch1; do
+for m in buffer_compare rast_tri rast_frag fb_write1 fb_fetch1 fb_swap0; do
     if "$work/venv/bin/python" -c 'import llvmlite' 2>/dev/null; then
         "$work/venv/bin/python" -c 'import sys, llvmlite.binding as l; open(sys.argv[2], "wb").write(l.parse_assembly(open(sys.argv[1]).read()).as_bitcode())' \
             "$mt/$m.ll" "$disk/metal/$m.bc" >> "$out/metal-build.log" 2>&1
@@ -174,7 +174,8 @@ done
 python3 "$mt/mkmetallib.py" "$disk/metal/buffer_compare.metallib" bc "$disk/metal/buffer_compare.bc" >> "$out/metal-build.log" 2>&1 || true
 # rodin: CoreAnimation's attachment-1 framebuffer fetch in small, for mtest
 python3 "$mt/mkmetallib.py" "$disk/metal/fetch.metallib" rv=vertex "$disk/metal/rast_tri.bc" fbw=fragment "$disk/metal/fb_write1.bc" \
-    fbf=fragment "$disk/metal/fb_fetch1.bc" >> "$out/metal-build.log" 2>&1 || true
+    fbf=fragment "$disk/metal/fb_fetch1.bc" rf=fragment "$disk/metal/rast_frag.bc" fbs=fragment "$disk/metal/fb_swap0.bc" \
+    >> "$out/metal-build.log" 2>&1 || true
 "$cc" -target arm64-apple-ios16.0 -isysroot "$sdk" -O1 -fobjc-arc -framework Foundation -framework Metal \
     -o "$disk/mtest" "$mt/rodin_metal_test.m" >> "$out/metal-build.log" 2>&1 || true
 [ -f "$out/libhakios-air.dylib" ] && cp "$out/libhakios-air.dylib" "$out/metal_compute_test" "$out/metal_render_test" "$disk/"

@@ -5311,6 +5311,38 @@ rw_scan_surface(IOSurfaceRef surface, unsigned frame)
 	         frame, IOSurfaceGetID(surface), w, h, sampled, nonzero, fx, fy, fv);
 }
 
+/*
+ * rodin: a picture of a drawable in the log, every 8th pixel each way at 4 bits a channel (three hex digits, R G B),
+ * one line a row: "snap N row R: ...". src/tools/snaps.py makes PNGs of them. For the frames of an animation, which
+ * a camera does not catch.
+ */
+static void
+rw_snap_surface(IOSurfaceRef surface, unsigned snap)
+{
+	static const char hex[] = "0123456789abcdef";
+	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess)
+		return;
+	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+	size_t bpr = IOSurfaceGetBytesPerRow(surface), w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface);
+	if (base != NULL && bpr >= 4 * w) {
+		rw_print("snap %u begin %zux%zu step 8\n", snap, (w + 7) / 8, (h + 7) / 8);
+		char row[(1220 / 8 + 2) * 3 + 1];
+		for (size_t y = 0; y < h; y += 8) {
+			size_t n = 0;
+			for (size_t x = 0; x < w && n + 3 < sizeof(row); x += 8) {
+				const uint8_t *px = base + y * bpr + x * 4;   /* B G R A */
+				row[n++] = hex[px[2] >> 4];
+				row[n++] = hex[px[1] >> 4];
+				row[n++] = hex[px[0] >> 4];
+			}
+			row[n] = '\0';
+			rw_print("snap %u row %zu: %s\n", snap, y / 8, row);
+		}
+		rw_print("snap %u end\n", snap);
+	}
+	IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+}
+
 /* A texel at the centre of a texture, after the GPU has finished: from the surface's memory if it is one,
  * else from the texture itself when it is a 4-byte colour format. */
 static bool
@@ -6306,6 +6338,13 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 			         _drawableDraws, IOSurfaceGetID(_drawableSurface));
 		if (drawable_done == 3 || drawable_done == 30 || drawable_done == 120 || drawable_done == 400)
 			rw_scan_surface(_drawableSurface, drawable_done);
+		/* rodin: pictures of frames with three passes or more (an animation's effects), past the boot's first 100
+		 * frames: every 4th of them, 16 at most */
+		{
+			static unsigned busy, snaps;
+			if (drawable_done > 100 && _passes != nil && [_passes count] >= 3 && (busy++ % 4) == 0 && snaps < 16)
+				rw_snap_surface(_drawableSurface, ++snaps);
+		}
 		CFRelease(_drawableSurface);
 		_drawableSurface = NULL;
 	}

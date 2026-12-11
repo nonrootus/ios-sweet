@@ -106,12 +106,28 @@ static void rw_say_sync_inputs(HakiosMetalWork *work);
 static void rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, size_t width,
 				  size_t height, bool in);
 
+/* rodin: where a frame's time goes, summed and said every 5 seconds (rw_frame_report): microseconds */
+static uint64_t rw_us_commit, rw_us_finish, rw_us_pipeline, rw_n_commits, rw_n_drawables, rw_n_pipelines, rw_n_draws;
+
+static uint64_t
+rw_us_since(uint64_t t0)
+{
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0)
+		mach_timebase_info(&tb);
+	return (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000ull;
+}
+
 static void
 rw_say_slow(const char *what, const char *name, uint64_t t0)
 {
 	mach_timebase_info_data_t tb;
 	mach_timebase_info(&tb);
 	uint64_t ms = (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000000ull;
+	if (what[0] == 'r') {   /* a render pipeline */
+		rw_us_pipeline += ms * 1000;
+		rw_n_pipelines++;
+	}
 	if (ms >= 50) {
 		rw_print("%s %s took %llu ms\n", what, name ? name : "?", (unsigned long long)ms);
 	}
@@ -5820,6 +5836,26 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 done:
 	rw_pipe_leave();
 	rw_say_slow_buffer(draws, dispatches, blits, t_wait, t0);
+	{
+		/* rodin: the 5-second report of where frames' time goes */
+		static uint64_t report_at;
+		rw_us_commit += rw_us_since(t_wait);
+		rw_n_commits++;
+		rw_n_draws += draws;
+		if (report_at == 0)
+			report_at = mach_absolute_time();
+		uint64_t span = rw_us_since(report_at);
+		if (span >= 5000000) {
+			rw_print("frames in %llu ms: %llu drawables, %llu command buffers, %llu draws; commit %llu ms, GPU wait %llu "
+			         "ms, %llu render pipelines made in %llu ms\n", (unsigned long long)(span / 1000),
+			         (unsigned long long)rw_n_drawables, (unsigned long long)rw_n_commits,
+			         (unsigned long long)rw_n_draws, (unsigned long long)(rw_us_commit / 1000),
+			         (unsigned long long)(rw_us_finish / 1000), (unsigned long long)rw_n_pipelines,
+			         (unsigned long long)(rw_us_pipeline / 1000));
+			rw_us_commit = rw_us_finish = rw_us_pipeline = rw_n_commits = rw_n_drawables = rw_n_pipelines = rw_n_draws = 0;
+			report_at = mach_absolute_time();
+		}
+	}
 	/* The queue's slot goes back here and on every way out of this method, a failed draw
 	 * included: a buffer that errored is as finished as one that drew, and a slot kept
 	 * because of an error would turn one bad draw into a queue that blocks for ever. */
@@ -6324,9 +6360,13 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	if (_status == RW_CB_ERROR) {
 		return;
 	}
+	uint64_t t_finish = mach_absolute_time();
 	rw_pipe_enter();
 	int unfinished = MESA(finish, [[_queue device] mesaDevice], why, sizeof(why));
 	rw_pipe_leave();
+	rw_us_finish += rw_us_since(t_finish);
+	if (_drawableSurface != NULL)
+		rw_n_drawables++;
 	if (unfinished != 0) {
 		rw_print("THE GPU DID NOT FINISH: %s\n", why);
 		_error = [[NSError errorWithDomain:@"HakiosMetal" code:3

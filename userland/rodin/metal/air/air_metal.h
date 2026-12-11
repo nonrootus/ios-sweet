@@ -221,6 +221,8 @@ void rwa_texture_destroy(struct rwa_texture *texture);
  * NULL and a sentence on anything. A screen that imports nothing says so by name, which is
  * what the software screen on a build machine does.
  */
+/* rodin: Metal's swizzle of a texture's channels (MTLTextureSwizzle values for r, g, b, a) */
+void rwa_texture_set_swizzle(struct rwa_texture *texture, const unsigned char swizzle[4]);
 struct rwa_texture *rwa_texture_view(struct rwa_texture *of, unsigned pixel_format, char *why,
                                      size_t why_size);
 struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,

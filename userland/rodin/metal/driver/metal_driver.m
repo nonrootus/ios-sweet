@@ -728,6 +728,7 @@ static struct {
 					      size_t);
 	void (*compute_destroy)(struct rwa_compute *);
 	struct rwa_texture *(*texture_view)(struct rwa_texture *, unsigned, char *, size_t);
+	void (*texture_set_swizzle)(struct rwa_texture *, const unsigned char *);   /* rodin */
 	struct rwa_texture *(*texture_create)(struct rwa_device *,
 					      const struct rwa_texture_shape *, char *, size_t);
 	int (*texture_write)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
@@ -818,6 +819,7 @@ mesa_available(void)
 	*(void **)&mesa.compute_destroy = dlsym(mesa.handle, "rwa_compute_destroy");
 	*(void **)&mesa.texture_create = dlsym(mesa.handle, "rwa_texture_create");
 	*(void **)&mesa.texture_view = dlsym(mesa.handle, "rwa_texture_view");
+	*(void **)&mesa.texture_set_swizzle = dlsym(mesa.handle, "rwa_texture_set_swizzle");
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
@@ -1571,7 +1573,10 @@ rw_bisect_within(void)
 	NSUInteger _copiedPlane;   /* rodin: the plane copied (a YCbCr picture's CbCr is plane 1) */
 	BOOL _copiedYCbCr;         /* rodin: a 4:2:0 biplanar surface converted to BGRA8 on every copy */
 	IOSurfaceRef _surface;     /* the IOSurface this texture IS (shared, not a copy): the drawable check */
+	BOOL _swizzled;            /* rodin: a swizzle of the channels given by the descriptor or the view */
+	MTLTextureSwizzleChannels _swz;
 }
+- (void)rodinSetSwizzle:(MTLTextureSwizzleChannels)swizzle;
 - (void)hakiosNoteSurface:(IOSurfaceRef)surface;
 - (IOSurfaceRef)hakiosSurface;
 - (void)copyFromSurface:(IOSurfaceRef)surface;
@@ -2523,7 +2528,27 @@ static NSMutableDictionary *rw_pipeline_cache;
 	return nil;
 }
 
+/* rodin: the descriptor's swizzle of the channels, honoured (it was ignored): CoreAnimation reads 'LA08' glyph surfaces
+ * as RG8 with one, and read as plain RG a glyph's alpha was 1 everywhere -- Control Center's glyphs vanished */
+static void
+rw_apply_descriptor_swizzle(id texture, MTLTextureDescriptor *d)
+{
+	if ([texture isKindOfClass:[HakiosMetalTexture class]] && [d respondsToSelector:@selector(swizzle)])
+		[(HakiosMetalTexture *)texture rodinSetSwizzle:[d swizzle]];
+}
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+{
+	id t = [self rodinNewTextureWithDescriptor:descriptor];
+	rw_apply_descriptor_swizzle(t, descriptor);
+	return t;
+}
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
+{
+	id t = [self rodinNewTextureWithDescriptor:d iosurface:s plane:p];
+	rw_apply_descriptor_swizzle(t, d);
+	return t;
+}
+- (id)rodinNewTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
 	char why[256] = { 0 };
 
@@ -3166,7 +3191,7 @@ static NSMutableDictionary *rw_pipeline_cache;
  * CoreAnimation does not test what it gets back, so a bare nil becomes a CAMetalDrawable
  * whose -texture is nil, and the application finds out later and somewhere else.
  */
-- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
+- (id)rodinNewTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
 {
 	char why[512] = { 0 };
 	struct rwd_surface took;
@@ -4414,9 +4439,10 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 			     slices:(NSRange)slices
 			    swizzle:(MTLTextureSwizzleChannels)swizzle
 {
-	(void)swizzle;
-	return [self newTextureViewWithPixelFormat:format textureType:type levels:levels
-					    slices:slices];
+	id view = [self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices];
+	if ([view isKindOfClass:[HakiosMetalTexture class]])
+		[(HakiosMetalTexture *)view rodinSetSwizzle:swizzle];
+	return view;
 }
 - (id)newSharedTextureHandle { return nil; }   /* nothing here is shared between processes */
 
@@ -4432,10 +4458,33 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
  * as red. MTLTextureSwizzleChannelsDefault is that same quadruple. */
 - (MTLTextureSwizzleChannels)swizzle
 {
+	if (_swizzled)
+		return _swz;
 	return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
 					     MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
 }
-- (unsigned int)swizzleKey { return 0; }   /* the key of "nothing is swizzled" */
+- (unsigned int)swizzleKey
+{
+	return _swizzled ? (unsigned)_swz.red | (unsigned)_swz.green << 8 | (unsigned)_swz.blue << 16 |
+	    (unsigned)_swz.alpha << 24 : 0;
+}
+/* rodin: a swizzle of the channels, as the descriptor or the view gave it; handed to the sampler view */
+- (void)rodinSetSwizzle:(MTLTextureSwizzleChannels)s
+{
+	BOOL identity = s.red == MTLTextureSwizzleRed && s.green == MTLTextureSwizzleGreen &&
+	    s.blue == MTLTextureSwizzleBlue && s.alpha == MTLTextureSwizzleAlpha;
+	if (identity && !_swizzled)
+		return;
+	_swz = s;
+	_swizzled = !identity;
+	if (mesa.texture_set_swizzle != NULL && _texture != NULL) {
+		const unsigned char m[4] = { (unsigned char)s.red, (unsigned char)s.green, (unsigned char)s.blue,
+					     (unsigned char)s.alpha };
+		MESA_VOID(texture_set_swizzle, _texture, m);
+	}
+	RW_ONCE("rodin: a texture swizzle is honoured (the first: %u %u %u %u)\n", (unsigned)s.red,
+		(unsigned)s.green, (unsigned)s.blue, (unsigned)s.alpha);
+}
 /* Nothing here is a view, so every texture is its own root, and nil is what Apple's own
  * resource answers for one that was allocated rather than derived. */
 - (id)rootResource { return nil; }

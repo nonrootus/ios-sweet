@@ -223,7 +223,38 @@ struct rwa_texture {
    struct pipe_sampler_view *view;  /* what a dispatch samples it through, made on first use */
    const struct rwa_pixel_format *fmt;
    struct rwa_texture_shape shape;
+   bool swizzled;                   /* rodin: Metal's swizzle of the channels, for the sampler view */
+   unsigned char swizzle[4];        /* PIPE_SWIZZLE_* for r, g, b, a */
 };
+
+/* rodin: a texture's sampler view template, its Metal swizzle composed in */
+static void
+texture_view_template(struct pipe_sampler_view *tmpl, const struct rwa_texture *t)
+{
+   u_sampler_view_default_template(tmpl, t->res, t->fmt->pipe);
+   if (t->swizzled) {
+      tmpl->swizzle_r = t->swizzle[0];
+      tmpl->swizzle_g = t->swizzle[1];
+      tmpl->swizzle_b = t->swizzle[2];
+      tmpl->swizzle_a = t->swizzle[3];
+   }
+}
+
+/* rodin: MTLTextureSwizzle values (Zero 0, One 1, Red 2, Green 3, Blue 4, Alpha 5) for r, g, b, a */
+void
+rwa_texture_set_swizzle(struct rwa_texture *t, const unsigned char mtl[4])
+{
+   static const unsigned char to_pipe[6] = { PIPE_SWIZZLE_0, PIPE_SWIZZLE_1, PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y,
+                                             PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W };
+   if (!t)
+      return;
+   bool identity = mtl[0] == 2 && mtl[1] == 3 && mtl[2] == 4 && mtl[3] == 5;
+   for (unsigned i = 0; i < 4; i++)
+      t->swizzle[i] = mtl[i] < 6 ? to_pipe[mtl[i]] : PIPE_SWIZZLE_X + i;
+   t->swizzled = !identity;
+   if (t->view)
+      pipe_sampler_view_reference(&t->view, NULL);   /* made again, with the swizzle, at its next use */
+}
 
 struct rwa_sampler {
    struct rwa_device *device;
@@ -1088,7 +1119,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
             /* made once and kept with the texture: a view of it serves every kernel that samples it */
             if (!t->view) {
                struct pipe_sampler_view tmpl = { 0 };
-               u_sampler_view_default_template(&tmpl, t->res, t->fmt->pipe);
+               texture_view_template(&tmpl, t);
                t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
                if (!t->view) {
                   say(why, why_size, "%s would not make a sampler view of texture %u",
@@ -2558,7 +2589,7 @@ bind_render_stage(struct rwa_device *device, const struct air_shader_info *info,
             }
             if (!t->view) {
                struct pipe_sampler_view tmpl = { 0 };
-               u_sampler_view_default_template(&tmpl, t->res, t->fmt->pipe);
+               texture_view_template(&tmpl, t);
                t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
                if (!t->view) {
                   say(why, why_size, "%s would not make a sampler view of texture %u", name, src);

@@ -51,6 +51,12 @@
 #include "util/u_sampler.h"
 #include "util/u_gen_mipmap.h"
 #include "util/os_time.h"
+#include "util/blob.h"
+#include "util/mesa-sha1.h"
+#include "compiler/nir/nir_serialize.h"
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 /* ---- the objects ---------------------------------------------------------------------------- */
 
@@ -68,6 +74,190 @@ struct rwa_device {
     * batch has written them: a framebuffer fetch of an attachment the previous draw wrote reads zero. */
    struct pipe_framebuffer_state fb_bound;
 };
+
+/* ---- rodin: the translation cache ---------------------------------------------------------------------------------
+ * A fragment function's NIR and air_shader_info, as air_to_nir made them, kept on disk by the SHA-1 of the bitcode
+ * (already specialised: the function constants are in it) and the entry point. The build's date and time are in the
+ * key, so a library built later does not read what an earlier one wrote. */
+#define RODIN_AIR_CACHE "/private/var/tmp/rodin-mesa/air"
+
+static void
+air_cache_path(const void *bitcode, size_t size, const char *entry, char path[256])
+{
+   struct mesa_sha1 ctx;
+   unsigned char sha[20];
+   char hex[41];
+   static const char stamp[] = __DATE__ " " __TIME__ " air-cache 1";
+   _mesa_sha1_init(&ctx);
+   _mesa_sha1_update(&ctx, stamp, sizeof(stamp));
+   _mesa_sha1_update(&ctx, bitcode, size);
+   if (entry)
+      _mesa_sha1_update(&ctx, entry, strlen(entry) + 1);
+   _mesa_sha1_final(&ctx, sha);
+   _mesa_sha1_format(hex, sha);
+   snprintf(path, 256, RODIN_AIR_CACHE "/%s.nir", hex);
+}
+
+static void
+blob_str(struct blob *b, const char *str)
+{
+   uint32_t n = str ? (uint32_t)strlen(str) + 1 : 0;
+   blob_write_uint32(b, n);
+   if (n)
+      blob_write_bytes(b, str, n);
+}
+
+static const char *
+blob_read_str(struct blob_reader *r, void *mem)
+{
+   uint32_t n = blob_read_uint32(r);
+   if (!n)
+      return NULL;
+   const char *src = blob_read_bytes(r, n);
+   return src ? ralloc_strndup(mem, src, n - 1) : NULL;
+}
+
+static void
+air_cache_store(const char *path, const nir_shader *nir, const struct air_shader_info *info)
+{
+   struct blob b;
+   blob_init(&b);
+   blob_write_uint32(&b, 0x52414331);   /* 'RAC1' */
+   struct air_shader_info raw = *info;
+   blob_write_bytes(&b, &raw, sizeof(raw));
+   blob_str(&b, info->entry_point);
+   for (unsigned i = 0; i < info->num_resources; i++) {
+      blob_write_bytes(&b, &info->resources[i], sizeof(info->resources[i]));
+      blob_str(&b, info->resources[i].name);
+      blob_str(&b, info->resources[i].type_name);
+   }
+   for (unsigned i = 0; i < info->num_varyings; i++) {
+      blob_write_bytes(&b, &info->varyings[i], sizeof(info->varyings[i]));
+      blob_str(&b, info->varyings[i].name);
+   }
+   for (unsigned i = 0; i < info->num_vertex_attributes; i++) {
+      blob_write_bytes(&b, &info->vertex_attributes[i], sizeof(info->vertex_attributes[i]));
+      blob_str(&b, info->vertex_attributes[i].name);
+      blob_str(&b, info->vertex_attributes[i].type_name);
+      blob_str(&b, info->vertex_attributes[i].function_constant);
+   }
+   for (unsigned i = 0; i < info->num_argbuf_sets; i++)
+      blob_write_bytes(&b, &info->argbuf_sets[i], sizeof(info->argbuf_sets[i]));
+   for (unsigned i = 0; i < info->num_argbuf_values; i++) {
+      blob_write_bytes(&b, &info->argbuf_values[i], sizeof(info->argbuf_values[i]));
+      blob_str(&b, info->argbuf_values[i].name);
+   }
+   blob_write_uint32(&b, info->constant_data ? info->constant_data_size : 0);
+   if (info->constant_data && info->constant_data_size)
+      blob_write_bytes(&b, info->constant_data, info->constant_data_size);
+   for (unsigned i = 0; i < info->num_notes; i++)
+      blob_str(&b, info->notes[i]);
+   nir_serialize(&b, nir, false);
+   if (b.out_of_memory) {
+      blob_finish(&b);
+      return;
+   }
+   mkdir("/private/var/tmp/rodin-mesa", 0755);
+   mkdir(RODIN_AIR_CACHE, 0755);
+   char tmp[280];
+   snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
+   int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+   if (fd >= 0) {
+      bool ok = write(fd, b.data, b.size) == (ssize_t)b.size;
+      close(fd);
+      if (!ok || rename(tmp, path) != 0)
+         unlink(tmp);
+   }
+   blob_finish(&b);
+}
+
+static nir_shader *
+air_cache_load(const char *path, void *mem, const nir_shader_compiler_options *options,
+               struct air_shader_info *info)
+{
+   int fd = open(path, O_RDONLY);
+   if (fd < 0)
+      return NULL;
+   struct stat st;
+   if (fstat(fd, &st) != 0 || st.st_size < 16 || st.st_size > (64 << 20)) {
+      close(fd);
+      return NULL;
+   }
+   void *data = malloc(st.st_size);
+   bool ok = data && read(fd, data, st.st_size) == st.st_size;
+   close(fd);
+   if (!ok) {
+      free(data);
+      return NULL;
+   }
+   struct blob_reader r;
+   blob_reader_init(&r, data, st.st_size);
+   nir_shader *nir = NULL;
+   struct air_shader_info in;
+   if (blob_read_uint32(&r) != 0x52414331)
+      goto out;
+   blob_copy_bytes(&r, &in, sizeof(in));
+   in.entry_point = blob_read_str(&r, mem);
+   if (in.num_resources) {
+      in.resources = ralloc_array(mem, struct air_resource, in.num_resources);
+      for (unsigned i = 0; i < in.num_resources; i++) {
+         blob_copy_bytes(&r, &in.resources[i], sizeof(in.resources[i]));
+         in.resources[i].name = blob_read_str(&r, mem);
+         in.resources[i].type_name = blob_read_str(&r, mem);
+      }
+   }
+   if (in.num_varyings) {
+      in.varyings = ralloc_array(mem, struct air_varying, in.num_varyings);
+      for (unsigned i = 0; i < in.num_varyings; i++) {
+         blob_copy_bytes(&r, &in.varyings[i], sizeof(in.varyings[i]));
+         in.varyings[i].name = blob_read_str(&r, mem);
+      }
+   }
+   if (in.num_vertex_attributes) {
+      in.vertex_attributes = ralloc_array(mem, struct air_vertex_attribute, in.num_vertex_attributes);
+      for (unsigned i = 0; i < in.num_vertex_attributes; i++) {
+         blob_copy_bytes(&r, &in.vertex_attributes[i], sizeof(in.vertex_attributes[i]));
+         in.vertex_attributes[i].name = blob_read_str(&r, mem);
+         in.vertex_attributes[i].type_name = blob_read_str(&r, mem);
+         in.vertex_attributes[i].function_constant = blob_read_str(&r, mem);
+      }
+   }
+   if (in.num_argbuf_sets) {
+      in.argbuf_sets = ralloc_size(mem, sizeof(*in.argbuf_sets) * in.num_argbuf_sets);
+      blob_copy_bytes(&r, in.argbuf_sets, sizeof(*in.argbuf_sets) * in.num_argbuf_sets);
+   }
+   if (in.num_argbuf_values) {
+      in.argbuf_values = ralloc_size(mem, sizeof(*in.argbuf_values) * in.num_argbuf_values);
+      for (unsigned i = 0; i < in.num_argbuf_values; i++) {
+         blob_copy_bytes(&r, &in.argbuf_values[i], sizeof(in.argbuf_values[i]));
+         in.argbuf_values[i].name = blob_read_str(&r, mem);
+      }
+   }
+   uint32_t cd = blob_read_uint32(&r);
+   in.constant_data = NULL;
+   in.constant_data_size = cd;
+   if (cd) {
+      void *c = ralloc_size(mem, cd);
+      blob_copy_bytes(&r, c, cd);
+      in.constant_data = c;
+   }
+   if (in.num_notes) {
+      in.notes = ralloc_array(mem, const char *, in.num_notes);
+      for (unsigned i = 0; i < in.num_notes; i++)
+         in.notes[i] = blob_read_str(&r, mem);
+   }
+   if (r.overrun)
+      goto out;
+   nir = nir_deserialize(mem, options, &r);
+   if (!nir || r.overrun) {
+      nir = NULL;
+      goto out;
+   }
+   *info = in;
+out:
+   free(data);
+   return nir;
+}
 
 /* rodin: the bit size nir_lower_bit_size is to do an instruction in: a float operation whose result and operands are
  * all 16-bit floats, in 32 (conversions, comparisons and packing are left as they are) */
@@ -2819,11 +3009,19 @@ rwa_render_create(struct rwa_device *device, const void *vertex_bitcode, size_t 
    int64_t rt0 = os_time_get_nano();
    /* the fragment function, then the vertex function, both through the frontend the kernels use */
    const char *error = NULL;
-   struct air_constant_value *ffc = NULL;
-   unsigned nfc = module_constants(render->mem_ctx, fragment_bitcode, fragment_size, &ffc);
-   const struct air_to_nir_options fopts = { .constants = ffc, .num_constants = nfc };
-   nir_shader *fs = air_to_nir(render->mem_ctx, fragment_bitcode, fragment_size, fragment_entry,
-                               &fopts, device->nir_options, &render->finfo, &error);
+   /* rodin: from the translation cache when it is there (a millisecond, against 50-70 for CoreAnimation's) */
+   char cache_path[256];
+   air_cache_path(fragment_bitcode, fragment_size, fragment_entry, cache_path);
+   nir_shader *fs = air_cache_load(cache_path, render->mem_ctx, device->nir_options, &render->finfo);
+   if (!fs) {
+      struct air_constant_value *ffc = NULL;
+      unsigned nfc = module_constants(render->mem_ctx, fragment_bitcode, fragment_size, &ffc);
+      const struct air_to_nir_options fopts = { .constants = ffc, .num_constants = nfc };
+      fs = air_to_nir(render->mem_ctx, fragment_bitcode, fragment_size, fragment_entry,
+                      &fopts, device->nir_options, &render->finfo, &error);
+      if (fs && render->finfo.stage == MESA_SHADER_FRAGMENT)
+         air_cache_store(cache_path, fs, &render->finfo);
+   }
    if (!fs) {
       say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
       goto fail;

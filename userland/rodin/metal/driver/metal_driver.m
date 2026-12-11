@@ -6602,6 +6602,16 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 			_clearColor[i][2] = (float)c.blue;
 			_clearColor[i][3] = (float)c.alpha;
 			_clearMask |= 1u << i;
+		} else if (i > 0 && i < 8 && [attachment loadAction] == MTLLoadActionDontCare) {
+			/*
+			 * rodin: a secondary attachment CoreAnimation does not load is its memoryless scratch (a shape or mask
+			 * drawn in the pass and framebuffer-fetched by the next draw). On an Apple GPU that is tile memory,
+			 * fresh each pass; here it is a texture that keeps the last pass's shape, so an animation's mask came
+			 * out where the window had been (xnu108's frame pictures). Cleared to zero instead, which is one of
+			 * the values DontCare allows.
+			 */
+			_clearColor[i][0] = _clearColor[i][1] = _clearColor[i][2] = _clearColor[i][3] = 0.0f;
+			_clearMask |= 1u << i;
 		}
 	}
 	/*

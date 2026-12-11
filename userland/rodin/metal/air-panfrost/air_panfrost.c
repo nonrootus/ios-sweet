@@ -52,7 +52,6 @@
 #include "util/u_gen_mipmap.h"
 #include "util/os_time.h"
 #include "util/blob.h"
-#include "util/mesa-sha1.h"
 #include "compiler/nir/nir_serialize.h"
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -84,18 +83,20 @@ struct rwa_device {
 static void
 air_cache_path(const void *bitcode, size_t size, const char *entry, char path[256])
 {
-   struct mesa_sha1 ctx;
-   unsigned char sha[20];
-   char hex[41];
+   /* two 64-bit FNV-1a hashes of different seeds over the build stamp, the bitcode and the entry point, and the
+    * bitcode's length: 128 bits, enough to tell CoreAnimation's few hundred specialisations apart */
    static const char stamp[] = __DATE__ " " __TIME__ " air-cache 1";
-   _mesa_sha1_init(&ctx);
-   _mesa_sha1_update(&ctx, stamp, sizeof(stamp));
-   _mesa_sha1_update(&ctx, bitcode, size);
-   if (entry)
-      _mesa_sha1_update(&ctx, entry, strlen(entry) + 1);
-   _mesa_sha1_final(&ctx, sha);
-   _mesa_sha1_format(hex, sha);
-   snprintf(path, 256, RODIN_AIR_CACHE "/%s.nir", hex);
+   uint64_t h1 = 0xcbf29ce484222325ull, h2 = 0x84222325cbf29ce4ull;
+   const unsigned char *parts[3] = { (const unsigned char *)stamp, bitcode, (const unsigned char *)entry };
+   size_t lens[3] = { sizeof(stamp), size, entry ? strlen(entry) + 1 : 0 };
+   for (unsigned k = 0; k < 3; k++)
+      for (size_t i = 0; i < lens[k]; i++) {
+         h1 = (h1 ^ parts[k][i]) * 0x100000001b3ull;
+         h2 = (h2 ^ parts[k][i]) * 0x100000001b3ull;
+         h2 ^= h2 >> 29;
+      }
+   snprintf(path, 256, RODIN_AIR_CACHE "/%016llx%016llx-%zx.nir", (unsigned long long)h1, (unsigned long long)h2,
+            size);
 }
 
 static void

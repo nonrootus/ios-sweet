@@ -5319,24 +5319,30 @@ rw_scan_surface(IOSurfaceRef surface, unsigned frame)
 static void
 rw_snap_surface(IOSurfaceRef surface, unsigned snap)
 {
+	/* rodin: every 4th pixel (xnu109's every 8th could not show a window's edge), a row in two lines of half
+	 * the width each: "snap N row R part P: ..." */
 	static const char hex[] = "0123456789abcdef";
+	const size_t step = 4;
 	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess)
 		return;
 	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
 	size_t bpr = IOSurfaceGetBytesPerRow(surface), w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface);
 	if (base != NULL && bpr >= 4 * w) {
-		rw_print("snap %u begin %zux%zu step 8\n", snap, (w + 7) / 8, (h + 7) / 8);
-		char row[(1220 / 8 + 2) * 3 + 1];
-		for (size_t y = 0; y < h; y += 8) {
-			size_t n = 0;
-			for (size_t x = 0; x < w && n + 3 < sizeof(row); x += 8) {
-				const uint8_t *px = base + y * bpr + x * 4;   /* B G R A */
-				row[n++] = hex[px[2] >> 4];
-				row[n++] = hex[px[1] >> 4];
-				row[n++] = hex[px[0] >> 4];
+		size_t cols = (w + step - 1) / step, half = (cols + 1) / 2;
+		rw_print("snap %u begin %zux%zu step %zu\n", snap, cols, (h + step - 1) / step, step);
+		char row[(1220 / 4 / 2 + 2) * 3 + 1];
+		for (size_t y = 0; y < h; y += step) {
+			for (unsigned part = 0; part < 2; part++) {
+				size_t n = 0;
+				for (size_t c = part * half; c < cols && c < (part + 1) * half && n + 3 < sizeof(row); c++) {
+					const uint8_t *px = base + y * bpr + c * step * 4;   /* B G R A */
+					row[n++] = hex[px[2] >> 4];
+					row[n++] = hex[px[1] >> 4];
+					row[n++] = hex[px[0] >> 4];
+				}
+				row[n] = '\0';
+				rw_print("snap %u row %zu part %u: %s\n", snap, y / step, part, row);
 			}
-			row[n] = '\0';
-			rw_print("snap %u row %zu: %s\n", snap, y / 8, row);
 		}
 		rw_print("snap %u end\n", snap);
 	}
@@ -6342,7 +6348,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		 * frames: every 4th of them, 16 at most */
 		{
 			static unsigned busy, snaps;
-			if (drawable_done > 100 && _passes != nil && [_passes count] >= 3 && (busy++ % 4) == 0 && snaps < 16)
+			if (drawable_done > 100 && _passes != nil && [_passes count] >= 3 && (busy++ % 3) == 0 && snaps < 6)
 				rw_snap_surface(_drawableSurface, ++snaps);
 		}
 		CFRelease(_drawableSurface);

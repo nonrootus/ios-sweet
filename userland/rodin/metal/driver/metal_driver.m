@@ -3196,10 +3196,23 @@ static NSMutableDictionary *rw_pipeline_cache;
 	 */
 	/* ... and a 4:2:0 biplanar surface asked for as BGRA8 (xnu103: an app's launch snapshot, 787x1705, its 800-byte
 	 * luma rows refused as BGRA rows) */
-	BOOL ycbcr420 = IOSurfaceGetPlaneCount((IOSurfaceRef)s) == 2 &&
-	    IOSurfaceGetBytesPerElementOfPlane((IOSurfaceRef)s, 0) == 1 && IOSurfaceGetBytesPerElementOfPlane((IOSurfaceRef)s, 1) == 2 &&
+	/* (xnu113: still 18 refusals of the 787x1705 snapshots: any biplanar surface whose second plane holds pairs
+	 * of the first's samples now, 8 or 16 bits, 4:2:0 or 4:2:2) */
+	size_t pb0 = IOSurfaceGetPlaneCount((IOSurfaceRef)s) == 2 ? IOSurfaceGetBytesPerElementOfPlane((IOSurfaceRef)s, 0) : 0;
+	BOOL ycbcr420 = (pb0 == 1 || pb0 == 2) && IOSurfaceGetBytesPerElementOfPlane((IOSurfaceRef)s, 1) == 2 * pb0 &&
 	    IOSurfaceGetWidthOfPlane((IOSurfaceRef)s, 1) * 2 >= IOSurfaceGetWidthOfPlane((IOSurfaceRef)s, 0) &&
 	    IOSurfaceGetHeightOfPlane((IOSurfaceRef)s, 1) * 2 >= IOSurfaceGetHeightOfPlane((IOSurfaceRef)s, 0);
+	if (IOSurfaceGetPlaneCount((IOSurfaceRef)s) > 0 && !ycbcr420) {
+		RW_AGAIN("rodin: planar surface %u not taken as YCbCr: '%c%c%c%c', %zu planes, elements %zu/%zu bytes, "
+			 "%zux%zu and %zux%zu, MTLPixelFormat %lu\n", (unsigned)IOSurfaceGetID((IOSurfaceRef)s),
+			 (int)(IOSurfaceGetPixelFormat((IOSurfaceRef)s) >> 24) & 0xff,
+			 (int)(IOSurfaceGetPixelFormat((IOSurfaceRef)s) >> 16) & 0xff,
+			 (int)(IOSurfaceGetPixelFormat((IOSurfaceRef)s) >> 8) & 0xff, (int)IOSurfaceGetPixelFormat((IOSurfaceRef)s) & 0xff,
+			 IOSurfaceGetPlaneCount((IOSurfaceRef)s), IOSurfaceGetBytesPerElementOfPlane((IOSurfaceRef)s, 0),
+			 IOSurfaceGetBytesPerElementOfPlane((IOSurfaceRef)s, 1), IOSurfaceGetWidthOfPlane((IOSurfaceRef)s, 0),
+			 IOSurfaceGetHeightOfPlane((IOSurfaceRef)s, 0), IOSurfaceGetWidthOfPlane((IOSurfaceRef)s, 1),
+			 IOSurfaceGetHeightOfPlane((IOSurfaceRef)s, 1), (unsigned long)[d pixelFormat]);
+	}
 	if (ycbcr420 && p == 0 && [d textureType] == MTLTextureType2D &&
 	    ([d pixelFormat] == 500 || [d pixelFormat] == 520 || [d pixelFormat] == 80 || [d pixelFormat] == 81)) {
 		MTLTextureDescriptor *rgb = [[d copy] autorelease];
@@ -3248,6 +3261,16 @@ static NSMutableDictionary *rw_pipeline_cache;
 			size_t row = IOSurfaceGetPlaneCount((IOSurfaceRef)s) > 0
 			    ? IOSurfaceGetBytesPerRowOfPlane((IOSurfaceRef)s, p) : IOSurfaceGetBytesPerRow((IOSurfaceRef)s);
 
+			if (row != 0 && row < (size_t)[d width] * 4 && ([d pixelFormat] == 80 || [d pixelFormat] == 81)) {
+				RW_AGAIN("rodin: surface %u '%c%c%c%c' (%zu planes, %zu bytes an element, %zu a row) asked for as "
+					 "BGRA8 %lux%lu\n", (unsigned)IOSurfaceGetID((IOSurfaceRef)s),
+					 (int)(IOSurfaceGetPixelFormat((IOSurfaceRef)s) >> 24) & 0xff,
+					 (int)(IOSurfaceGetPixelFormat((IOSurfaceRef)s) >> 16) & 0xff,
+					 (int)(IOSurfaceGetPixelFormat((IOSurfaceRef)s) >> 8) & 0xff,
+					 (int)IOSurfaceGetPixelFormat((IOSurfaceRef)s) & 0xff, IOSurfaceGetPlaneCount((IOSurfaceRef)s),
+					 IOSurfaceGetBytesPerElement((IOSurfaceRef)s), row, (unsigned long)[d width],
+					 (unsigned long)[d height]);
+			}
 			/* copied now, and again while its owner is still drawing into it (-mesaTexture) */
 			[(HakiosMetalTexture *)copy setCopiedPlane:p];
 			[(HakiosMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s];
@@ -3963,26 +3986,32 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 static void
 rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t width, size_t height)
 {
+	/* rodin: any biplanar YCbCr, 8 or 16 bits a sample (the high byte of a 10-bit one), the chroma's subsampling
+	 * taken from the planes' sizes (4:2:0 or 4:2:2) */
 	const uint8_t *y0 = IOSurfaceGetBaseAddressOfPlane(surface, 0), *c0 = IOSurfaceGetBaseAddressOfPlane(surface, 1);
 	size_t yr = IOSurfaceGetBytesPerRowOfPlane(surface, 0), cr = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
+	size_t yw = IOSurfaceGetWidthOfPlane(surface, 0), yh = IOSurfaceGetHeightOfPlane(surface, 0);
 	size_t cw = IOSurfaceGetWidthOfPlane(surface, 1), ch = IOSurfaceGetHeightOfPlane(surface, 1);
+	size_t yb = IOSurfaceGetBytesPerElementOfPlane(surface, 0), cb = IOSurfaceGetBytesPerElementOfPlane(surface, 1);
 	uint32_t fourcc = IOSurfaceGetPixelFormat(surface);
 	bool full = (fourcc & 0xff) == 'f';
 	/* R = Y + a Cr; G = Y - b Cb - c Cr; B = Y + d Cb */
 	int32_t a = full ? 91881 : 103206, bb = full ? 22554 : 12276, c = full ? 46802 : 30679, d = full ? 116130 : 121609;
 	int32_t ys = full ? 65536 : 76309, yo = full ? 0 : 16;
 	int32_t cs = full ? 65536 : 74711;   /* 255/224 for video range */
+	size_t hi = yb > 1 ? yb - 1 : 0, chi = cb > 2 ? cb / 2 - 1 : 0, cstep = cb > 2 ? cb / 2 : 1;
 
-	if (y0 == NULL || c0 == NULL || cw == 0 || ch == 0) {
+	if (y0 == NULL || c0 == NULL || cw == 0 || ch == 0 || yw == 0 || yh == 0) {
 		return;
 	}
 	for (size_t y = 0; y < height; y++) {
-		const uint8_t *yl = y0 + y * yr, *cl = c0 + MIN(y / 2, ch - 1) * cr;
+		const uint8_t *yl = y0 + MIN(y, yh - 1) * yr, *cl = c0 + MIN(y * ch / yh, ch - 1) * cr;
 		uint8_t *o = out + y * out_row;
 		for (size_t x = 0; x < width; x++) {
-			size_t cx = MIN(x / 2, cw - 1);
-			int32_t Y = ((int32_t)yl[x] - yo) * ys;
-			int32_t Cb = (((int32_t)cl[2 * cx] - 128) * cs) >> 16, Cr = (((int32_t)cl[2 * cx + 1] - 128) * cs) >> 16;
+			size_t cx = MIN(x * cw / yw, cw - 1);
+			int32_t Y = ((int32_t)yl[MIN(x, yw - 1) * yb + hi] - yo) * ys;
+			int32_t Cb = (((int32_t)cl[cx * cb + chi] - 128) * cs) >> 16;
+			int32_t Cr = (((int32_t)cl[cx * cb + cstep + chi] - 128) * cs) >> 16;
 			int32_t R = (Y + a * Cr) >> 16, G = (Y - bb * Cb - c * Cr) >> 16, B = (Y + d * Cb) >> 16;
 			o[4 * x + 0] = (uint8_t)(B < 0 ? 0 : B > 255 ? 255 : B);
 			o[4 * x + 1] = (uint8_t)(G < 0 ? 0 : G > 255 ? 255 : G);
@@ -6388,7 +6417,9 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		 * frames: every 4th of them, 16 at most */
 		{
 			static unsigned busy, snaps;
-			if (drawable_done > 100 && _passes != nil && [_passes count] >= 3 && (busy++ % 3) == 0 && snaps < 6)
+			/* (xnu113: the first 6 fell on the lock screen; Control Center's edges are what is wanted now: past the
+			 * first 1500 frames, every 40th busy one) */
+			if (drawable_done > 1500 && _passes != nil && [_passes count] >= 3 && (busy++ % 40) == 0 && snaps < 6)
 				rw_snap_surface(_drawableSurface, ++snaps);
 		}
 		CFRelease(_drawableSurface);

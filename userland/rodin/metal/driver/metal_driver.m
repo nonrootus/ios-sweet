@@ -3178,12 +3178,19 @@ static NSMutableDictionary *rw_pipeline_cache;
 	 * window server's wallpaper and other decoded pictures. An Apple GPU samples it as RGB; here it is a BGRA8 copy
 	 * converted on the CPU, and converted again when the surface changes. Refused, the home screen was lime green.
 	 */
-	if (([d pixelFormat] == 500 || [d pixelFormat] == 520) && p == 0 && IOSurfaceGetPlaneCount((IOSurfaceRef)s) == 2 &&
-	    [d textureType] == MTLTextureType2D) {
+	/* ... and a 4:2:0 biplanar surface asked for as BGRA8 (xnu103: an app's launch snapshot, 787x1705, its 800-byte
+	 * luma rows refused as BGRA rows) */
+	BOOL ycbcr420 = IOSurfaceGetPlaneCount((IOSurfaceRef)s) == 2 &&
+	    IOSurfaceGetBytesPerElementOfPlane((IOSurfaceRef)s, 0) == 1 && IOSurfaceGetBytesPerElementOfPlane((IOSurfaceRef)s, 1) == 2 &&
+	    IOSurfaceGetWidthOfPlane((IOSurfaceRef)s, 1) * 2 >= IOSurfaceGetWidthOfPlane((IOSurfaceRef)s, 0) &&
+	    IOSurfaceGetHeightOfPlane((IOSurfaceRef)s, 1) * 2 >= IOSurfaceGetHeightOfPlane((IOSurfaceRef)s, 0);
+	if (ycbcr420 && p == 0 && [d textureType] == MTLTextureType2D &&
+	    ([d pixelFormat] == 500 || [d pixelFormat] == 520 || [d pixelFormat] == 80 || [d pixelFormat] == 81)) {
 		MTLTextureDescriptor *rgb = [[d copy] autorelease];
 		id copy;
 
-		[rgb setPixelFormat:[d pixelFormat] == 520 ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm];
+		[rgb setPixelFormat:([d pixelFormat] == 520 || [d pixelFormat] == 81) ? MTLPixelFormatBGRA8Unorm_sRGB
+										: MTLPixelFormatBGRA8Unorm];
 		copy = [self newTextureWithDescriptor:rgb];
 		if (copy != nil && [copy isKindOfClass:[HakiosMetalTexture class]]) {
 			[(HakiosMetalTexture *)copy setCopiedYCbCr];
@@ -4241,7 +4248,8 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 	rw_pipe_enter();
 	if (MESA(texture_write, _texture, (unsigned)level, (unsigned)slice, origin, size, bytes,
 			       stride, why, sizeof(why)) != 0) {
-		rw_print("writing texels: %s\n", why);
+		rw_print("writing texels: %s (texture %ux%u MTLPixelFormat %u, region %ux%u)\n", why, _shape.width, _shape.height,
+			 _shape.pixel_format, size[0], size[1]);
 	}
 	rw_pipe_leave();
 }

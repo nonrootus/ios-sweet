@@ -3257,6 +3257,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
    /* rodin: the scissor set above is only applied with this on. Without it every -setScissorRect: was ignored:
     * an opening or closing app's content ran past its card to the bottom of the screen (xnu112's video) */
    rst.scissor = 1;
+   /* rodin: Metal's lines are one pixel wide and its points take their size from the vertex function; the rasterizer
+    * state left them at 0. CoreAnimation draws lines (its "...Lln..." pipelines) along shapes' edges, and at width 0
+    * they came out as dashes: the dashed outlines of Control Center's platters (xnu115/116). */
+   rst.line_width = 1.0f;
+   rst.point_size = 1.0f;
+   rst.point_size_per_vertex = 1;
    void *rast = pipe->create_rasterizer_state(pipe, &rst);
    if (!rast) {
       say(why, why_size, "the GPU driver would not make the rasterizer state");

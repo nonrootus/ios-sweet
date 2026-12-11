@@ -3294,7 +3294,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
    if (draws_wait) {
       rc = wait_for_gpu(device, "draw", why, why_size);
    } else {
-      pipe->flush(pipe, NULL, 0);
+      /* rodin: no flush here. A flush after each draw ended the tile batch each time, so every draw of a
+       * pass was a pass of its own over the whole framebuffer (its attachments loaded and stored again),
+       * and the GPU's 4-deep queue kept the committing thread waiting: xnu111, 2.5-5 s of every 5 in
+       * -commit for 40-130 frames, 0.4 ms a draw. The draws of a pass are one batch now; the command
+       * buffer's rwa_finish flushes, and panfrost flushes a batch whose output a later one reads. */
       rc = 0;
    }
 

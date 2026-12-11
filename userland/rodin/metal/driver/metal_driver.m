@@ -6310,9 +6310,11 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		_drawableSurface = NULL;
 	}
 	{
-		static unsigned cbs_done;
+		static unsigned cbs_done, multi_dumped;
 		cbs_done++;
-		if (cbs_done <= 3)
+		/* rodin: and the first 12 command buffers of more than one pass (blurs, shadows, masks: offscreen passes
+		 * feeding the drawable's), which the first three frames of a boot never have */
+		if (cbs_done <= 3 || (_passes != nil && [_passes count] > 1 && multi_dumped++ < 12))
 			rw_dump_passes(_passes, cbs_done);
 		[_passes release];
 		_passes = nil;

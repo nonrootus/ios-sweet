@@ -79,13 +79,14 @@ struct rwa_device {
  * (already specialised: the function constants are in it) and the entry point. The build's date and time are in the
  * key, so a library built later does not read what an earlier one wrote. */
 #define RODIN_AIR_CACHE "/private/var/tmp/rodin-mesa/air"
+static void registered_constants_fold(const void *bitcode, uint64_t *h1, uint64_t *h2);
 
 static void
 air_cache_path(const void *bitcode, size_t size, const char *entry, char path[256])
 {
    /* two 64-bit FNV-1a hashes of different seeds over the build stamp, the bitcode and the entry point, and the
     * bitcode's length: 128 bits, enough to tell CoreAnimation's few hundred specialisations apart */
-   static const char stamp[] = __DATE__ " " __TIME__ " air-cache 1";
+   static const char stamp[] = __DATE__ " " __TIME__ " air-cache 2";
    uint64_t h1 = 0xcbf29ce484222325ull, h2 = 0x84222325cbf29ce4ull;
    const unsigned char *parts[3] = { (const unsigned char *)stamp, bitcode, (const unsigned char *)entry };
    size_t lens[3] = { sizeof(stamp), size, entry ? strlen(entry) + 1 : 0 };
@@ -95,6 +96,10 @@ air_cache_path(const void *bitcode, size_t size, const char *entry, char path[25
          h2 = (h2 ^ parts[k][i]) * 0x100000001b3ull;
          h2 ^= h2 >> 29;
       }
+   /* and the function constants' values, which are not in the bitcode but registered beside it
+    * (rwa_constants_register): without them every specialisation of one module shared one entry, and xnu121
+    * drew every CoreAnimation layer with the first one's shader */
+   registered_constants_fold(bitcode, &h1, &h2);
    snprintf(path, 256, RODIN_AIR_CACHE "/%016llx%016llx-%zx.nir", (unsigned long long)h1, (unsigned long long)h2,
             size);
 }
@@ -1509,6 +1514,34 @@ rwa_constants_register(const void *bitcode, size_t size, const struct rwa_consta
 }
 
 /* air_module_function_constants, with the values a driver registered for these bytes put in */
+/* rodin: the function constants registered for this bitcode, folded into the translation cache's key */
+static void
+registered_constants_fold(const void *bitcode, uint64_t *h1, uint64_t *h2)
+{
+   const uint8_t *p = bitcode;
+   simple_mtx_lock(&registered_lock);
+   for (unsigned r = 0; r < num_registered; r++) {
+      const struct registered_constants *reg = &registered[r];
+      if (p < reg->bitcode || p >= reg->bitcode + reg->size)
+         continue;
+      for (unsigned k = 0; k < reg->count; k++) {
+         const struct rwa_constant *c = &reg->values[k];
+         uint32_t head[2] = { c->index, c->size };
+         const unsigned char *parts[2] = { (const unsigned char *)head, c->bytes };
+         size_t lens[2] = { sizeof(head), MIN2(c->size, sizeof(c->bytes)) };
+         for (unsigned j = 0; j < 2; j++)
+            for (size_t i = 0; i < lens[j]; i++) {
+               *h1 = (*h1 ^ parts[j][i]) * 0x100000001b3ull;
+               *h2 = (*h2 ^ parts[j][i]) * 0x100000001b3ull;
+               *h2 ^= *h2 >> 29;
+            }
+      }
+      *h1 ^= 0x9e3779b97f4a7c15ull * (reg->count + 1);
+      break;
+   }
+   simple_mtx_unlock(&registered_lock);
+}
+
 static unsigned
 module_constants(void *mem_ctx, const void *bitcode, size_t size,
                  struct air_constant_value **out)

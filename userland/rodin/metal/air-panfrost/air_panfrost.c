@@ -2949,6 +2949,21 @@ rwa_render_create(struct rwa_device *device, const void *vertex_bitcode, size_t 
       rt->colormask = ((b->write_mask & 8) >> 3) | ((b->write_mask & 4) >> 1) |
                       ((b->write_mask & 2) << 1) | ((b->write_mask & 1) << 3);
       render->color_write_masks |= b->write_mask << (4 * i);
+      /* rodin: an attachment this pipeline does not write (MTLColorWriteMaskNone), kept by blending (src * 0 +
+       * dst * 1) under a full mask instead. A colormask of 0 turns the render target off for the draw on
+       * Valhall, and a framebuffer fetch of it then reads zero: xnu106's mtest, draw 2 fetching colour 1 with
+       * colour 1 masked off -- which is how CoreAnimation draws every shadow, mask and rounded corner. */
+      if (b->write_mask == 0 && shape->color_count > 1) {
+         rt->colormask = PIPE_MASK_RGBA;
+         rt->blend_enable = 1;
+         rt->rgb_func = PIPE_BLEND_ADD;
+         rt->rgb_src_factor = PIPE_BLENDFACTOR_ZERO;
+         rt->rgb_dst_factor = PIPE_BLENDFACTOR_ONE;
+         rt->alpha_func = PIPE_BLEND_ADD;
+         rt->alpha_src_factor = PIPE_BLENDFACTOR_ZERO;
+         rt->alpha_dst_factor = PIPE_BLENDFACTOR_ONE;
+         continue;
+      }
       if (!b->blending_enabled)
          continue;
       unsigned sf, df, asf, adf;

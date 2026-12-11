@@ -160,6 +160,7 @@ rw_say_slow_buffer(unsigned draws, unsigned dispatches, unsigned blits, uint64_t
 }
 #import <Metal/Metal.h>          /* for MTLSize and the public enumerations, nothing private */
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -803,6 +804,10 @@ mesa_available(void)
 		return mesa.handle != NULL;
 	}
 	tried = true;
+	/* rodin: Mesa's shader disk cache (panfrost keeps its compiled variants there), somewhere that survives a reboot
+	 * and backboardd may write: the second boot's first frames need not compile what the first boot did */
+	mkdir("/private/var/tmp/rodin-mesa", 0755);
+	setenv("MESA_SHADER_CACHE_DIR", "/private/var/tmp/rodin-mesa", 0);
 	mesa.handle = dlopen("/sweet/lib/libhakios-air.dylib", RTLD_NOW);
 	if (mesa.handle == NULL) {
 		rw_print("no compiler library: %s\n", dlerror());
@@ -2312,7 +2317,8 @@ static NSMutableDictionary *rw_pipeline_cache;
 		mach_timebase_info_data_t tb;
 		mach_timebase_info(&tb);
 		uint64_t ms = (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000000ull;
-		if (ms >= 1000) {
+		static unsigned said_parts;
+		if (ms >= 50 && said_parts++ < 40) {   /* rodin: from 50 ms (the first-open stalls are ~90 ms each) */
 			double part[5];
 			mesa.render_times(render, part);
 			rw_print("  ... of which: fragment %.0f ms, vertex %.0f, link %.0f, compiled %.0f + %.0f, "

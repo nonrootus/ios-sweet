@@ -50,6 +50,7 @@
 #include "util/format/u_format.h"
 #include "util/u_sampler.h"
 #include "util/u_gen_mipmap.h"
+#include "util/os_time.h"
 
 /* ---- the objects ---------------------------------------------------------------------------- */
 
@@ -2813,6 +2814,9 @@ rwa_render_create(struct rwa_device *device, const void *vertex_bitcode, size_t 
       }
    }
 
+   /* rodin: where a pipeline's time goes, in times_ms: fragment translated, vertex translated, the passes between,
+    * vertex compiled, fragment compiled (rwa_render_times; the driver prints them for a slow pipeline) */
+   int64_t rt0 = os_time_get_nano();
    /* the fragment function, then the vertex function, both through the frontend the kernels use */
    const char *error = NULL;
    struct air_constant_value *ffc = NULL;
@@ -2846,8 +2850,12 @@ rwa_render_create(struct rwa_device *device, const void *vertex_bitcode, size_t 
    unsigned nvfc = module_constants(render->mem_ctx, vertex_bitcode, vertex_size, &vfc);
    const struct air_to_nir_options vopts = { .constants = vfc, .num_constants = nvfc,
                                              .stage_in = &si };
+   int64_t rt1 = os_time_get_nano();
+   render->times_ms[0] = (rt1 - rt0) / 1e6;
    nir_shader *vs = air_to_nir(render->mem_ctx, vertex_bitcode, vertex_size, vertex_entry, &vopts,
                                device->nir_options, &render->vinfo, &error);
+   int64_t rt2 = os_time_get_nano();
+   render->times_ms[1] = (rt2 - rt1) / 1e6;
    if (!vs) {
       say(why, why_size, "%s", error ? error : "the vertex module could not be translated");
       goto fail;
@@ -3066,10 +3074,15 @@ rwa_render_create(struct rwa_device *device, const void *vertex_bitcode, size_t 
    nir_shader *vs_clone = nir_shader_clone(NULL, vs), *fs_clone = nir_shader_clone(NULL, fs);
    NIR_PASS(_, vs_clone, nir_lower_bit_size, rodin_widen_half, NULL);
    NIR_PASS(_, fs_clone, nir_lower_bit_size, rodin_widen_half, NULL);
+   int64_t rt3 = os_time_get_nano();
+   render->times_ms[2] = (rt3 - rt2) / 1e6;
    render->vs_cso = pipe->create_vs_state(pipe, &(struct pipe_shader_state){
       .type = PIPE_SHADER_IR_NIR, .ir.nir = vs_clone });
+   int64_t rt4 = os_time_get_nano();
+   render->times_ms[3] = (rt4 - rt3) / 1e6;
    render->fs_cso = pipe->create_fs_state(pipe, &(struct pipe_shader_state){
       .type = PIPE_SHADER_IR_NIR, .ir.nir = fs_clone });
+   render->times_ms[4] = (os_time_get_nano() - rt4) / 1e6;
    if (!render->vs_cso || !render->fs_cso) {
       say(why, why_size, "the GPU driver would not compile the pipeline's %s",
           !render->vs_cso ? "vertex function" : "fragment function");

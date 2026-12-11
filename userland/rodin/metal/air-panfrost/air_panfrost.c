@@ -3199,10 +3199,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
    pipe->set_viewport_states(pipe, 0, 1, &vp);
    struct pipe_scissor_state sc = { .minx = 0, .miny = 0, .maxx = w, .maxy = h };
    if (draw->scissor) {
-      sc.minx = draw->scissor[0];
-      sc.miny = draw->scissor[1];
-      sc.maxx = draw->scissor[0] + draw->scissor[2];
-      sc.maxy = draw->scissor[1] + draw->scissor[3];
+      sc.minx = MIN2(draw->scissor[0], w);
+      sc.miny = MIN2(draw->scissor[1], h);
+      sc.maxx = MIN2(draw->scissor[0] + draw->scissor[2], w);
+      sc.maxy = MIN2(draw->scissor[1] + draw->scissor[3], h);
    }
    pipe->set_scissor_states(pipe, 0, 1, &sc);
 
@@ -3227,6 +3227,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
    rst.offset_clamp = draw->depth_bias_clamp;
    rst.half_pixel_center = 1;
    rst.bottom_edge_rule = 1;
+   /* rodin: the scissor set above is only applied with this on. Without it every -setScissorRect: was ignored:
+    * an opening or closing app's content ran past its card to the bottom of the screen (xnu112's video) */
+   rst.scissor = 1;
    void *rast = pipe->create_rasterizer_state(pipe, &rst);
    if (!rast) {
       say(why, why_size, "the GPU driver would not make the rasterizer state");

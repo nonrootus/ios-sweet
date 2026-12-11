@@ -5362,31 +5362,32 @@ rw_scan_surface(IOSurfaceRef surface, unsigned frame)
  * a camera does not catch.
  */
 static void
-rw_snap_surface(IOSurfaceRef surface, unsigned snap)
+rw_snap_surface(IOSurfaceRef surface, unsigned snap, size_t step, size_t y0, size_t y1)
 {
-	/* rodin: every 4th pixel (xnu109's every 8th could not show a window's edge), a row in two lines of half
-	 * the width each: "snap N row R part P: ..." */
+	/* rodin: every step'th pixel of rows y0..y1, a row in parts of 140 pixels: "snap N row R part P: ..." (R counts
+	 * from y0) */
 	static const char hex[] = "0123456789abcdef";
-	const size_t step = 4;
 	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess)
 		return;
 	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
 	size_t bpr = IOSurfaceGetBytesPerRow(surface), w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface);
-	if (base != NULL && bpr >= 4 * w) {
-		size_t cols = (w + step - 1) / step, half = (cols + 1) / 2;
-		rw_print("snap %u begin %zux%zu step %zu\n", snap, cols, (h + step - 1) / step, step);
-		char row[(1220 / 4 / 2 + 2) * 3 + 1];
-		for (size_t y = 0; y < h; y += step) {
-			for (unsigned part = 0; part < 2; part++) {
+	if (y1 > h)
+		y1 = h;
+	if (base != NULL && bpr >= 4 * w && y0 < y1) {
+		size_t cols = (w + step - 1) / step, parts = (cols + 139) / 140;
+		rw_print("snap %u begin %zux%zu step %zu from row %zu\n", snap, cols, (y1 - y0 + step - 1) / step, step, y0);
+		char row[140 * 3 + 1];
+		for (size_t y = y0; y < y1; y += step) {
+			for (size_t part = 0; part < parts; part++) {
 				size_t n = 0;
-				for (size_t c = part * half; c < cols && c < (part + 1) * half && n + 3 < sizeof(row); c++) {
+				for (size_t c = part * 140; c < cols && c < (part + 1) * 140; c++) {
 					const uint8_t *px = base + y * bpr + c * step * 4;   /* B G R A */
 					row[n++] = hex[px[2] >> 4];
 					row[n++] = hex[px[1] >> 4];
 					row[n++] = hex[px[0] >> 4];
 				}
 				row[n] = '\0';
-				rw_print("snap %u row %zu part %u: %s\n", snap, y / step, part, row);
+				rw_print("snap %u row %zu part %zu: %s\n", snap, (y - y0) / step, part, row);
 			}
 		}
 		rw_print("snap %u end\n", snap);
@@ -6416,11 +6417,17 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		/* rodin: pictures of frames with three passes or more (an animation's effects), past the boot's first 100
 		 * frames: every 4th of them, 16 at most */
 		{
-			static unsigned busy, snaps;
-			/* (xnu113: the first 6 fell on the lock screen; Control Center's edges are what is wanted now: past the
-			 * first 1500 frames, every 40th busy one) */
-			if (drawable_done > 1500 && _passes != nil && [_passes count] >= 3 && (busy++ % 40) == 0 && snaps < 6)
-				rw_snap_surface(_drawableSurface, ++snaps);
+			/* (xnu114: frames by count fell on other screens.) By the clock now: from 60 s after the first frame,
+			 * one every 8 s, 4 of them, rows 600..1300 at every 2nd pixel -- where Control Center's platters are,
+			 * whose edges came out dashed */
+			static uint64_t first, last;
+			static unsigned snaps;
+			if (first == 0)
+				first = mach_absolute_time();
+			if (snaps < 4 && rw_us_since(first) > 60000000ull && (last == 0 || rw_us_since(last) > 8000000ull)) {
+				last = mach_absolute_time();
+				rw_snap_surface(_drawableSurface, ++snaps, 2, 600, 1300);
+			}
 		}
 		CFRelease(_drawableSurface);
 		_drawableSurface = NULL;

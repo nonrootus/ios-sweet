@@ -68,6 +68,26 @@ struct rwa_device {
    struct pipe_framebuffer_state fb_bound;
 };
 
+/* rodin: the bit size nir_lower_bit_size is to do an instruction in: a float operation whose result and operands are
+ * all 16-bit floats, in 32 (conversions, comparisons and packing are left as they are) */
+static unsigned
+rodin_widen_half(const nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return 0;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   if (alu->def.bit_size != 16 || nir_alu_type_get_base_type(info->output_type) != nir_type_float ||
+       nir_alu_type_get_type_size(info->output_type) != 0)
+      return 0;
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      if (nir_alu_type_get_base_type(info->input_types[i]) != nir_type_float ||
+          nir_alu_type_get_type_size(info->input_types[i]) != 0 || nir_src_bit_size(alu->src[i].src) != 16)
+         return 0;
+   }
+   return 32;
+}
+
 /* whether two framebuffer states name the same surfaces, so the pipe can keep its batch */
 static bool
 fb_same(const struct pipe_framebuffer_state *a, const struct pipe_framebuffer_state *b)
@@ -3007,11 +3027,18 @@ rwa_render_create(struct rwa_device *device, const void *vertex_bitcode, size_t 
       goto fail;
    }
 
-   /* the shaders: the CSOs take their own clones, and the translated functions stay with mem_ctx */
+   /* the shaders: the CSOs take their own clones, and the translated functions stay with mem_ctx.
+    * rodin: their half-precision float arithmetic done in 32 bits (rodin_widen_half). CoreAnimation's "lph" shaders
+    * place a shape's inner part and its anti-aliased rim with half arithmetic; on the Mali, true fp16, the two did
+    * not meet and left one-pixel gaps the wallpaper showed through (xnu115: Control Center's platters outlined in
+    * dashed light lines, diagonal ticks at the corners). */
+   nir_shader *vs_clone = nir_shader_clone(NULL, vs), *fs_clone = nir_shader_clone(NULL, fs);
+   NIR_PASS(_, vs_clone, nir_lower_bit_size, rodin_widen_half, NULL);
+   NIR_PASS(_, fs_clone, nir_lower_bit_size, rodin_widen_half, NULL);
    render->vs_cso = pipe->create_vs_state(pipe, &(struct pipe_shader_state){
-      .type = PIPE_SHADER_IR_NIR, .ir.nir = nir_shader_clone(NULL, vs) });
+      .type = PIPE_SHADER_IR_NIR, .ir.nir = vs_clone });
    render->fs_cso = pipe->create_fs_state(pipe, &(struct pipe_shader_state){
-      .type = PIPE_SHADER_IR_NIR, .ir.nir = nir_shader_clone(NULL, fs) });
+      .type = PIPE_SHADER_IR_NIR, .ir.nir = fs_clone });
    if (!render->vs_cso || !render->fs_cso) {
       say(why, why_size, "the GPU driver would not compile the pipeline's %s",
           !render->vs_cso ? "vertex function" : "fragment function");

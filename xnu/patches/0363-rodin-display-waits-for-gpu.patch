@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
-index e320bca..ec42733 100644
+index e320bca..e35e6c3 100644
 --- a/iokit/Kernel/arm/RodinMali.cpp
 +++ b/iokit/Kernel/arm/RodinMali.cpp
 @@ -230,6 +230,7 @@ struct RMGroup {
@@ -18,7 +18,25 @@ index e320bca..ec42733 100644
  	vm->groups++;
  	uint32_t zmcu = 0;
  	uint64_t zpa = 0;
-@@ -2243,6 +2245,50 @@ rodin_mali_complete(void)
+@@ -1675,6 +1677,17 @@ dram_rate(uint32_t *raw)
+ 	if (!nao || !ao) {
+ 		return 0;
+ 	}
++	/* 0363: how DVFSRC (the hardware that picks the DRAM's and Vcore's level from everybody's requests) stands, read
++	 * once: the registers of the vendor's mtk-dvfsrc.c, mt6899_regs */
++	static bool dvfsrc_told;
++	vm_offset_t dv = dvfsrc_told ? 0 : ml_io_map(0x1c00f000, 0x1000);
++	dvfsrc_told = true;
++	if (dv) {
++		auto d = [&](uint32_t o) { return *(volatile uint32_t *)(dv + o); };
++		IOLog("RODIN DVFSRC: control %08x, level %08x, gear %08x, requests %08x %08x, bandwidth %08x peak %08x hrt %08x emi "
++		    "%08x force %08x, vcore %08x, halt %08x\n", d(0x0), d(0x5f0), d(0x6ac), d(0x18), d(0x604), d(0x1e8), d(0x1f4),
++		    d(0x20c), d(0x96c), d(0x200), d(0x80), d(0xc4));
++	}
+ 	const uint32_t sel = *(volatile uint32_t *)(ao + 0xe98);
+ 	const uint32_t pll = (sel >> 25) & 1, shu = (sel >> 14) & 3, off = 0x700 * shu;
+ 	*raw = sel;
+@@ -2243,6 +2256,59 @@ rodin_mali_complete(void)
  	IOLockUnlock(dev_lock);
  }
  
@@ -46,6 +64,15 @@ index e320bca..ec42733 100644
 +	IOLockUnlock(dev_lock);
 +}
 +
++/* what the GPU has finished by now is taken note of (the completion thread does it every millisecond) */
++extern "C" void
++rodin_mali_look(void)
++{
++	if (rodin_mali_running() && dev_lock) {         /* the GPU may come up after the first frames */
++		rodin_mali_complete();
++	}
++}
++
 +extern "C" bool
 +rodin_mali_passed(const uint64_t marks[64])
 +{
@@ -70,23 +97,22 @@ index e320bca..ec42733 100644
  completion_thread(void *, wait_result_t)
  {
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 969dfef..5299267 100644
+index 969dfef..6189f1d 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -102,6 +102,12 @@ OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
+@@ -102,6 +102,11 @@ OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
  
  class IOMobileFramebufferUserClient;
  
 +/* rodin 0363 (RodinMali.cpp) */
 +extern "C" void rodin_mali_marks(uint64_t marks[64]);
 +extern "C" bool rodin_mali_passed(const uint64_t marks[64]);
-+extern "C" void rodin_mali_complete(void);
-+extern "C" bool rodin_mali_running(void);
++extern "C" void rodin_mali_look(void);
 +
  class AppleCLCD : public IOMobileFramebuffer {
  	OSDeclareDefaultStructors(AppleCLCD);
  
-@@ -125,6 +131,16 @@ public:
+@@ -125,6 +130,16 @@ public:
  	bool          fConsolePaused;
  	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
  	bool          fDirty;
@@ -103,12 +129,12 @@ index 969dfef..5299267 100644
  	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
  	bool          fPowerOff;      /* RequestPowerChange(0) */
  	uint32_t      fFadeStep;      /* fade-out steps done while off */
-@@ -266,12 +282,18 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -266,12 +281,18 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		0, 0,
  	};
  
-+	if (fb->fWaiting && rodin_mali_running()) {
-+		rodin_mali_complete();          /* rodin 0363: what is done by now */
++	if (fb->fWaiting) {
++		rodin_mali_look();          /* rodin 0363: what is done by now */
 +	}
  	IOLockLock(fb->fLock);
  	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
@@ -122,7 +148,7 @@ index 969dfef..5299267 100644
  	if (fb->fPowerOff) {
  		/* Fade out: halve every channel each vsync, then black, then idle. */
  		uint32_t step = fb->fFadeStep;
-@@ -290,6 +312,23 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -290,6 +311,23 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
  		return;
  	}
@@ -146,7 +172,7 @@ index 969dfef..5299267 100644
  	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
  	uint8_t *rec = NULL;
  	if (flush) {
-@@ -313,7 +352,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -313,7 +351,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		total += us;
  		longest = us > longest ? us : longest;
  		if (++copies == 300) {
@@ -158,7 +184,7 @@ index 969dfef..5299267 100644
  			copies = longest = 0;
  			total = 0;
  		}
-@@ -354,6 +396,19 @@ get32(const uint8_t *p, uint32_t off)
+@@ -354,6 +395,19 @@ get32(const uint8_t *p, uint32_t off)
  static uint32_t sweet_fb_swaps_logged;
  static uint64_t sweet_fb_swap_count;
  
@@ -178,7 +204,7 @@ index 969dfef..5299267 100644
  /* Copy each enabled layer's surface into the panel memory (no scaling). */
  /*
   * A swap only records the frame: copying 10 MB into the panel on every
-@@ -364,9 +419,25 @@ static uint64_t sweet_fb_swap_count;
+@@ -364,9 +418,25 @@ static uint64_t sweet_fb_swap_count;
  void
  AppleCLCD::swap(const uint8_t *rec)
  {

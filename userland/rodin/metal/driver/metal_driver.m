@@ -122,6 +122,50 @@ rw_dumps(void)
 	return on != 0;
 }
 
+/*
+ * rodin: -commit does not wait for the GPU in the window server: a serial queue waits for each command buffer's fence in
+ * turn and ends it (slot, shared events, handlers), while the render thread records the next frame. xnu125: 3 ms of
+ * recording and 9 ms of waiting a frame, one after the other. The window server shows a frame when the shared event its
+ * command buffer signals gets its value, so the display still waits for the GPU. Only backboardd: an application's
+ * frame goes to another process at its -present, which waits for nothing. Boot-arg metal_async=0: every commit waits.
+ */
+static bool
+rw_async(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		const char *me = getprogname();
+		bool off = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_async=0") != NULL;
+		on = !off && me != NULL && strcmp(me, "backboardd") == 0;
+	}
+	return on != 0;
+}
+
+/* the state of a command buffer that two threads look at: its handlers' lists, and whether it is done */
+static pthread_mutex_t rw_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rw_cb_done = PTHREAD_COND_INITIALIZER;
+/* [0] waits for the fences; [1] frees the buffers behind it (that takes rw_pipe_lock, which a frame being recorded
+ * holds); [2] runs the handlers of a queue that named no completion queue */
+static dispatch_queue_t
+rw_queue(unsigned which)
+{
+	static dispatch_queue_t queues[3];
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		dispatch_queue_attr_t fast = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+		                                                                     QOS_CLASS_USER_INTERACTIVE, 0);
+		queues[0] = dispatch_queue_create("hakiosmetal.fences", fast);
+		queues[1] = dispatch_queue_create("hakiosmetal.free", DISPATCH_QUEUE_SERIAL);
+		queues[2] = dispatch_queue_create("hakiosmetal.handlers", fast);
+	});
+	return queues[which];
+}
+/* for the report (under rw_cb_lock): buffers ended by the fence queue, how long they were with the GPU, the most at once */
+static uint64_t rw_n_async, rw_us_gpu;
+static unsigned rw_in_flight, rw_most_in_flight;
+
 /* rodin: where a frame's time goes, summed and said every 5 seconds (rw_frame_report): microseconds */
 static uint64_t rw_us_lock, rw_us_replay, rw_us_back, rw_us_worst, rw_n_passes, rw_us_tex;
 static uint64_t rw_us_commit, rw_us_finish, rw_us_pipeline, rw_n_commits, rw_n_drawables, rw_n_pipelines, rw_n_draws;
@@ -806,6 +850,8 @@ static struct {
 	void (*depth_stencil_destroy)(struct rwa_depth_stencil *);
 	int (*finish)(struct rwa_device *, char *, size_t);
 	void (*finish_times)(double *);   /* rodin */
+	int (*submit)(struct rwa_device *, void **, char *, size_t);        /* rodin: these two or neither */
+	int (*submit_wait)(struct rwa_device *, void *, char *, size_t);
 	void (*draw_wait)(int);
 	void (*constants_register)(const void *, size_t, const struct rwa_constant *, unsigned);
 	/* rwa_linked_register: what a pipeline links into a stage (MTLLinkedFunctions) */
@@ -888,6 +934,8 @@ mesa_available(void)
 	*(void **)&mesa.finish = dlsym(mesa.handle, "rwa_finish");
 	*(void **)&mesa.draw_wait = dlsym(mesa.handle, "rwa_draw_wait");
 	*(void **)&mesa.finish_times = dlsym(mesa.handle, "rwa_finish_times");
+	*(void **)&mesa.submit = dlsym(mesa.handle, "rwa_submit");
+	*(void **)&mesa.submit_wait = dlsym(mesa.handle, "rwa_submit_wait");
 	*(void **)&mesa.constants_register = dlsym(mesa.handle, "rwa_constants_register");
 	*(void **)&mesa.linked_register = dlsym(mesa.handle, "rwa_linked_register");
 	/* the lock on the library's Gallium context, handed to it: with it a render pipeline is
@@ -1364,6 +1412,8 @@ rw_function_handle(id device, NSArray *linked, id function)
 - (instancetype)initWithHakiosQueue:(HakiosMetalCommandQueue *)queue;
 - (void)recordWork:(HakiosMetalWork *)work;
 - (id)device;
+- (void)rodinEnd;
+- (void)rodinFinished:(int)unfinished why:(const char *)why;
 @end
 
 @interface HakiosMetalComputeEncoder : _MTLCommandEncoder
@@ -1611,6 +1661,7 @@ rw_bisect_within(void)
 - (void)setCopiedYCbCr;
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row;
 - (void)writeBackToSurface;
+- (BOOL)needsWriteBack;         /* rodin: is it a copy that -writeBackToSurface writes back? */
 @property (readonly) struct rwa_texture *mesaTexture;
 /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
  * byte per texel. Metal's own -getBytes: has no aspect to name and the compiler library
@@ -4164,6 +4215,11 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
  * command buffer once its work has finished, for each copy it drew or blitted into. The surface's
  * new seed and contents are taken as the copy's, so the copy is not taken back in again.
  */
+- (BOOL)needsWriteBack
+{
+	return _copiedFromBuffer != nil || (_copiedFrom != NULL && _copiedPlane == 0 && !_copiedYCbCr);
+}
+
 - (void)writeBackToSurface
 {
 	if (_copiedFromBuffer != nil) {
@@ -5218,14 +5274,14 @@ hakios_clear_semaphore_debt(id commandBuffer)
 
 - (void)hakiosTookSlot
 {
-	_outstanding++;
+	__atomic_add_fetch(&_outstanding, 1, __ATOMIC_RELAXED);   /* rodin: the fence queue returns slots too */
 	_made++;
 }
 
 - (void)hakiosReturnedSlot
 {
-	if (_outstanding > 0) {
-		_outstanding--;
+	if (__atomic_load_n(&_outstanding, __ATOMIC_RELAXED) > 0) {
+		__atomic_sub_fetch(&_outstanding, 1, __ATOMIC_RELAXED);
 	}
 	_returned++;
 }
@@ -5560,6 +5616,24 @@ rw_dump_passes(NSMutableArray *passes, unsigned frame)
 	}
 }
 
+static void
+rw_free_buffer(void *buffer)
+{
+	@autoreleasepool {
+		[(id)buffer release];
+	}
+}
+
+static void
+rw_end_buffer(void *buffer)
+{
+	@autoreleasepool {
+		[(HakiosMetalCommandBuffer *)buffer rodinEnd];
+	}
+	/* what it held is freed under the recording's lock: not on this queue, the next fence is waiting */
+	dispatch_async_f(rw_queue(1), buffer, rw_free_buffer);
+}
+
 @implementation HakiosMetalCommandBuffer {
 	HakiosMetalCommandQueue *_queue;
 	NSMutableArray *_work;
@@ -5569,6 +5643,10 @@ rw_dump_passes(NSMutableArray *passes, unsigned frame)
 	NSMutableArray *_scheduled, *_completed;   /* handler blocks, copied to the heap */
 	NSMutableArray *_signals;       /* { event, value } pairs, set once the work is done */
 	NSUInteger _protectionOptions;  /* what the window server asked for; see -setProtectionOptions: */
+	void *_fence;                   /* rodin: the GPU's end of this buffer, while the fence queue has it */
+	uint64_t _submittedAt;
+	BOOL _async, _done;             /* handed to the fence queue; and done with there (rw_cb_lock) */
+	BOOL _delivered;                /* the handlers were called: one added now is called at once (rw_cb_lock) */
 }
 
 /*
@@ -5834,6 +5912,15 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		}
 	}
 	_status = RW_CB_COMMITTED;
+	BOOL async = rw_async() && mesa.submit != NULL && mesa.submit_wait != NULL && mesa.draw_wait != NULL;
+	for (HakiosMetalWork *work in _work) {
+		/* an indirect draw's arguments are read here, by the CPU: what wrote them has to be done (the buffers
+		 * before this one were waited for at their own commits before) */
+		if (rw_async() && work->indirectBuffer != nil && mesa.finish != NULL) {
+			(void)MESA(finish, [[_queue device] mesaDevice], why, sizeof(why));
+			break;
+		}
+	}
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit != 0) {
 			if (!rw_run_blit(work, why, sizeof(why))) {
@@ -5936,6 +6023,31 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	}
 	rw_us_lock += rw_us_since(mach_absolute_time() - (t0 - t_wait));
 	rw_us_replay += rw_us_since(t0);
+	/* rodin: one whose result the CPU has to copy into a surface is waited for here, as before */
+	for (HakiosMetalWork *work in _work) {
+		if (!async) {
+			break;
+		}
+		if (work->blit != 0) {
+			async = ![work->blitTo isKindOfClass:[HakiosMetalTexture class]] ||
+				![(HakiosMetalTexture *)work->blitTo needsWriteBack];
+			continue;
+		}
+		for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
+			if ([work->color[i] isKindOfClass:[HakiosMetalTexture class]] &&
+			    [(HakiosMetalTexture *)work->color[i] needsWriteBack]) {
+				async = NO;
+			}
+		}
+	}
+	/* (an empty buffer, an event alone, ends in its turn behind the others) */
+	if (async && ([_work count] == 0 ||
+		      MESA(submit, [[_queue device] mesaDevice], &_fence, why, sizeof(why)) == 0)) {
+		_status = RW_CB_SCHEDULED;
+		_submittedAt = mach_absolute_time();
+		goto done;
+	}
+	async = NO;
 	/* the draws of this command buffer, submitted together and waited for once (rwa_draw_wait(false)) */
 	if (mesa.draw_wait != NULL && mesa.finish != NULL && [_work count] != 0 &&
 	    MESA(finish, [[_queue device] mesaDevice], why, sizeof(why)) != 0) {
@@ -5994,10 +6106,26 @@ done:
 			         (unsigned long long)rw_n_passes, (unsigned long long)(rw_us_worst / 1000));
 			rw_print("  ... constants off the GPU's alignment: %.0f given as read, %.0f copied whole (%.0f MB)\n",
 			         gpu[2], gpu[3], gpu[4]);
+			pthread_mutex_lock(&rw_cb_lock);
+			uint64_t ended = rw_n_async, with_gpu = rw_us_gpu;
+			unsigned most = rw_most_in_flight;
+			rw_n_async = rw_us_gpu = 0;
+			rw_most_in_flight = rw_in_flight;
+			pthread_mutex_unlock(&rw_cb_lock);
+			rw_print("  ... ended without holding up the commit: %llu, %.1f ms each from submission to end, at most %u at "
+			         "once\n", (unsigned long long)ended, ended != 0 ? with_gpu / 1000.0 / ended : 0.0, most);
 			rw_us_lock = rw_us_replay = rw_us_back = rw_us_worst = rw_n_passes = rw_us_tex = 0;
 			rw_us_commit = rw_us_finish = rw_us_pipeline = rw_n_commits = rw_n_drawables = rw_n_pipelines = rw_n_draws = 0;
 			report_at = mach_absolute_time();
 		}
+	}
+	if (async) {
+		[self rodinEndLater];
+		return;
+	}
+	if (rw_async()) {
+		/* what was handed over before this one ends before this one */
+		dispatch_sync(rw_queue(0), ^{ });
 	}
 	/* The queue's slot goes back here and on every way out of this method, a failed draw
 	 * included: a buffer that errored is as finished as one that drew, and a slot kept
@@ -6005,6 +6133,45 @@ done:
 	[self hakiosReturnSlot];
 	/* and only then the handlers, so that a handler which makes the next command buffer
 	 * is not waiting for a slot this one still holds */
+	[self hakiosDeliverHandlers];
+}
+
+/* The scheduled handlers now; the rest on the fence queue, which keeps this buffer until then. */
+- (void)rodinEndLater
+{
+	pthread_mutex_lock(&rw_cb_lock);
+	NSArray *scheduled = _scheduled;
+	_scheduled = nil;
+	_async = YES;
+	rw_in_flight++;
+	rw_most_in_flight = MAX(rw_most_in_flight, rw_in_flight);
+	pthread_mutex_unlock(&rw_cb_lock);
+	[self retain];
+	for (id handler in scheduled) {
+		[self hakiosDeliver:(void (^)(id))handler];
+	}
+	[scheduled release];
+	dispatch_async_f(rw_queue(0), self, rw_end_buffer);
+}
+
+- (void)rodinEnd
+{
+	char why[256] = { 0 };
+	void *fence = _fence;
+
+	_fence = NULL;
+	/* not through MESA(): rw_pipe_lock is the recording's, and this wait is as long as a frame */
+	int unfinished = fence != NULL ? mesa.submit_wait([[_queue device] mesaDevice], fence, why, sizeof(why)) : 0;
+	uint64_t us = rw_us_since(_submittedAt);
+	[self rodinFinished:unfinished why:why];
+	pthread_mutex_lock(&rw_cb_lock);
+	_done = YES;
+	rw_in_flight--;
+	rw_n_async++;
+	rw_us_gpu += us;
+	pthread_cond_broadcast(&rw_cb_done);
+	pthread_mutex_unlock(&rw_cb_lock);
+	[self hakiosReturnSlot];
 	[self hakiosDeliverHandlers];
 }
 
@@ -6504,6 +6671,14 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 {
 	char why[512] = { 0 };
 
+	if (_async) {
+		pthread_mutex_lock(&rw_cb_lock);
+		while (!_done) {
+			pthread_cond_wait(&rw_cb_done, &rw_cb_lock);
+		}
+		pthread_mutex_unlock(&rw_cb_lock);
+		return;
+	}
 	if (_status == RW_CB_ERROR) {
 		return;
 	}
@@ -6512,6 +6687,12 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	int unfinished = MESA(finish, [[_queue device] mesaDevice], why, sizeof(why));
 	rw_pipe_leave();
 	rw_us_finish += rw_us_since(t_finish);
+	[self rodinFinished:unfinished why:why];
+}
+
+/* the buffer's work is over, one way or the other: its status, and what is looked at once it is */
+- (void)rodinFinished:(int)unfinished why:(const char *)why
+{
 	if (_drawableSurface != NULL)
 		rw_n_drawables++;
 	if (unfinished != 0) {
@@ -6592,6 +6773,11 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		dispatch_async(queue, ^{ handler(self); });
 		return;
 	}
+	if (rw_async()) {
+		/* a handler may commit, or wait for a later buffer: never on the queue that ends them */
+		dispatch_async(rw_queue(2), ^{ handler(self); });
+		return;
+	}
 	handler(self);
 }
 
@@ -6617,20 +6803,25 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	if (handler == NULL) {
 		return;
 	}
-	if (_status >= RW_CB_SCHEDULED) {
+	pthread_mutex_lock(&rw_cb_lock);
+	BOOL late = _delivered;
+	if (!late) {
+		if (_completed == nil) {
+			_completed = [[NSMutableArray alloc] init];
+		}
+		[_completed addObject:[[handler copy] autorelease]];
+	}
+	pthread_mutex_unlock(&rw_cb_lock);
+	if (late) {
 		[self hakiosDeliver:handler];
-		return;
 	}
-	if (_completed == nil) {
-		_completed = [[NSMutableArray alloc] init];
-	}
-	[_completed addObject:[[handler copy] autorelease]];
 }
 
 /* Called from the one place the work is done. The order is Metal's: scheduled first, then
  * the fence, then completed. */
 - (void)hakiosDeliverHandlers
 {
+	pthread_mutex_lock(&rw_cb_lock);
 	NSArray *scheduled = _scheduled;
 	NSArray *completed = _completed;
 	NSArray *signals = _signals;
@@ -6638,6 +6829,8 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	_scheduled = nil;
 	_completed = nil;
 	_signals = nil;
+	_delivered = YES;
+	pthread_mutex_unlock(&rw_cb_lock);
 	for (id handler in scheduled) {
 		[self hakiosDeliver:(void (^)(id))handler];
 	}

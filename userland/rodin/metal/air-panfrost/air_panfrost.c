@@ -617,9 +617,14 @@ rwa_buffer_create(struct rwa_device *device, size_t size, char *why, size_t why_
    }
    buffer->device = device;
    buffer->size = size;
-   buffer->res = pipe_buffer_create(device->screen,
-                                    PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER,
-                                    PIPE_USAGE_STAGING, size);
+   /* rodin: persistent: `map` is the caller's pointer for the buffer's life. Without the flag panfrost gives a buffer
+    * that is written while the GPU still reads it new memory (panfrost_ptr_map), and `map` stays with the old. */
+   struct pipe_resource templ = {
+      .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .width0 = (unsigned)size, .height0 = 1, .depth0 = 1,
+      .array_size = 1, .bind = PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER, .usage = PIPE_USAGE_STAGING,
+      .flags = PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT,
+   };
+   buffer->res = device->screen->resource_create(device->screen, &templ);
    if (!buffer->res) {
       say(why, why_size, "the GPU driver would not allocate %zu bytes", size);
       free(buffer);
@@ -1467,6 +1472,35 @@ rwa_finish(struct rwa_device *device, char *why, size_t why_size)
    return wait_for_gpu(device, "outstanding work", why, why_size);
 }
 
+int
+rwa_submit(struct rwa_device *device, void **out, char *why, size_t why_size)
+{
+   struct pipe_fence_handle *fence = NULL;
+   int64_t t0 = os_time_get_nano();
+   device->pipe->flush(device->pipe, &fence, 0);
+   finish_ms[0] += (os_time_get_nano() - t0) / 1e6;
+   if (!fence) {
+      say(why, why_size, "the GPU driver gave no fence for the command buffer");
+      return -1;
+   }
+   *out = fence;
+   return 0;
+}
+
+/* The screen's side only (panfrost_fence_finish: one syncobj wait), so that the context is free for the next frame. */
+int
+rwa_submit_wait(struct rwa_device *device, void *handle, char *why, size_t why_size)
+{
+   struct pipe_fence_handle *fence = handle;
+   bool done = device->screen->fence_finish(device->screen, NULL, fence, 5000000000ull);
+   device->screen->fence_reference(device->screen, &fence, NULL);
+   if (!done) {
+      say(why, why_size, "the GPU did not finish the command buffer within five seconds");
+      return -1;
+   }
+   return 0;
+}
+
 void
 rwa_threadgroup_memory(struct rwa_compute *compute, unsigned bytes)
 {
@@ -2161,6 +2195,9 @@ rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *ds
           src_offset, src->size, dst_offset, dst->size);
       return -1;
    }
+   /* rodin: the copy is the CPU's (panfrost), in order with the draws before it only once those are done */
+   if (wait_for_gpu(src->device, "work before a buffer copy", why, why_size) < 0)
+      return -1;
    struct pipe_box box;
    u_box_1d((int)src_offset, (int)size, &box);
    src->device->pipe->resource_copy_region(src->device->pipe, dst->res, 0, (unsigned)dst_offset,
@@ -2176,6 +2213,8 @@ rwa_buffer_fill(struct rwa_buffer *dst, size_t offset, size_t size, uint8_t valu
       say(why, why_size, "a fill of %zu bytes at offset %zu of %zu", size, offset, dst->size);
       return -1;
    }
+   if (wait_for_gpu(dst->device, "work before a buffer fill", why, why_size) < 0)
+      return -1;
    uint32_t word = value * 0x01010101u;
    dst->gpu_written = true;
    dst->device->pipe->clear_buffer(dst->device->pipe, dst->res, (unsigned)offset,
@@ -2202,6 +2241,10 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
       say(why, why_size, "a buffer copy past the buffer's %zu bytes", buffer->size);
       return -1;
    }
+   /* rodin: the buffer's side is the CPU's: what the GPU still writes to it, or reads from it, first */
+   if ((!to_texture || buffer->gpu_written) &&
+       wait_for_gpu(buffer->device, "work before a buffer and texture copy", why, why_size) < 0)
+      return -1;
    if (to_texture) {
       pipe->texture_subdata(pipe, texture->res, level, PIPE_MAP_WRITE, &box,
                             (const char *)buffer->map + offset, (unsigned)bytes_per_row,

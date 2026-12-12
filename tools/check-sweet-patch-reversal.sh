@@ -394,5 +394,9 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0359-rodin
 # 0361 changed these files of 0360.
 git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0360-rodin-mali-full-queue-told.patch"
 # 0361 (rodin): a CSG priority of its own for every group (backboardd's highest); a full queue lists all groups.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0361-rodin-mali-csg-priority.patch"
+# 0362 changed these files of 0361.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0361-rodin-mali-csg-priority.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'CSG priority %u' > /dev/null
+# 0362 (rodin): the GPU's timestamps around each job, the DRAM's data rate, no default lock on the user client.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0362-rodin-mali-job-times.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'nothing to do %llu us, odd' > /dev/null

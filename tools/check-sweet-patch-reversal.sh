@@ -358,7 +358,8 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp 
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: submissions: %s' > /dev/null
 # 0350 (rodin): the panel's timer runs against its period and the copy to the panel is timed in the log; with an
 # sRGB device tree MobileGestalt's cache is set aside once more.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0350-rodin-panel-timer-srgb-cache.patch"
+# 0363 changed 0350's SweetFramebuffer.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/SweetFramebuffer.cpp "$GITHUB_WORKSPACE/xnu/patches/0350-rodin-panel-timer-srgb-cache.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'frames copied to the panel' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN: sRGB display' > /dev/null
 # 0351 (rodin): the threads of backboardd that submit GPU work are bound to the fastest cores (rodingpubind).
@@ -402,3 +403,6 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0362 (rodin): the GPU's timestamps around each job, the DRAM's data rate, no default lock on the user client.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0362-rodin-mali-job-times.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'nothing to do %llu us, odd' > /dev/null
+# 0363 (rodin): the display shows a frame only when the GPU work submitted before its swap is done.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0363-rodin-display-waits-for-gpu.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'frame not drawn yet %u, swaps held %u' > /dev/null

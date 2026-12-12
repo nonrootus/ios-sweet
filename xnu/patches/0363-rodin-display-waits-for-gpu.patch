@@ -1,0 +1,208 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index e320bca..ec42733 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -230,6 +230,7 @@ struct RMGroup {
+ 	bool used;
+ 	RodinMaliUserClient *owner;
+ 	uint32_t slot, vm_id, nq, state, fatal;
++	int pid;                        /* 0363: the process that made it */
+ 	RMQueue q[kMaxQueues];
+ 	RMBo syncs;                     /* a 64-bit sequence number per queue (16 bytes each) */
+ 	uint64_t syncs_va;
+@@ -1215,6 +1216,7 @@ RodinMaliUserClient::groupCreate(group_create *r)
+ 	g->slot = slot;
+ 	g->vm_id = r->vm_id;
+ 	g->nq = r->queues.count;
++	g->pid = proc_selfpid();
+ 	vm->groups++;
+ 	uint32_t zmcu = 0;
+ 	uint64_t zpa = 0;
+@@ -2243,6 +2245,50 @@ rodin_mali_complete(void)
+ 	IOLockUnlock(dev_lock);
+ }
+ 
++/*
++ * 0363: where the calling process's GPU work stands (a sequence number per group and queue), and whether it got there:
++ * the display takes a frame only when what was submitted before its swap is done (SweetFramebuffer.cpp). A group that is
++ * gone, was made anew (its numbers start over) or died counts as done.
++ */
++static_assert(kMaxGroups * kMaxQueues == 64, "SweetFramebuffer.cpp keeps 64 marks a frame");
++
++extern "C" void
++rodin_mali_marks(uint64_t marks[64])
++{
++	bzero(marks, 64 * sizeof(marks[0]));
++	if (!rodin_mali_running() || !dev_lock) {
++		return;
++	}
++	const int pid = proc_selfpid();
++	IOLockLock(dev_lock);
++	for (uint32_t s = 0; s < kMaxGroups; s++) {
++		for (uint32_t i = 0; groups[s].used && groups[s].pid == pid && i < groups[s].nq; i++) {
++			marks[s * kMaxQueues + i] = groups[s].q[i].submitted;
++		}
++	}
++	IOLockUnlock(dev_lock);
++}
++
++extern "C" bool
++rodin_mali_passed(const uint64_t marks[64])
++{
++	bool passed = true;
++	if (!rodin_mali_running() || !dev_lock) {
++		return true;
++	}
++	IOLockLock(dev_lock);
++	for (uint32_t k = 0; k < 64; k++) {
++		const RMGroup *g = &groups[k / kMaxQueues];
++		const RMQueue *q = &g->q[k % kMaxQueues];
++		if (marks[k] && g->used && k % kMaxQueues < g->nq && !(g->fatal & (1u << (k % kMaxQueues))) &&
++		    q->submitted >= marks[k] && q->completed < marks[k]) {
++			passed = false;
++		}
++	}
++	IOLockUnlock(dev_lock);
++	return passed;
++}
++
+ static void
+ completion_thread(void *, wait_result_t)
+ {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 969dfef..5299267 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -102,6 +102,12 @@ OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
+ 
+ class IOMobileFramebufferUserClient;
+ 
++/* rodin 0363 (RodinMali.cpp) */
++extern "C" void rodin_mali_marks(uint64_t marks[64]);
++extern "C" bool rodin_mali_passed(const uint64_t marks[64]);
++extern "C" void rodin_mali_complete(void);
++extern "C" bool rodin_mali_running(void);
++
+ class AppleCLCD : public IOMobileFramebuffer {
+ 	OSDeclareDefaultStructors(AppleCLCD);
+ 
+@@ -125,6 +131,16 @@ public:
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
++	/*
++	 * rodin 0363: swaps whose frame the GPU may still be drawing, the oldest first. Metal's window server hands a frame
++	 * over right after it submitted the work and names an event the display is to wait for; nothing waited here, and
++	 * xnu126 (commits that do not wait for the GPU) showed half-drawn frames over the buffer's older picture. Two wait
++	 * at most, a third swap is held, as in hakios-klimt's display driver.
++	 */
++	struct { uint8_t rec[SWEET_FB_SWAP_REC_SIZE]; uint64_t marks[64]; uint64_t at; } fQueue[2];
++	uint32_t      fWaiting;
++	uint32_t      fHeld, fLost, fNotReady;
++	void takeLocked(uint32_t k);
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+@@ -266,12 +282,18 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		0, 0,
+ 	};
+ 
++	if (fb->fWaiting && rodin_mali_running()) {
++		rodin_mali_complete();          /* rodin 0363: what is done by now */
++	}
+ 	IOLockLock(fb->fLock);
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+ 	}
++	if (fb->fPowerOff && fb->fWaiting) {
++		fb->takeLocked(fb->fWaiting - 1);       /* shown when the display is on again */
++	}
+ 	if (fb->fPowerOff) {
+ 		/* Fade out: halve every channel each vsync, then black, then idle. */
+ 		uint32_t step = fb->fFadeStep;
+@@ -290,6 +312,23 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
++	if (fb->fWaiting && (count % fb->fFlushTicks) == 0) {
++		/* rodin 0363: the newest frame the GPU is done with; one that takes over a second is not waited for */
++		uint32_t k = fb->fWaiting;
++		while (k > 0) {
++			uint64_t old = 0;
++			absolutetime_to_nanoseconds(now - fb->fQueue[k - 1].at, &old);
++			if (rodin_mali_passed(fb->fQueue[k - 1].marks) || (now > fb->fQueue[k - 1].at && old > 1000000000ULL)) {
++				break;
++			}
++			k--;
++		}
++		if (k > 0) {
++			fb->takeLocked(k - 1);
++		} else {
++			fb->fNotReady++;
++		}
++	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+@@ -313,7 +352,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		total += us;
+ 		longest = us > longest ? us : longest;
+ 		if (++copies == 300) {
+-			IOLog("SWEET FB: 300 frames copied to the panel, %llu us each, the longest %u us\n", total / 300, longest);
++			IOLog("SWEET FB: 300 frames copied to the panel, %llu us each, the longest %u us; refreshes that found the next "
++			    "frame not drawn yet %u, swaps held %u, given up %u\n", total / 300, longest, fb->fNotReady, fb->fHeld,
++			    fb->fLost);
++			fb->fNotReady = fb->fHeld = fb->fLost = 0;
+ 			copies = longest = 0;
+ 			total = 0;
+ 		}
+@@ -354,6 +396,19 @@ get32(const uint8_t *p, uint32_t off)
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
+ 
++/* rodin 0363 (under fLock): the waiting frame k is the next one shown; the ones before it are not shown any more */
++void
++AppleCLCD::takeLocked(uint32_t k)
++{
++	memcpy(fPending, fQueue[k].rec, SWEET_FB_SWAP_REC_SIZE);
++	fDirty = true;
++	fWaiting -= k + 1;
++	if (fWaiting) {
++		memcpy(&fQueue[0], &fQueue[k + 1], sizeof(fQueue[0]));
++	}
++	IOLockWakeup(fLock, &fWaiting, false);
++}
++
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+ /*
+  * A swap only records the frame: copying 10 MB into the panel on every
+@@ -364,9 +419,25 @@ static uint64_t sweet_fb_swap_count;
+ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
++	uint64_t marks[64];
++	rodin_mali_marks(marks);
+ 	IOLockLock(fLock);
+-	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+-	fDirty = true;
++	if (fWaiting == 2) {
++		AbsoluteTime until;
++		fHeld++;
++		clock_interval_to_deadline(100, kMillisecondScale, &until);
++		while (fWaiting == 2 && IOLockSleepDeadline(fLock, &fWaiting, until, THREAD_UNINT) != THREAD_TIMED_OUT) {
++		}
++		if (fWaiting == 2) {
++			fLost++;
++			memcpy(&fQueue[0], &fQueue[1], sizeof(fQueue[0]));
++			fWaiting = 1;
++		}
++	}
++	memcpy(fQueue[fWaiting].rec, rec, SWEET_FB_SWAP_REC_SIZE);
++	memcpy(fQueue[fWaiting].marks, marks, sizeof(marks));
++	fQueue[fWaiting].at = mach_absolute_time();
++	fWaiting++;
+ 	IOLockUnlock(fLock);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);

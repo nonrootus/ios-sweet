@@ -425,6 +425,7 @@ struct rwa_depth_stencil_state {
 struct rwa_draw {
 	struct rwa_texture *const *color;
 	unsigned color_count;
+	unsigned scratch_mask, discard_mask;   /* rodin: see air_metal.h */
 	const float *clear_color;
 	struct rwa_texture *depth;
 	const float *clear_depth;

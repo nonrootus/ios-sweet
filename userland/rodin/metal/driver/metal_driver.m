@@ -94,6 +94,7 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>

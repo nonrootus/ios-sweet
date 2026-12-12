@@ -1,8 +1,16 @@
 diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
-index a481b5d..ca362f5 100644
+index a481b5d..e320bca 100644
 --- a/iokit/Kernel/arm/RodinMali.cpp
 +++ b/iokit/Kernel/arm/RodinMali.cpp
-@@ -202,6 +202,7 @@ struct RMJob {
+@@ -56,6 +56,7 @@ void rodin_mali_gpu_to_cpu(uint64_t pa, uint32_t len);
+ kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
+ void thread_deallocate(thread_t thread);
+ extern vm_map_address_t phystokv(uint64_t pa);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ }
+ 
+ /*
+@@ -202,6 +203,7 @@ struct RMJob {
  	uint32_t stream_size;
  	uint32_t nsig;
  	struct { uint32_t handle; uint64_t value; } sig[kMaxSignals];
@@ -10,7 +18,7 @@ index a481b5d..ca362f5 100644
  };
  
  struct RMQueue {
-@@ -221,6 +222,7 @@ struct RMQueue {
+@@ -221,6 +223,7 @@ struct RMQueue {
  	uint32_t stalled;               /* reports made: 1 at 2 s (then a kick), 2 at 6 s */
  	uint32_t faults_told;           /* CS_FAULT events logged (and acknowledged) */
  	uint64_t err_seen;              /* the sync object's error word last logged */
@@ -18,7 +26,7 @@ index a481b5d..ca362f5 100644
  };
  
  struct RMGroup {
-@@ -756,6 +758,14 @@ RodinMaliUserClient::start(IOService *provider)
+@@ -756,6 +759,14 @@ RodinMaliUserClient::start(IOService *provider)
  	if (!rodin_mali_running() || !IOUserClient::start(provider)) {
  		return false;
  	}
@@ -33,7 +41,7 @@ index a481b5d..ca362f5 100644
  	bos = (RMBo *)IOMallocZero(kMaxHandles * sizeof(RMBo));
  	syncs = (RMSync *)IOMallocZero(kMaxSyncobjs * sizeof(RMSync));
  	return bos && syncs;
-@@ -1212,7 +1222,7 @@ RodinMaliUserClient::groupCreate(group_create *r)
+@@ -1212,7 +1223,7 @@ RodinMaliUserClient::groupCreate(group_create *r)
  	rodin_mali_cpu_to_gpu(zpa, 0x20000);
  	/* the queues' sequence numbers and the ring are the CPU's too: uncached on the GPU side, as panthor maps its
  	 * queue syncobjs and ring buffers (0339: cached at index 0, the GPU's SYNC_ADD64 stayed in its L2) */
@@ -42,7 +50,7 @@ index a481b5d..ca362f5 100644
  	const volatile uint32_t *gl = (const volatile uint32_t *)sh_va;
  	const volatile uint32_t *gc = (const volatile uint32_t *)(sh_va + 0x1000 + slot * gl[5]);
  	g->csg_in = shp(gc[1]);
-@@ -1371,14 +1381,30 @@ probe_off(uint32_t size, uint32_t k)
+@@ -1371,14 +1382,30 @@ probe_off(uint32_t size, uint32_t k)
  	return k == 0 ? 0 : k == 1 ? 0x10 : k == 2 ? 0x18 : size - 8;
  }
  
@@ -74,7 +82,7 @@ index a481b5d..ca362f5 100644
  	const uint64_t head[] = {
  		pre_id | V << 48 | 2ULL << 56,                                         /* MOVE32 r126 = flush id */
  		3 | 3 << 4 | 2 << 8 | V << 40 | 0ULL << 48 | 36ULL << 56,                /* FLUSH_CACHE2 -> slot 0 */
-@@ -1397,16 +1423,27 @@ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t
+@@ -1397,16 +1424,27 @@ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t
  		ins[n++] = 0x3ULL << 16 | A << 40 | V << 48 | 21ULL << 56;
  		ins[n++] = 0xffffULL << 16 | 3ULL << 56;
  	}
@@ -106,7 +114,7 @@ index a481b5d..ca362f5 100644
  		1 | 0 << 1 | V << 32 | A << 40 | 51ULL << 56,                           /* SYNC_ADD64 [d124] += d126 */
  		47ULL << 56,                                                            /* ERROR_BARRIER */
  	};
-@@ -1417,7 +1454,7 @@ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t
+@@ -1417,7 +1455,7 @@ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t
  		ins[n++] = 0;                           /* NOP, to the window's end */
  	}
  	static_assert(kRingJob % 256 == 0, "a ring job takes whole 256-byte windows");
@@ -115,7 +123,7 @@ index a481b5d..ca362f5 100644
  	uint8_t *ring = (uint8_t *)q->ring.mem->getBytesNoCopy();
  	for (uint32_t i = 0; i < n; i++) {
  		*(uint64_t *)(ring + ((q->insert + i * 8) & (q->ring_size - 1))) = ins[i];
-@@ -1569,6 +1606,88 @@ queue_signals(const RMQueue *q, uint32_t handle, uint64_t point)
+@@ -1569,6 +1607,88 @@ queue_signals(const RMQueue *q, uint32_t handle, uint64_t point)
  
  static void stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done);
  
@@ -204,7 +212,7 @@ index a481b5d..ca362f5 100644
  /* 0361: every group's endpoints and every busy queue's blocked reason (under dev_lock) */
  static void
  groups_report(void)
-@@ -1698,6 +1817,9 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+@@ -1698,6 +1818,9 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
  		j->stream = qs.stream_addr;
  		j->stream_size = qs.stream_size;
  		j->nsig = 0;
@@ -214,7 +222,7 @@ index a481b5d..ca362f5 100644
  		for (uint32_t k = 0; k < nops; k++) {
  			if (!(ops[k].flags & 0x80000000u)) {
  				continue;
-@@ -1742,10 +1864,11 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+@@ -1742,10 +1865,11 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
  				rodin_mali_gpu_to_cpu(bo_pa(&g->syncs, 0) + at, kProbeSize);
  				probe_va = g->syncs_va + at;
  			}
@@ -228,7 +236,7 @@ index a481b5d..ca362f5 100644
  		}
  		/*
  		 * The GPU's caches cleaned and invalidated before the job (0341): the ring's FLUSH_CACHE2 is skipped when a
-@@ -2033,6 +2156,9 @@ rodin_mali_complete(void)
+@@ -2033,6 +2157,9 @@ rodin_mali_complete(void)
  				}
  				q->completed = j->seqno;
  				retired = true;
@@ -238,7 +246,7 @@ index a481b5d..ca362f5 100644
  				g->owner->cpu_stale = true;
  				if (dbg_left) {
  					dbg_left--;
-@@ -2320,6 +2446,18 @@ call_report(uint64_t now)
+@@ -2320,6 +2447,18 @@ call_report(uint64_t now)
  		    "%lld sleeps %lld; GPU flushes %lldx %llu us;"
  		    "%s\n", ns / 1000000, os, ow, ws, wn, wl, fn, fus / 1000, line);
  	}

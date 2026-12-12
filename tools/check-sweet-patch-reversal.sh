@@ -287,7 +287,8 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0334-rodin-mali-glb-timers.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: timers (CNTFRQ %llu)' > /dev/null
 # 0335 (rodin): CS_FAULT events logged and acknowledged, the queue sync object's error word logged.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0335-rodin-mali-cs-faults.patch"
+# 0362 changed 0335's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0335-rodin-mali-cs-faults.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: group %u queue %u: CS_FAULT %08x' > /dev/null
 # 0336 (rodin): event log (submits, jobs done, waits, transfers, signals, pending signals fired); the ring's
 # FLUSH_CACHE2 uses LATEST_FLUSH_ID as of the submit.
@@ -342,7 +343,8 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0346-rodin-mali-ring-lines.patch"
 # 0347 (rodin): a ring job takes whole 256-byte windows (hakios-klimt's way); at least 32 tiler heap chunks
 # (rodingpuchunks).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0347-rodin-mali-ring-windows-heap-chunks.patch"
+# 0362 changed 0347's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0347-rodin-mali-ring-windows-heap-chunks.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: tiler heap: %u chunks' > /dev/null
 # 0348 (rodin): rodingpustats=1, every 5 s the count and time of Mesa's calls by selector and of the GPU cache
 # flushes.

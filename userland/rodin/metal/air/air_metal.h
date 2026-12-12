@@ -1323,9 +1323,15 @@ struct rwa_vertex_stream {
 	size_t offset;               /* bytes, Metal's own `offset:` argument */
 };
 
+/* rodin: milliseconds spent handing work to the GPU and waiting for it since the last call (rwa_finish) */
+void rwa_finish_times(double ms[2]);
+
 struct rwa_draw {
 	struct rwa_texture *const *color;
 	unsigned color_count;
+	/* rodin: a bit per colour attachment whose load action is DontCare and whose clear (clear_mask) need
+	 * only reach what the pass draws; and, on a pass's last draw, a bit per one not to be stored */
+	unsigned scratch_mask, discard_mask;
 	const float *clear_color;      /* NULL, or four floats */
 	struct rwa_texture *depth;     /* the depth/stencil attachment, or NULL for none */
 	const float *clear_depth;      /* NULL, or one float: MTLClearDepth */

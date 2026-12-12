@@ -1155,17 +1155,32 @@ rwa_compute_destroy(struct rwa_compute *compute)
 
 /* ---- compute: dispatch and fences ----------------------------------------------------------- */
 
+/* rodin: milliseconds in flush and in the fence's wait (the caller holds the pipe lock) */
+static double finish_ms[2];
+
+void
+rwa_finish_times(double ms[2])
+{
+   ms[0] = finish_ms[0];
+   ms[1] = finish_ms[1];
+   finish_ms[0] = finish_ms[1] = 0.0;
+}
+
 static int
 wait_for_gpu(struct rwa_device *device, const char *what, char *why, size_t why_size)
 {
    struct pipe_fence_handle *fence = NULL;
+   int64_t ft0 = os_time_get_nano();
    device->pipe->flush(device->pipe, &fence, 0);
+   int64_t ft1 = os_time_get_nano();
+   finish_ms[0] += (ft1 - ft0) / 1e6;
    if (!fence) {
       say(why, why_size, "the GPU driver gave no fence for the %s, so nothing can tell whether it "
                          "finished", what);
       return -1;
    }
    bool done = device->screen->fence_finish(device->screen, NULL, fence, 5000000000ull);
+   finish_ms[1] += (os_time_get_nano() - ft1) / 1e6;
    device->screen->fence_reference(device->screen, &fence, NULL);
    if (!done) {
       say(why, why_size, "the GPU did not finish the %s within five seconds", what);
@@ -2883,6 +2898,42 @@ apply_stage(struct pipe_context *pipe, mesa_shader_stage stage, struct stage_bin
       pipe->bind_sampler_states(pipe, stage, 0, st->num_samplers, st->samplers);
 }
 
+/* rodin: a pass's load actions, the framebuffer bound: panfrost clears in the tile buffer when the batch has no draw
+ * yet (a full-screen quad otherwise). clear_attachments, which a pass with no draw still uses, draws a full screen into
+ * each attachment in a batch of its own, and the pass then loaded them back from memory. */
+static void
+clear_bound(struct pipe_context *pipe, const struct rwa_draw *draw, const struct pipe_surface *cs,
+            const struct pipe_surface *zs, const struct pipe_scissor_state *drawn)
+{
+   for (unsigned i = 0; i < draw->color_count && i < 8; i++) {
+      const float *c = NULL;
+      if (draw->clear_colors && (draw->clear_mask & (1u << i)))
+         c = draw->clear_colors[i];
+      else if (!draw->clear_colors && draw->clear_color)
+         c = draw->clear_color;
+      if (!c || !cs[i].texture)
+         continue;
+      union pipe_color_union col;
+      for (unsigned k = 0; k < 4; k++)
+         col.f[k] = c[k];
+      bool scratch = (draw->scratch_mask & (1u << i)) && drawn->minx < drawn->maxx && drawn->miny < drawn->maxy;
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, ~0u, 0xff, scratch ? drawn : NULL, &col, 0.0, 0);
+   }
+   if (!draw->depth || (!draw->clear_depth && !draw->clear_stencil))
+      return;
+   const struct util_format_description *desc = util_format_description(zs->texture->format);
+   unsigned flags = 0;
+   if (draw->clear_depth && util_format_has_depth(desc))
+      flags |= PIPE_CLEAR_DEPTH;
+   if (draw->clear_stencil && util_format_has_stencil(desc))
+      flags |= PIPE_CLEAR_STENCIL;
+   if (flags) {
+      union pipe_color_union none = { 0 };
+      pipe->clear(pipe, flags, ~0u, 0xff, NULL, &none, draw->clear_depth ? *draw->clear_depth : 0.0,
+                  draw->clear_stencil ? *draw->clear_stencil : 0);
+   }
+}
+
 static void
 release_stage(struct pipe_context *pipe, mesa_shader_stage stage, const struct stage_bind *st)
 {
@@ -3475,12 +3526,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
    if (draw->depth)
       surface_init(&zs, draw->depth, 0, 0);
 
-   /* the load actions run before the draw, as Metal's do at the start of the pass */
    if (pipe_enter)
       pipe_enter();
-   clear_attachments(device, cs, draw->color_count, draw->clear_mask, draw->clear_colors,
-                     draw->clear_color, draw->depth ? &zs : NULL, draw->clear_depth,
-                     draw->clear_stencil);
 
    struct pipe_framebuffer_state fb = { 0 };
    fb.width = w;
@@ -3507,6 +3554,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
       sc.maxx = MIN2(draw->scissor[0] + draw->scissor[2], w);
       sc.maxy = MIN2(draw->scissor[1] + draw->scissor[3], h);
    }
+   /* the load actions run before the draw, as Metal's do at the start of the pass */
+   clear_bound(pipe, draw, cs, &zs, &sc);
    pipe->set_scissor_states(pipe, 0, 1, &sc);
 
    pipe->bind_blend_state(pipe, render->blend);
@@ -3612,6 +3661,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
        * -commit for 40-130 frames, 0.4 ms a draw. The draws of a pass are one batch now; the command
        * buffer's rwa_finish flushes, and panfrost flushes a batch whose output a later one reads. */
       rc = 0;
+      /* rodin: the pass is over and these attachments' contents with it (MTLStoreActionDontCare): CoreAnimation's
+       * scratch, 11 MB a full-screen pass, is not written to memory */
+      for (unsigned i = 0; i < draw->color_count && i < 8; i++)
+         if (draw->discard_mask & (1u << i))
+            pipe->invalidate_resource(pipe, draw->color[i]->res);
    }
 
 out:

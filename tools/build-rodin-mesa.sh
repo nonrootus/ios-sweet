@@ -29,6 +29,8 @@ patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-darwin.patch"
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-linear-target.patch"
 # 0357: IOSurfaces as buffers (rodin-drm), OSMesa makes EGL images of them
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-surface-import.patch"
+# a Metal pass's scratch attachment is cleared without making the batch cover the whole screen
+patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-scratch-clear.patch"
 # the last 8 surfaces made into EGL images are kept (no import and VM_BIND of the same surface each time)
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-surface-cache.patch"
 # Metal: hakios-klimt's AIR frontend and its panfrost backend (userland/rodin/metal/README.md)

@@ -95,6 +95,8 @@
 #import <IOSurface/IOSurfaceRef.h>
 #include <mach/mach_time.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 /* A pipeline that took long to make, said with its function and the time: a process that
@@ -106,7 +108,22 @@ static void rw_say_sync_inputs(HakiosMetalWork *work);
 static void rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, size_t width,
 				  size_t height, bool in);
 
+/* rodin: boot-arg metal_dump=1: the passes' records and dumps, the surface scans and the frame pictures. They cost
+ * frames (a picture is half a second of one), so they are off without it. */
+static bool
+rw_dumps(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_dump=1") != NULL;
+	}
+	return on != 0;
+}
+
 /* rodin: where a frame's time goes, summed and said every 5 seconds (rw_frame_report): microseconds */
+static uint64_t rw_us_lock, rw_us_replay, rw_us_back, rw_us_worst, rw_n_passes, rw_us_tex;
 static uint64_t rw_us_commit, rw_us_finish, rw_us_pipeline, rw_n_commits, rw_n_drawables, rw_n_pipelines, rw_n_draws;
 
 static uint64_t
@@ -787,6 +804,7 @@ static struct {
 							  char *, size_t);
 	void (*depth_stencil_destroy)(struct rwa_depth_stencil *);
 	int (*finish)(struct rwa_device *, char *, size_t);
+	void (*finish_times)(double *);   /* rodin */
 	void (*draw_wait)(int);
 	void (*constants_register)(const void *, size_t, const struct rwa_constant *, unsigned);
 	/* rwa_linked_register: what a pipeline links into a stage (MTLLinkedFunctions) */
@@ -868,6 +886,7 @@ mesa_available(void)
 	*(void **)&mesa.depth_stencil_destroy = dlsym(mesa.handle, "rwa_depth_stencil_destroy");
 	*(void **)&mesa.finish = dlsym(mesa.handle, "rwa_finish");
 	*(void **)&mesa.draw_wait = dlsym(mesa.handle, "rwa_draw_wait");
+	*(void **)&mesa.finish_times = dlsym(mesa.handle, "rwa_finish_times");
 	*(void **)&mesa.constants_register = dlsym(mesa.handle, "rwa_constants_register");
 	*(void **)&mesa.linked_register = dlsym(mesa.handle, "rwa_linked_register");
 	/* the lock on the library's Gallium context, handed to it: with it a render pipeline is
@@ -1497,6 +1516,7 @@ rw_bisect_within(void)
 	unsigned colorLevel[8], colorSlice[8];  /* each attachment's mip level and slice */
 	float clearColor[8][4];
 	unsigned clearMask;
+	unsigned scratchMask, discardMask;      /* rodin: rwa_draw's; discardMask on a pass's last draw */
 	BOOL clearOnly;                 /* a pass that drew nothing: its load actions alone */
 	BOOL clears;
 	/* the depth/stencil attachment of the pass, its two load actions and the state
@@ -5894,6 +5914,8 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 			}
 		}
 	}
+	rw_us_lock += rw_us_since(mach_absolute_time() - (t0 - t_wait));
+	rw_us_replay += rw_us_since(t0);
 	/* the draws of this command buffer, submitted together and waited for once (rwa_draw_wait(false)) */
 	if (mesa.draw_wait != NULL && mesa.finish != NULL && [_work count] != 0 &&
 	    MESA(finish, [[_queue device] mesaDevice], why, sizeof(why)) != 0) {
@@ -5903,6 +5925,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		_status = RW_CB_ERROR;
 		goto done;
 	}
+	uint64_t t_back = mach_absolute_time();
 	/* the surfaces this buffer drew into through copies of them, written back (-writeBackToSurface) */
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit != 0) {
@@ -5917,6 +5940,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 			}
 		}
 	}
+	rw_us_back += rw_us_since(t_back);
 	_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */
 done:
 	rw_pipe_leave();
@@ -5924,7 +5948,9 @@ done:
 	{
 		/* rodin: the 5-second report of where frames' time goes */
 		static uint64_t report_at;
-		rw_us_commit += rw_us_since(t_wait);
+		uint64_t us = rw_us_since(t_wait);
+		rw_us_commit += us;
+		rw_us_worst = MAX(rw_us_worst, us);
 		rw_n_commits++;
 		rw_n_draws += draws;
 		if (report_at == 0)
@@ -5937,6 +5963,16 @@ done:
 			         (unsigned long long)rw_n_draws, (unsigned long long)(rw_us_commit / 1000),
 			         (unsigned long long)(rw_us_finish / 1000), (unsigned long long)rw_n_pipelines,
 			         (unsigned long long)(rw_us_pipeline / 1000));
+			double gpu[2] = { 0, 0 };
+			if (mesa.finish_times != NULL) {
+				MESA_VOID(finish_times, gpu);
+			}
+			rw_print("  ... commit: lock %llu ms, draws recorded %llu ms (textures and buffers looked at %llu), handed to "
+			         "the GPU %.0f ms, the GPU waited for %.0f ms, written back %llu ms; %llu passes; the longest %llu ms\n",
+			         (unsigned long long)(rw_us_lock / 1000), (unsigned long long)(rw_us_replay / 1000),
+			         (unsigned long long)(rw_us_tex / 1000), gpu[0], gpu[1], (unsigned long long)(rw_us_back / 1000),
+			         (unsigned long long)rw_n_passes, (unsigned long long)(rw_us_worst / 1000));
+			rw_us_lock = rw_us_replay = rw_us_back = rw_us_worst = rw_n_passes = rw_us_tex = 0;
 			rw_us_commit = rw_us_finish = rw_us_pipeline = rw_n_commits = rw_n_drawables = rw_n_pipelines = rw_n_draws = 0;
 			report_at = mach_absolute_time();
 		}
@@ -6115,6 +6151,7 @@ rw_bisect_skipped_group(void)
 		[self failWith:why];
 		return NO;
 	}
+	uint64_t t_tex = mach_absolute_time();
 	for (unsigned i = 0; i < work->colorCount; i++) {
 		color[i] = [work->color[i] mesaTexture];
 	}
@@ -6187,6 +6224,7 @@ rw_bisect_skipped_group(void)
 		    ? [work->samplers[i] mesaSamplerWithLodMin:work->samplerLod[i][0] max:work->samplerLod[i][1]]
 		    : [work->samplers[i] mesaSampler];
 	}
+	rw_us_tex += rw_us_since(t_tex);
 	struct rwa_draw draw = {
 		.color = color,
 		.color_count = work->colorCount,
@@ -6194,6 +6232,8 @@ rw_bisect_skipped_group(void)
 		.color_layer = work->colorSlice,
 		.clear_colors = work->clearColor,
 		.clear_mask = work->clearMask,
+		.scratch_mask = work->scratchMask,
+		.discard_mask = work->discardMask,
 		/* The depth attachment, its two load actions, the state that was bound and
 		 * the depth range of the viewport -- which is where the quad's own depth
 		 * comes from, the generated vertex stage putting every corner at clip z = 0
@@ -6467,7 +6507,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		if (drawable_done <= 3)
 			rw_print("drawable pass %u: %s, %u draws, surface %u\n", drawable_done, _drawablePass,
 			         _drawableDraws, IOSurfaceGetID(_drawableSurface));
-		if (drawable_done == 3 || drawable_done == 30 || drawable_done == 120 || drawable_done == 400)
+		if (rw_dumps() && (drawable_done == 3 || drawable_done == 30 || drawable_done == 120 || drawable_done == 400))
 			rw_scan_surface(_drawableSurface, drawable_done);
 		/* rodin: pictures of frames with three passes or more (an animation's effects), past the boot's first 100
 		 * frames: every 4th of them, 16 at most */
@@ -6479,7 +6519,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 			static unsigned snaps;
 			if (first == 0)
 				first = mach_absolute_time();
-			if (snaps < 4 && rw_us_since(first) > 60000000ull && (last == 0 || rw_us_since(last) > 8000000ull)) {
+			if (rw_dumps() && snaps < 4 && rw_us_since(first) > 60000000ull && (last == 0 || rw_us_since(last) > 8000000ull)) {
 				last = mach_absolute_time();
 				rw_snap_surface(_drawableSurface, ++snaps, 2, 600, 1300);
 			}
@@ -6654,6 +6694,8 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	unsigned _resolveLevel[8], _resolveSlice[8];
 	float _clearColor[8][4];
 	unsigned _clearMask;
+	unsigned _scratchMask, _dontStoreMask;  /* rodin: attachments loaded, and stored, DontCare (not the first) */
+	HakiosMetalWork *_lastDraw;     /* the pass's last draw so far; the command buffer holds it */
 	BOOL _drew;                     /* a draw has been recorded in this pass */
 	id _indirect;                   /* the next draw's arguments are here (an indirect draw) */
 	NSUInteger _indirectOffset;
@@ -6751,6 +6793,10 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 			 */
 			_clearColor[i][0] = _clearColor[i][1] = _clearColor[i][2] = _clearColor[i][3] = 0.0f;
 			_clearMask |= 1u << i;
+			_scratchMask |= 1u << i;
+		}
+		if (i > 0 && i < 8 && store == MTLStoreActionDontCare) {
+			_dontStoreMask |= 1u << i;
 		}
 	}
 	/*
@@ -6808,7 +6854,8 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		}
 	}
 	/* every pass, for the first frames' diagnostics: its target, and its draws (recordDraw counts them) */
-	if (_colorCount > 0 && _color[0] != nil) {
+	rw_n_passes++;
+	if (rw_dumps() && _colorCount > 0 && _color[0] != nil) {
 		IOSurfaceRef s0 = [_color[0] respondsToSelector:@selector(hakiosSurface)]
 		    ? [(HakiosMetalTexture *)_color[0] hakiosSurface] : NULL;
 		MTLRenderPassColorAttachmentDescriptor *c0 = [[descriptor colorAttachments] objectAtIndexedSubscript:0];
@@ -7115,6 +7162,8 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		work->colorSlice[i] = _colorSlice[i];
 	}
 	work->clearMask = _clearMask;
+	work->scratchMask = _scratchMask;
+	_lastDraw = work;
 	memcpy(work->clearColor, _clearColor, sizeof(work->clearColor));
 	work->depth = _depth;
 	work->depthStencilState = _depthStencilState;
@@ -8212,6 +8261,15 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
  */
 - (void)endEncoding
 {
+	/* rodin: what the pass said it does not store is dropped after its last draw; a pass with none leaves its
+	 * scratch alone */
+	if (_lastDraw != nil) {
+		_lastDraw->discardMask = _dontStoreMask;
+		_lastDraw = nil;
+	}
+	if (!_drew) {
+		_clearMask &= ~_scratchMask;
+	}
 	/* a pass that drew nothing still clears what it said it clears */
 	if (!_drew && (_clearMask != 0 || _clearsDepth || _clearsStencil)) {
 		HakiosMetalWork *work = [[HakiosMetalWork alloc] init];

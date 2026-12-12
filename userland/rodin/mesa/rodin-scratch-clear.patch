@@ -1,0 +1,22 @@
+--- mesa/src/gallium/drivers/panfrost/pan_context.c
++++ mesa-scratch/src/gallium/drivers/panfrost/pan_context.c
+@@ -64,7 +64,19 @@
+
+    /* At the start of the batch, we can clear for free */
+    if (batch->draw_count == 0) {
++      unsigned minx = batch->minx, miny = batch->miny, maxx = batch->maxx, maxy = batch->maxy;
+       panfrost_batch_clear(batch, buffers, color, depth, stencil);
++      /* rodin: a clear given a scissor is of an attachment whose contents matter only where the pass draws
++       * (Metal's MTLLoadActionDontCare, CoreAnimation's scratch): every tile the batch covers is cleared, but the
++       * batch is not made to cover the whole framebuffer for it. Nothing else passes a scissor here
++       * (clear_scissored is not claimed).
++       */
++      if (scissor_state) {
++         batch->minx = MIN2(minx, scissor_state->minx);
++         batch->miny = MIN2(miny, scissor_state->miny);
++         batch->maxx = MAX2(maxx, scissor_state->maxx);
++         batch->maxy = MAX2(maxy, scissor_state->maxy);
++      }
+       return;
+    }
+

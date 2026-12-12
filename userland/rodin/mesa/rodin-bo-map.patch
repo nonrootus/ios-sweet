@@ -1,0 +1,39 @@
+--- mesa/src/gallium/drivers/panfrost/pan_bo.c
++++ mesa-bo-map/src/gallium/drivers/panfrost/pan_bo.c
+@@ -102,10 +102,17 @@
+    return NULL;
+ }
+ 
++/* rodin: mapping a buffer into the process is an IOKit mapping on Darwin, every page entered and, unmapped, taken out
++ * of eight CPUs' TLBs, then faulted in again: 2-3 thousand a second of them were a large part of what a render pass cost the
++ * CPU. A buffer keeps its mapping in the cache and loses it when it is freed. */
++static void panfrost_bo_munmap(struct panfrost_bo *bo);
++
+ static void
+ panfrost_bo_free(struct panfrost_bo *bo)
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_BO);
++
++   panfrost_bo_munmap(bo);
+ 
+    struct pan_kmod_bo *kmod_bo = bo->kmod_bo;
+    struct pan_kmod_vm *vm = bo->dev->kmod.vm;
+@@ -246,7 +253,7 @@
+        * seconds old, but we don't really care, as long as unused BOs
+        * are dropped at some point.
+        */
+-      if (time.tv_sec - entry->last_used <= 2)
++      if (time.tv_sec - entry->last_used <= 8)   /* rodin: 2; making one is three calls into the kernel */
+          break;
+ 
+       list_del(&entry->bucket_link);
+@@ -456,8 +463,7 @@
+     * the slot has been returned already.
+     */
+    if (bo->dev && p_atomic_read(&bo->refcnt) == 0) {
+-      /* When the reference count goes to zero, we need to cleanup */
+-      panfrost_bo_munmap(bo);
++      /* When the reference count goes to zero, we need to cleanup (rodin: panfrost_bo_free unmaps it) */
+ 
+       if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))
+          pandecode_inject_free(dev->decode_ctx, bo->ptr.gpu,

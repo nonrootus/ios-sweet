@@ -1323,8 +1323,10 @@ struct rwa_vertex_stream {
 	size_t offset;               /* bytes, Metal's own `offset:` argument */
 };
 
-/* rodin: milliseconds spent handing work to the GPU and waiting for it since the last call (rwa_finish) */
-void rwa_finish_times(double ms[2]);
+/* rodin: since the last call: milliseconds spent handing work to the GPU [0] and waiting for it [1] (rwa_finish);
+ * constant blocks off the GPU's alignment given as the bytes the shader reads [2], as a copy of the whole rest of
+ * the buffer [3], and the megabytes of those copies [4] */
+void rwa_finish_times(double ms[5]);
 
 struct rwa_draw {
 	struct rwa_texture *const *color;

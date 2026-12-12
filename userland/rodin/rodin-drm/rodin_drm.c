@@ -26,6 +26,7 @@
 #include <mach/mach.h>
 
 #include "xf86drm.h"
+#include "drm-uapi/panthor_drm.h"
 
 #define RODIN_GPU_SERVICE       "RodinMaliGPU"
 #define RODIN_USER_MMIO         0xffff0001u
@@ -159,6 +160,19 @@ drmIoctl(int fd, unsigned long request, void *arg)
 	}
 	unsigned number = request & 0xff;
 	size_t size = (request >> 16) & 0x1fff;
+	/*
+	 * Two requests the kernel has nothing to do for, asked 6-9 thousand times a second by xnu124's CoreAnimation on
+	 * Metal, each a Mach message there and back: BO_SET_LABEL (a name for debugging, dropped by the kernel) and
+	 * BO_MMAP_OFFSET (the handle times 4096, RodinMali.cpp; a handle that is none fails at the mapping).
+	 */
+	if (number == 0x4d) {
+		return 0;
+	}
+	if (number == 0x46) {
+		struct drm_panthor_bo_mmap_offset *m = arg;
+		m->offset = (uint64_t)m->handle << 12;
+		return 0;
+	}
 	if (number == 0xc3) {                   /* SYNCOBJ_WAIT */
 		struct drm_syncobj_wait w = *(struct drm_syncobj_wait *)arg;
 		w.timeout_nsec = relative(w.timeout_nsec);

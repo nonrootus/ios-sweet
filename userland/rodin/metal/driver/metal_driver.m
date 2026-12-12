@@ -1593,6 +1593,7 @@ rw_bisect_within(void)
 	/* ... or of part of a buffer (-[HakiosMetalBuffer newTextureWithDescriptor:offset:bytesPerRow:]) */
 	id _copiedFromBuffer;
 	NSUInteger _bufferOffset, _bufferRow;
+	unsigned _bufferEpoch;     /* rodin: the command buffer that last looked at it */
 	uint64_t _copiedAt, _copiedHash;
 	unsigned _copiedStable;
 	uint32_t _copiedSeed;      /* the surface's seed when last copied: a writer that locked it changes it */
@@ -3751,17 +3752,27 @@ static const struct { uint32_t chip; const char *name; } known_chips[] = {
 static uint64_t
 rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 {
-	uint64_t h = 1469598103934665603ull;
+	/* rodin: four lanes (one chain of multiplies, each waiting for the last, was 8 % of the render thread) */
+	const uint64_t k = 1099511628211ull;
+	uint64_t a = 1469598103934665603ull, b = a ^ 0x9e3779b97f4a7c15ull, c = a ^ 0xc2b2ae3d27d4eb4full,
+	    d = a ^ 0x165667b19e3779f9ull;
 	size_t x;
 
-	for (x = 0; x + 8 <= length; x += 8) {
-		uint64_t w;
+	for (x = 0; x + 32 <= length; x += 32) {
+		uint64_t w[4];
 
-		memcpy(&w, bytes + x, 8);
-		h = (h ^ w) * 1099511628211ull;
+		memcpy(w, bytes + x, 32);
+		a = (a ^ w[0]) * k;
+		b = (b ^ w[1]) * k;
+		c = (c ^ w[2]) * k;
+		d = (d ^ w[3]) * k;
 	}
+	uint64_t h = a;
+	h = (h ^ (b ^ (b >> 29))) * k;
+	h = (h ^ (c ^ (c >> 29))) * k;
+	h = (h ^ (d ^ (d >> 29))) * k;
 	for (; x < length; x++) {
-		h = (h ^ bytes[x]) * 1099511628211ull;
+		h = (h ^ bytes[x]) * k;
 	}
 	return h;
 }
@@ -4251,6 +4262,12 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 		_bufferOffset = offset;
 		_bufferRow = row;
 	}
+	/* rodin: once a command buffer (its blits and kernels begin a new look, -commit), as a no-copy buffer's pages
+	 * are: every draw that had the texture hashed all of it again, 5 % of the render thread (xnu124) */
+	if (_copiedAt != 0 && _bufferEpoch == rw_commit_epoch) {
+		return;
+	}
+	_bufferEpoch = rw_commit_epoch;
 	uint64_t h = rw_bytes_hash(base + offset, row * (_shape.height ? _shape.height : 1));
 	if (_copiedAt != 0 && h == _copiedHash) {
 		return;
@@ -5822,6 +5839,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 			if (!rw_run_blit(work, why, sizeof(why))) {
 				rw_print("a blit (kind %u) failed: %s\n", work->blit, why);
 			}
+			rw_commit_epoch++;      /* rodin: it may have written a buffer a later draw reads */
 			continue;
 		}
 		if (work->clearOnly) {
@@ -5906,6 +5924,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 						    work->size, why, sizeof(why))
 			    : MESA(dispatch, [work->pipeline compute], &bindings, work->groups,
 					    work->size, why, sizeof(why));
+		rw_commit_epoch++;
 		if (rc != 0) {
 			static unsigned said;
 
@@ -5964,7 +5983,7 @@ done:
 			         (unsigned long long)rw_n_draws, (unsigned long long)(rw_us_commit / 1000),
 			         (unsigned long long)(rw_us_finish / 1000), (unsigned long long)rw_n_pipelines,
 			         (unsigned long long)(rw_us_pipeline / 1000));
-			double gpu[2] = { 0, 0 };
+			double gpu[5] = { 0, 0, 0, 0, 0 };
 			if (mesa.finish_times != NULL) {
 				MESA_VOID(finish_times, gpu);
 			}
@@ -5973,6 +5992,8 @@ done:
 			         (unsigned long long)(rw_us_lock / 1000), (unsigned long long)(rw_us_replay / 1000),
 			         (unsigned long long)(rw_us_tex / 1000), gpu[0], gpu[1], (unsigned long long)(rw_us_back / 1000),
 			         (unsigned long long)rw_n_passes, (unsigned long long)(rw_us_worst / 1000));
+			rw_print("  ... constants off the GPU's alignment: %.0f given as read, %.0f copied whole (%.0f MB)\n",
+			         gpu[2], gpu[3], gpu[4]);
 			rw_us_lock = rw_us_replay = rw_us_back = rw_us_worst = rw_n_passes = rw_us_tex = 0;
 			rw_us_commit = rw_us_finish = rw_us_pipeline = rw_n_commits = rw_n_drawables = rw_n_pipelines = rw_n_draws = 0;
 			report_at = mach_absolute_time();

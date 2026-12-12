@@ -310,6 +310,7 @@ struct rwa_buffer {
    struct pipe_transfer *xfer;
    void *map;
    size_t size;
+   bool gpu_written;                /* rodin: a shader has had it to write: `map` may be behind the GPU */
 };
 
 /* The MTLPixelFormat subset this slice binds: the common colour formats and the depth ones. A
@@ -1157,13 +1158,18 @@ rwa_compute_destroy(struct rwa_compute *compute)
 
 /* rodin: milliseconds in flush and in the fence's wait (the caller holds the pipe lock) */
 static double finish_ms[2];
+/* and what became of the constant blocks off the GPU's alignment (bind_render_stage) */
+static double cb_short, cb_tail, cb_tail_mb;
 
 void
-rwa_finish_times(double ms[2])
+rwa_finish_times(double ms[5])
 {
    ms[0] = finish_ms[0];
    ms[1] = finish_ms[1];
-   finish_ms[0] = finish_ms[1] = 0.0;
+   ms[2] = cb_short;
+   ms[3] = cb_tail;
+   ms[4] = cb_tail_mb;
+   finish_ms[0] = finish_ms[1] = cb_short = cb_tail = cb_tail_mb = 0.0;
 }
 
 static int
@@ -1291,8 +1297,10 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
          sb[r->index].buffer = b->res;
          sb[r->index].buffer_offset = (unsigned)off;
          sb[r->index].buffer_size = (unsigned)(b->size - MIN2(b->size, off));
-         if (r->write)
+         if (r->write) {
             writable |= 1u << r->index;
+            b->gpu_written = true;
+         }
          num_ssbo = MAX2(num_ssbo, r->index + 1);
       } else {
          if (r->index >= ARRAY_SIZE(cb)) {
@@ -2169,6 +2177,7 @@ rwa_buffer_fill(struct rwa_buffer *dst, size_t offset, size_t size, uint8_t valu
       return -1;
    }
    uint32_t word = value * 0x01010101u;
+   dst->gpu_written = true;
    dst->device->pipe->clear_buffer(dst->device->pipe, dst->res, (unsigned)offset,
                                    (unsigned)size, &word, 1);
    return 0;
@@ -2727,7 +2736,7 @@ refuse_graphics_resources(const struct air_shader_info *info, const char *name, 
 static int
 bind_render_stage(struct rwa_device *device, const struct air_shader_info *info,
                   const struct rwa_bindings *b, uint32_t shadows, void *const *inline_cso,
-                  struct pipe_resource *cdata,
+                  struct pipe_resource *cdata, const unsigned *reach,
                   const struct rwa_buffer_bind *table, unsigned table_count,
                   struct stage_bind *out,
                   const char *name, char *why, size_t why_size)
@@ -2783,18 +2792,32 @@ bind_render_stage(struct rwa_device *device, const struct air_shader_info *info,
             out->sb[r->index] = (struct pipe_shader_buffer){ .buffer = buf->res, .buffer_offset = (unsigned)off,
                                                              .buffer_size = (unsigned)remaining };
             out->num_sb = MAX2(out->num_sb, r->index + 1);
-            if (r->write)
+            if (r->write) {
                out->writable |= 1u << r->index;
+               buf->gpu_written = true;
+            }
          } else {
             if (r->index >= PIPE_MAX_CONSTANT_BUFFERS) {
                say(why, why_size, "%s binds constant buffer %u, past the slots Gallium has",
                    name, r->index);
                return -1;
             }
-            if (off % device->ubo_offset_align) {
+            size_t wanted = reach[r->index] == ~0u ? remaining : MIN2((size_t)ALIGN_POT(reach[r->index], 16), remaining);
+            if (off % device->ubo_offset_align && !buf->gpu_written && buf->map && remaining && wanted <= 16384) {
+               /* rodin: the GPU wants 16-byte offsets for a UBO, and CoreAnimation's are not all of them. The bytes
+                * the shader reads, a few hundred, go into the batch's own memory with the draw (panfrost uploads a
+                * user buffer). The copy below takes the whole rest of the buffer, on the CPU (panfrost has no other
+                * resource_copy_region), into a buffer made for this one draw (xnu124: CoreAnimation took 2-3 thousand
+                * buffers a second from panfrost's cache, each mapped, faulted in and unmapped). */
+               out->cb[r->index] = (struct pipe_constant_buffer){ .user_buffer = (const uint8_t *)buf->map + off,
+                                                                  .buffer_size = (unsigned)MAX2(wanted, MIN2((size_t)16, remaining)) };
+               cb_short++;
+            } else if (off % device->ubo_offset_align) {
                /* the GPU wants 16-byte offsets for a UBO, and CoreAnimation's are not all of them: the
-                * tail from the offset is copied (on the GPU, in order) into a buffer that starts at 0.
+                * tail from the offset is copied into a buffer that starts at 0.
                 * A constant buffer is never written, so the copy is the same data. */
+               cb_tail++;
+               cb_tail_mb += remaining / 1048576.0;
                struct pipe_resource *t = pipe_buffer_create(device->screen, PIPE_BIND_CONSTANT_BUFFER,
                                                             PIPE_USAGE_DEFAULT, (unsigned)remaining);
                if (!t) {
@@ -3004,7 +3027,43 @@ clear_attachments(struct rwa_device *device, struct pipe_surface *cs, unsigned c
                                 u_minify(zs->texture->height0, zs->level), false);
 }
 
+/* rodin: how many bytes of each constant buffer a shader reads, from its start: 0 none, ~0 not known (a load at an
+ * offset the shader computes) */
+static void
+constant_reach(nir_shader *nir, unsigned reach[PIPE_MAX_CONSTANT_BUFFERS])
+{
+   memset(reach, 0, PIPE_MAX_CONSTANT_BUFFERS * sizeof(*reach));
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_load_ubo && nir_src_is_const(in->src[0]) &&
+                nir_src_as_uint(in->src[0]) < PIPE_MAX_CONSTANT_BUFFERS) {
+               unsigned *to = &reach[nir_src_as_uint(in->src[0])];
+               if (*to != ~0u && nir_src_is_const(in->src[1]) && nir_src_as_uint(in->src[1]) < (1u << 20))
+                  *to = MAX2(*to, (unsigned)nir_src_as_uint(in->src[1]) +
+                                     in->def.num_components * in->def.bit_size / 8);
+               else
+                  *to = ~0u;
+            } else if (in->intrinsic == nir_intrinsic_load_ubo || in->intrinsic == nir_intrinsic_load_ubo_vec4 ||
+                       in->intrinsic == nir_intrinsic_load_deref) {
+               /* a buffer the shader chooses, or a form not read here: nothing is known of any */
+               if (in->intrinsic != nir_intrinsic_load_deref ||
+                   nir_deref_mode_may_be(nir_src_as_deref(in->src[0]), nir_var_mem_ubo)) {
+                  for (unsigned i = 0; i < PIPE_MAX_CONSTANT_BUFFERS; i++)
+                     reach[i] = ~0u;
+                  return;
+               }
+            }
+         }
+      }
+   }
+}
+
 struct rwa_render {
+   unsigned reach[2][PIPE_MAX_CONSTANT_BUFFERS];   /* rodin: constant_reach of the vertex and the fragment function */
    struct rwa_device *device;
    void *mem_ctx;                   /* the translated functions; their CSOs are clones */
    struct air_shader_info vinfo, finfo;
@@ -3354,6 +3413,8 @@ rwa_render_create(struct rwa_device *device, const void *vertex_bitcode, size_t 
     * place a shape's inner part and its anti-aliased rim with half arithmetic; on the Mali, true fp16, the two did
     * not meet and left one-pixel gaps the wallpaper showed through (xnu115: Control Center's platters outlined in
     * dashed light lines, diagonal ticks at the corners). */
+   constant_reach(vs, render->reach[0]);
+   constant_reach(fs, render->reach[1]);
    nir_shader *vs_clone = nir_shader_clone(NULL, vs), *fs_clone = nir_shader_clone(NULL, fs);
    NIR_PASS(_, vs_clone, nir_lower_bit_size, rodin_widen_half, NULL);
    NIR_PASS(_, fs_clone, nir_lower_bit_size, rodin_widen_half, NULL);
@@ -3611,11 +3672,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
    pipe->bind_vertex_elements_state(pipe, render->velem);
 
    if (bind_render_stage(device, &render->vinfo, &draw->vertex, render->vs_shadow, render->inline_cso[0], render->cdata[0],
+                         render->reach[0],
                          draw->vertex_buffer_table, draw->vertex_buffer_table_count,
                          &vst, "the vertex function", why, why_size) < 0)
       goto out;
    vbound = true;
    if (bind_render_stage(device, &render->finfo, &draw->fragment, render->fs_shadow, render->inline_cso[1], render->cdata[1],
+                         render->reach[1],
                          draw->fragment_buffer_table, draw->fragment_buffer_table_count,
                          &fst, "the fragment function", why, why_size) < 0)
       goto out;

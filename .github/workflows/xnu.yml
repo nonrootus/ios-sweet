@@ -370,6 +370,7 @@ jobs:
             ${{ runner.temp }}/rodin-mesa/rodin-mesa.hfs
             ${{ runner.temp }}/rodin-mesa/disk/*.dylib
             ${{ runner.temp }}/rodin-mesa/libOSMesa.symbols.txt.gz
+            ${{ runner.temp }}/rodin-mesa/libhakios-air.symbols.txt.gz
             ${{ runner.temp }}/rodin-mesa/libhakios-air.dylib
             ${{ runner.temp }}/rodin-mesa/metal_compute_test
             ${{ runner.temp }}/rodin-mesa/metal_render_test

@@ -114,6 +114,8 @@ ninja -k 0 -C "$work/build" src/gallium/targets/osmesa/libOSMesa.8.dylib
 air="src/gallium/drivers/panfrost/hakios-air"
 if ninja -k 0 -C "$work/build" "$air/libhakios-air.dylib" "$air/metal_compute_test" "$air/metal_render_test" \
     > "$out/air-build.log" 2>&1; then
+    # names for the kernel's sampler (rodinprof=1), the static functions with them
+    xcrun nm -n -U "$work/build/$air/libhakios-air.dylib" | gzip -9 > "$out/libhakios-air.symbols.txt.gz"
     xcrun strip -x -o "$out/libhakios-air.dylib" "$work/build/$air/libhakios-air.dylib"
     for t in metal_compute_test metal_render_test; do
         xcrun strip -o "$out/$t" "$work/build/$air/$t"

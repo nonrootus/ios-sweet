@@ -98,6 +98,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 /* A pipeline that took long to make, said with its function and the time: a process that
@@ -175,9 +176,75 @@ static uint64_t
 rw_us_since(uint64_t t0)
 {
 	static mach_timebase_info_data_t tb;
-	if (tb.denom == 0)
-		mach_timebase_info(&tb);
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{ mach_timebase_info(&tb); });
 	return (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000ull;
+}
+
+/* rodin: a single backboardd buffer often submits ten jobs. Reserve space once,
+ * before taking the Gallium lock, and keep it through the last job's fence.
+ * A full-size BGRA target is a candidate for scanout. Only the display driver
+ * knows whether it was swapped. Event-only and intermediate buffers must pass. */
+static bool
+rw_display_target(IOSurfaceRef surface)
+{
+	return surface && IOSurfaceGetWidth(surface) == 1125 && IOSurfaceGetHeight(surface) == 2436 &&
+	       IOSurfaceGetPixelFormat(surface) == 0x42475241;
+}
+
+enum { RW_DISPLAY_LIMIT = 2, RW_DISPLAY_TIMEOUT_US = 100000 };
+static unsigned rw_display_active;
+static struct rw_display_stats {
+	unsigned admitted, peak, waits, timeouts, ended, errors, over_budget;
+	unsigned long long wait_us, lifetime_us;
+} rw_display;
+
+/* All counts under rw_cb_lock. Use a single budget even on unrelated completions.
+ * If the queue stops progressing, fall back to this buffer's synchronous finish. */
+static uint64_t
+rw_display_begin(void)
+{
+	pthread_mutex_lock(&rw_cb_lock);
+	if (rw_display_active >= RW_DISPLAY_LIMIT) {
+		uint64_t start = mach_absolute_time();
+		rw_display.waits++;
+		while (rw_display_active >= RW_DISPLAY_LIMIT) {
+			uint64_t us = rw_us_since(start);
+			if (us >= RW_DISPLAY_TIMEOUT_US)
+				break;
+			struct timespec left = { 0, (long)(RW_DISPLAY_TIMEOUT_US - us) * 1000 };
+			if (pthread_cond_timedwait_relative_np(&rw_cb_done, &rw_cb_lock, &left) != 0)
+				break;
+		}
+		rw_display.wait_us += rw_us_since(start);
+		if (rw_display_active >= RW_DISPLAY_LIMIT) {
+			rw_display.timeouts++;
+			pthread_mutex_unlock(&rw_cb_lock);
+			return 0;
+		}
+	}
+	rw_display_active++;
+	rw_display.admitted++;
+	rw_display.peak = MAX(rw_display.peak, rw_display_active);
+	pthread_mutex_unlock(&rw_cb_lock);
+	return mach_absolute_time();
+}
+
+static void
+rw_display_end(uint64_t *started, bool failed)
+{
+	if (!*started)
+		return;
+	uint64_t us = rw_us_since(*started);
+	*started = 0;
+	pthread_mutex_lock(&rw_cb_lock);
+	rw_display_active--;
+	rw_display.ended++;
+	rw_display.errors += failed;
+	rw_display.lifetime_us += us;
+	rw_display.over_budget += us > 8333;
+	pthread_cond_broadcast(&rw_cb_done);
+	pthread_mutex_unlock(&rw_cb_lock);
 }
 
 static void
@@ -1407,6 +1474,7 @@ rw_function_handle(id device, NSArray *linked, id function)
 @public
 	NSMutableArray *_passes;        /* the HakiosPassRecord of each render pass, in order */
 	IOSurfaceRef _drawableSurface;  /* the IOSurface this buffer's first pass draws into, retained until it completes */
+	BOOL _rodinDisplayTarget;       /* any pass can write the display, including one after an offscreen IOSurface */
 	unsigned _drawableDraws;        /* the draws recorded into it */
 	char _drawablePass[256];        /* the first pass: load, store, clear, viewport, scissor */
 }
@@ -5646,6 +5714,7 @@ rw_end_buffer(void *buffer)
 	NSUInteger _protectionOptions;  /* what the window server asked for; see -setProtectionOptions: */
 	void *_fence;                   /* rodin: the GPU's end of this buffer, while the fence queue has it */
 	uint64_t _submittedAt;
+	uint64_t _displayAt;           /* nonzero while this buffer holds a display slot */
 	BOOL _async, _done;             /* handed to the fence queue; and done with there (rw_cb_lock) */
 	BOOL _delivered;                /* the handlers were called: one added now is called at once (rw_cb_lock) */
 }
@@ -5895,8 +5964,14 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 - (void)commit
 {
 	char why[512] = { 0 };
-	uint64_t t_wait = mach_absolute_time();
+	uint64_t t_commit = mach_absolute_time();
+	BOOL async = rw_async() && mesa.submit != NULL && mesa.submit_wait != NULL && mesa.draw_wait != NULL;
+	if (async && _rodinDisplayTarget && [_work count] != 0) {
+		_displayAt = rw_display_begin();
+		async = _displayAt != 0;
+	}
 
+	uint64_t t_wait = mach_absolute_time();
 	rw_pipe_enter();
 	rw_commit_epoch++;
 	/* the time from here on, and how long the lock kept this buffer waiting first (another
@@ -5913,7 +5988,6 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		}
 	}
 	_status = RW_CB_COMMITTED;
-	BOOL async = rw_async() && mesa.submit != NULL && mesa.submit_wait != NULL && mesa.draw_wait != NULL;
 	for (HakiosMetalWork *work in _work) {
 		/* an indirect draw's arguments are read here, by the CPU: what wrote them has to be done (the buffers
 		 * before this one were waited for at their own commits before) */
@@ -6077,11 +6151,13 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */
 done:
 	rw_pipe_leave();
+	if (!async)
+		rw_display_end(&_displayAt, _status == RW_CB_ERROR);
 	rw_say_slow_buffer(draws, dispatches, blits, t_wait, t0);
 	{
 		/* rodin: the 5-second report of where frames' time goes */
 		static uint64_t report_at;
-		uint64_t us = rw_us_since(t_wait);
+		uint64_t us = rw_us_since(t_commit);
 		rw_us_commit += us;
 		rw_us_worst = MAX(rw_us_worst, us);
 		rw_n_commits++;
@@ -6090,9 +6166,10 @@ done:
 			report_at = mach_absolute_time();
 		uint64_t span = rw_us_since(report_at);
 		if (span >= 5000000) {
+			uint64_t drawables = __atomic_exchange_n(&rw_n_drawables, 0, __ATOMIC_RELAXED);
 			rw_print("frames in %llu ms: %llu drawables, %llu command buffers, %llu draws; commit %llu ms, GPU wait %llu "
 			         "ms, %llu render pipelines made in %llu ms\n", (unsigned long long)(span / 1000),
-			         (unsigned long long)rw_n_drawables, (unsigned long long)rw_n_commits,
+			         (unsigned long long)drawables, (unsigned long long)rw_n_commits,
 			         (unsigned long long)rw_n_draws, (unsigned long long)(rw_us_commit / 1000),
 			         (unsigned long long)(rw_us_finish / 1000), (unsigned long long)rw_n_pipelines,
 			         (unsigned long long)(rw_us_pipeline / 1000));
@@ -6110,13 +6187,21 @@ done:
 			pthread_mutex_lock(&rw_cb_lock);
 			uint64_t ended = rw_n_async, with_gpu = rw_us_gpu;
 			unsigned most = rw_most_in_flight;
+			struct rw_display_stats display = rw_display;
+			rw_display = (struct rw_display_stats){ .peak = rw_display_active };
 			rw_n_async = rw_us_gpu = 0;
 			rw_most_in_flight = rw_in_flight;
 			pthread_mutex_unlock(&rw_cb_lock);
 			rw_print("  ... ended without holding up the commit: %llu, %.1f ms each from submission to end, at most %u at "
 			         "once\n", (unsigned long long)ended, ended != 0 ? with_gpu / 1000.0 / ended : 0.0, most);
+			if (display.admitted || display.ended || display.timeouts)
+				rw_print("display targets in %llu ms: %u admitted, peak %u, %u waits %llu us, %u timeouts, "
+				         "%u ended in %llu us total, %u over 8.33 ms, %u errors\n",
+				         (unsigned long long)(span / 1000), display.admitted, display.peak, display.waits,
+				         display.wait_us, display.timeouts, display.ended, display.lifetime_us,
+				         display.over_budget, display.errors);
 			rw_us_lock = rw_us_replay = rw_us_back = rw_us_worst = rw_n_passes = rw_us_tex = 0;
-			rw_us_commit = rw_us_finish = rw_us_pipeline = rw_n_commits = rw_n_drawables = rw_n_pipelines = rw_n_draws = 0;
+			rw_us_commit = rw_us_finish = rw_us_pipeline = rw_n_commits = rw_n_pipelines = rw_n_draws = 0;
 			report_at = mach_absolute_time();
 		}
 	}
@@ -6164,6 +6249,7 @@ done:
 	/* not through MESA(): rw_pipe_lock is the recording's, and this wait is as long as a frame */
 	int unfinished = fence != NULL ? mesa.submit_wait([[_queue device] mesaDevice], fence, why, sizeof(why)) : 0;
 	uint64_t us = rw_us_since(_submittedAt);
+	rw_display_end(&_displayAt, unfinished != 0);
 	[self rodinFinished:unfinished why:why];
 	pthread_mutex_lock(&rw_cb_lock);
 	_done = YES;
@@ -6694,8 +6780,6 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 /* the buffer's work is over, one way or the other: its status, and what is looked at once it is */
 - (void)rodinFinished:(int)unfinished why:(const char *)why
 {
-	if (_drawableSurface != NULL)
-		rw_n_drawables++;
 	if (unfinished != 0) {
 		rw_print("THE GPU DID NOT FINISH: %s\n", why);
 		_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
@@ -6706,6 +6790,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	}
 	_status = RW_CB_COMPLETED;   /* the fence has been paid, and only now */
 	if (_drawableSurface != NULL) {
+		__atomic_fetch_add(&rw_n_drawables, 1, __ATOMIC_RELAXED);
 		static unsigned drawable_done;
 		drawable_done++;
 		if (drawable_done <= 3)
@@ -7050,10 +7135,13 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	}
 	/* the drawable check: the first pass that draws into an IOSurface texture is recorded on its
 	 * command buffer (its load, store, clear, viewport and scissor), and its draws are counted */
-	if (_colorCount > 0 && [_color[0] respondsToSelector:@selector(hakiosSurface)] &&
-	    [(HakiosMetalTexture *)_color[0] hakiosSurface] != NULL && _commandBuffer->_drawableSurface == NULL) {
+	IOSurfaceRef surface = _colorCount > 0 && [_color[0] respondsToSelector:@selector(hakiosSurface)]
+	    ? [(HakiosMetalTexture *)_color[0] hakiosSurface] : NULL;
+	if (surface && rw_display_target(surface))
+		_commandBuffer->_rodinDisplayTarget = YES;
+	if (surface && _commandBuffer->_drawableSurface == NULL) {
 		MTLRenderPassColorAttachmentDescriptor *a0 = [[descriptor colorAttachments] objectAtIndexedSubscript:0];
-		_commandBuffer->_drawableSurface = (IOSurfaceRef)CFRetain([(HakiosMetalTexture *)_color[0] hakiosSurface]);
+		_commandBuffer->_drawableSurface = (IOSurfaceRef)CFRetain(surface);
 		_commandBuffer->_drawableDraws = 0;
 		snprintf(_commandBuffer->_drawablePass, sizeof(_commandBuffer->_drawablePass),
 		         "load %lu store %lu clear %u/(%.2f %.2f %.2f %.2f) viewport %d scissor %d colours %u",

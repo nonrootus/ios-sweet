@@ -99,9 +99,15 @@ EOF
 disk="$out/disk"
 mkdir -p "$disk"
 if [ -n "${RODIN_MESA_FROM:-}" ]; then
-    # quick path: libOSMesa.8.dylib of an earlier run (its artifact's disk/), only EAGL, the loader and the test anew
+    # quick path: reuse Mesa and, if available, AIR. Build the Objective-C driver from this checkout.
     cp "$RODIN_MESA_FROM/libOSMesa.8.dylib" "$disk/libOSMesa.8.dylib"
     echo "libOSMesa.8.dylib from $RODIN_MESA_FROM: $(shasum -a 256 "$disk/libOSMesa.8.dylib")"
+    # A driver-only comparison needs the same AIR library: its build time keys the shader cache.
+    if [ -f "$RODIN_MESA_FROM/libhakios-air.dylib" ]; then
+        (cd "$RODIN_MESA_FROM/.." && shasum -a 256 -c SHA256SUMS)
+        cp "$RODIN_MESA_FROM/libhakios-air.dylib" "$RODIN_MESA_FROM/../metal_compute_test" "$RODIN_MESA_FROM/../metal_render_test" "$out/"
+        echo "libhakios-air from $RODIN_MESA_FROM: $(shasum -a 256 "$out/libhakios-air.dylib")"
+    fi
 else
 meson setup "$work/build" "$mesa" --cross-file "$work/ios-arm64.ini" --wrap-mode=nofallback \
     --prefix=/sweet --libdir=lib --buildtype=release -Db_ndebug=true \
@@ -126,6 +132,12 @@ if ninja -k 0 -C "$work/build" "$air/libhakios-air.dylib" "$air/metal_compute_te
 else
     echo "libhakios-air: NOT built:"; grep -E "error|FAILED" "$out/air-build.log" | head -40
 fi
+# names for the kernel's sampler (rodinprof=1), which reports addresses in the stripped file
+xcrun nm -n -U "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib" | gzip -9 > "$out/libOSMesa.symbols.txt.gz"
+xcrun strip -x -o "$disk/libOSMesa.8.dylib" "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib"
+xcrun install_name_tool -id /sweet/lib/libOSMesa.8.dylib "$disk/libOSMesa.8.dylib"
+fi
+if [ -z "${RODIN_MESA_FROM:-}" ] || [ -f "$out/libhakios-air.dylib" ]; then
 # Metal: the device (HakiosMetal.bundle: metal_driver.m, drawable.m), its stand-in shader rw_null.ll as bitcode
 # (llvmlite's assembler: no llvm-as on the runner)
 drv="$here/metal/driver"
@@ -164,6 +176,7 @@ PY
     echo "HakiosMetal.bundle: built ($(stat -f %z "$out/HakiosMetal.bundle/HakiosMetal") bytes)"
 else
     echo "HakiosMetal.bundle: NOT built:"; grep -E "error|rw_null_air" "$out/metal-build.log" | head -40
+    if [ -n "${RODIN_MESA_FROM:-}" ]; then exit 1; fi
 fi
 # Metal's tests on the RAM disk: their modules as bitcode (llvmlite, else Xcode's clang), the .metallib for the
 # Metal.framework test, and the programs; libhakios-air and the bundle beside EAGL in /sweet/lib
@@ -190,10 +203,6 @@ for f in "$disk/metal_compute_test" "$disk/metal_render_test" "$disk/mtest"; do
     [ -f "$f" ] && codesign --force --sign - --timestamp=none "$f"
 done
 echo "Metal on the disk: $(cd "$disk" && ls -d libhakios-air.dylib HakiosMetal.bundle metal_compute_test metal_render_test mtest metal/* 2>/dev/null | tr '\n' ' ')"
-# names for the kernel's sampler (rodinprof=1), which reports addresses in the stripped file
-xcrun nm -n -U "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib" | gzip -9 > "$out/libOSMesa.symbols.txt.gz"
-xcrun strip -x -o "$disk/libOSMesa.8.dylib" "$work/build/src/gallium/targets/osmesa/libOSMesa.8.dylib"
-xcrun install_name_tool -id /sweet/lib/libOSMesa.8.dylib "$disk/libOSMesa.8.dylib"
 fi
 target=(-target arm64-apple-ios16.0 -isysroot "$sdk" -O2 -dynamiclib)
 # EAGL: the function table from the GL functions libOSMesa exports; sweet_k6a's direct panel output off
@@ -213,7 +222,9 @@ python3 "$stage/userland/mkeagl.py" "$stage/userland/src/eagl_slots.txt" "$mesa/
     "$here/mesa/gltest.c" "$disk/libOSMesa.8.dylib" -framework IOKit -framework CoreFoundation \
     -install_name /sweet/lib/libRodinGLTest.dylib -o "$disk/libRodinGLTest.dylib"
 for f in "$disk"/*.dylib; do
-    codesign --force --sign - --timestamp=none "$f"
+    if [ -z "${RODIN_MESA_FROM:-}" ] || ! cmp -s "$RODIN_MESA_FROM/${f##*/}" "$f"; then
+        codesign --force --sign - --timestamp=none "$f"
+    fi
     codesign --verify "$f"
     [ "$(xcrun lipo -archs "$f")" = arm64 ]
 done

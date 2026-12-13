@@ -419,3 +419,7 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0366 groups completed jobs by their Panfrost framebuffer state.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0366-rodin-mali-pass-times.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: pass %u/%08x jobs %u ticks %llu' > /dev/null
+# 0367 publishes both forms of the interval after the 120 Hz scan probe succeeds.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0367-rodin-display-refresh.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: IOMFBDisplayRefresh published %u' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'backboardd requested IOMFBDisplayRefresh' > /dev/null

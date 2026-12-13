@@ -1,0 +1,80 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 5168c67..143c88f 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -48,6 +48,9 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+ #include <IOKit/system.h>
++#include <libkern/OSAtomic.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+ #include <sys/proc.h>
+@@ -305,6 +308,8 @@ public:
+ 	uint8_t      *fRow;           /* fill: one panel row, built in cached memory */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	using IOMobileFramebuffer::copyProperty;
++	OSObject *copyProperty(const char *key) const APPLE_KEXT_OVERRIDE;
+ 	void presentFill(SweetSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy, int32_t w, int32_t h);
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+@@ -314,6 +319,46 @@ public:
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
++/* 0367: 20H392 QuartzCore reads this dictionary at 0x1883adf58. The heartbeat
++ * at 0x1882dc324 uses seconds in Q0.32 for the normal minimum interval. The
++ * optional APT path uses Mach ticks. Publish neither on a failed scan probe. */
++static const char kRodinRefresh[] = "IOMFBDisplayRefresh";
++
++static void
++rodin_publish_refresh(IOService *display, uint64_t period)
++{
++	if (!period || period > 0x7fffffffu) {
++		return;
++	}
++	const uint32_t interval = (uint32_t)(((1ULL << 32) + 60) / 120);
++	OSDictionary *refresh = OSDictionary::withCapacity(2);
++	OSNumber *minimum = OSNumber::withNumber(interval, 32);
++	OSNumber *step = OSNumber::withNumber(period, 32);
++	bool published = refresh && minimum && step &&
++	    refresh->setObject("displayMinRefreshInterval", minimum) &&
++	    refresh->setObject("displayRefreshStepMachTime", step) &&
++	    display->setProperty(kRodinRefresh, refresh);
++	OSSafeReleaseNULL(step);
++	OSSafeReleaseNULL(minimum);
++	OSSafeReleaseNULL(refresh);
++	IOLog("SWEET FB: IOMFBDisplayRefresh published %u minimum %u step %llu ticks\n", published, interval, period);
++}
++
++OSObject *
++AppleCLCD::copyProperty(const char *key) const
++{
++	OSObject *obj = IOMobileFramebuffer::copyProperty(key);
++	if (obj && key && !strcmp(key, kRodinRefresh)) {
++		static volatile UInt32 told;
++		char name[32] = {};
++		proc_selfname(name, sizeof(name));
++		if (!strcmp(name, "backboardd") && OSCompareAndSwap(0, 1, &told)) {
++			IOLog("SWEET FB: backboardd requested IOMFBDisplayRefresh\n");
++		}
++	}
++	return obj;
++}
++
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+ 
+@@ -427,6 +472,9 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	if (hz == 120 && fTimer.period) {
++		rodin_publish_refresh(this, fTimer.period);
++	}
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);

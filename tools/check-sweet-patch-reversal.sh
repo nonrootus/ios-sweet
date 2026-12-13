@@ -149,8 +149,8 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/SweetFramebuff
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: display off ignored (sweetfb_keepon=1)' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET UFS: ufslun=%u refused (LUNs 0-7 only)' > /dev/null
 # 0301 (rodin): the frame stretched over the whole panel, MT6363 keys over SPMI (read only), touch diagnostics.
-# 0302 rewrote 0301's rodin_input.c.
-git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c "$GITHUB_WORKSPACE/xnu/patches/0301-rodin-fill-screen-pmic-keys-touch-diag.patch"
+# 0302 rewrote 0301's rodin_input.c and 0365 changed its BGRA stretch loop.
+git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c --exclude=iokit/Kernel/arm/SweetFramebuffer.cpp "$GITHUB_WORKSPACE/xnu/patches/0301-rodin-fill-screen-pmic-keys-touch-diag.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: panel larger than the frame: %ux%u stretched to %ux%u' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN KEYS: TOPSTATUS %02x -> %02x' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN TOUCH: pin %u (%s) mode %u dir %s out %u in %u' > /dev/null
@@ -409,5 +409,10 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/SweetFramebuffer.cpp "$GITHUB_WORKSPACE/xnu/patches/0363-rodin-display-waits-for-gpu.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'frame not drawn yet %u, swaps held %u' > /dev/null
 # 0364 (rodin): one bounded recheck when no queued frame is ready and five-second display statistics.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0364-rodin-display-recheck.patch"
+# 0365 changed 0364's SweetFramebuffer.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/SweetFramebuffer.cpp "$GITHUB_WORKSPACE/xnu/patches/0364-rodin-display-recheck.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: cadence %llu ms, copies %u' > /dev/null
+# 0365 (rodin): read the overlay cadence before scheduling 120 Hz, group BGRA copies and measure swaps.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0365-rodin-overlay-cadence-bgra.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: OVL0 highest row %u' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'input %u swaps, grouped %u' > /dev/null

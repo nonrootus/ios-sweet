@@ -1,5 +1,16 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Rodin branch, display test 0365
+
+The target is a steady 110-120 FPS. With sweetfb_hz=120 on the known rodin framebuffer
+and rodingpu=7, 0365 (local tree 47a2dd8) samples OVL0's current row at startup through
+a read-only mapping. It selects a 120 Hz timer only after consistent ~8.33 ms periods.
+The fallback is 60 Hz. It does not switch the physical display mode. Absolute deadlines
+limit drift and restart after a stall. Full-width cached BGRA stretches use contiguous
+spans. The log adds swap arrivals, grouped copies, presents over 8.33 ms and short gaps.
+ARM64 syntax and host tests passed, including simulated 30-144 Hz scan traces and a
+pixel-by-pixel comparison under ASan/UBSan. Device test pending separate approval.
+
 ## Rodin branch, display test 0364
 
 The owner reported rare judder at GPU queue depth 3 and no visible speed gain over depth 2.

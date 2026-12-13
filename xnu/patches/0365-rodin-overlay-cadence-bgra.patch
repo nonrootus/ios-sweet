@@ -1,0 +1,304 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index abeae1f..5168c67 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -24,8 +24,8 @@
+  *   28 GetDotPitch, 72 Enable/DisableNotifications [func, refcon, type, 0]
+  * Everything else is accepted and logged once.
+  *
+- * SwapEnd copies the enabled layers' surfaces into the panel memory (no
+- * scaling, CPU copy). Vsync (notification type 5) is a 60 Hz timer that
++ * SwapEnd queues the enabled layers for a CPU copy on the display timer.
++ * Vsync (notification type 5) uses a timer (normally 60 Hz) that
+  * sends (count, mach_absolute_time, 0) as 32-bit halves to clients that
+  * enabled it, through the port they registered (IOConnectSetNotificationPort).
+  *
+@@ -107,12 +107,113 @@ extern "C" void rodin_mali_marks(uint64_t marks[64]);
+ extern "C" bool rodin_mali_passed(const uint64_t marks[64]);
+ extern "C" void rodin_mali_look(void);
+ 
++/* 0365: measure the overlay that LK left running. MT6899 OVL0 ADDCON_DBG
++ * bits 28:16 are the current ROI row. Require travel through the middle
++ * and bottom of the image before counting a return to the top. */
++struct RodinScan {
++	uint64_t first = 0, last = 0;
++	uint32_t wraps = 0, fast = 0, high = 0;
++	bool middle = false, bottom = false;
++
++	void sample(uint32_t row, uint64_t now)
++	{
++		if (row >= 2712) {
++			return;
++		}
++		if (row > high) {
++			high = row;
++		}
++		if (row >= 678 && row < 2034) {
++			middle = true;
++		} else if (row >= 2034 && middle) {
++			bottom = true;
++		} else if (row < 678 && bottom) {
++			if (wraps) {
++				uint64_t ns = 0;
++				absolutetime_to_nanoseconds(now - last, &ns);
++				fast += ns >= 7400000 && ns <= 9300000;
++			} else {
++				first = now;
++			}
++			last = now;
++			wraps++;
++			middle = bottom = false;
++		}
++	}
++
++	uint32_t periodUS() const
++	{
++		uint64_t ns = 0;
++		if (wraps < 2) {
++			return 0;
++		}
++		absolutetime_to_nanoseconds(last - first, &ns);
++		return (uint32_t)(ns / (wraps - 1) / 1000);
++	}
++
++	bool at120() const
++	{
++		return fast >= 6 && fast == wraps - 1 && periodUS() >= 8100 && periodUS() <= 8570;
++	}
++};
++
++static uint32_t
++rodin_display_hz()
++{
++	RodinScan scan;
++	IOMemoryDescriptor *ovl = IOMemoryDescriptor::withPhysicalAddress(0x14402000, 0x1000, kIODirectionIn);
++	IOMemoryMap *map = ovl ? ovl->map(kIOMapReadOnly | kIOMapInhibitCache) : NULL;
++	if (map && map->getVirtualAddress()) {
++		const volatile uint32_t *regs = (const volatile uint32_t *)map->getVirtualAddress();
++		if ((regs[0x0c / 4] & 1) && regs[0x20 / 4] == 0x0a9804c4 && regs[0xf40 / 4] == 0xfcc20000) {
++			uint64_t duration, step;
++			nanoseconds_to_absolutetime(150000000, &duration);
++			nanoseconds_to_absolutetime(200000, &step);
++			const uint64_t start = mach_absolute_time();
++			for (unsigned i = 0; i < 750 && scan.wraps < 8; i++) {
++				uint32_t row = (regs[0x244 / 4] >> 16) & 0x1fff;
++				uint64_t now = mach_absolute_time();
++				if (now - start >= duration) {
++					break;
++				}
++				scan.sample(row, now);
++				clock_delay_until(now + step);
++			}
++		}
++	}
++	OSSafeReleaseNULL(map);
++	OSSafeReleaseNULL(ovl);
++	uint32_t hz = scan.at120() ? 120 : 60;
++	IOLog("SWEET FB: OVL0 highest row %u, wraps %u, mean period %u us, fast %u, timer %u Hz\n",
++	    scan.high, scan.wraps, scan.periodUS(), scan.fast, hz);
++	return hz;
++}
++
++/* Use the previous target to avoid accumulating wakeup latency. After a
++ * stall, restart the schedule without a burst of catch-up notifications. */
++struct RodinTimer {
++	uint64_t period = 0, target = 0;
++
++	uint64_t next(uint64_t start, uint64_t end)
++	{
++		if (!target || start < target || start - target > period / 4) {
++			target = start;
++		}
++		target += period;
++		if (target < end + period / 16) {
++			target = end + period / 16;
++		}
++		return target;
++	}
++};
++
+ /* rodin 0364: time completed present() calls, including gaps when the UI is idle.
+  * Only the vsync work loop writes this. The physical scanout is not timestamped. */
+ struct RodinCadence {
+ 	uint64_t start, lastCopy;
+ 	uint32_t copies, empty, missed, streak, longest, rescued, superseded;
+ 	uint32_t gaps25, gaps42, gaps100;
++	uint32_t gaps10, gaps18, swaps, grouped, slow;
+ 
+ 	void sample(uint64_t end, bool copied, bool pending, bool retried, uint32_t skipped)
+ 	{
+@@ -120,6 +221,8 @@ struct RodinCadence {
+ 		if (copied) {
+ 			if (lastCopy) {
+ 				absolutetime_to_nanoseconds(end - lastCopy, &ns);
++				gaps10 += ns > 10000000ULL;
++				gaps18 += ns > 18000000ULL;
+ 				gaps25 += ns > 25000000ULL;
+ 				gaps42 += ns > 42000000ULL;
+ 				gaps100 += ns > 100000000ULL;
+@@ -139,14 +242,17 @@ struct RodinCadence {
+ 		}
+ 		absolutetime_to_nanoseconds(end - start, &ns);
+ 		if (ns >= 5000000000ULL) {
+-			if (copies || missed) {
++			if (copies || missed || swaps) {
+ 				IOLog("SWEET FB: cadence %llu ms, copies %u, empty %u, pending %u (run %u), rescued %u, "
+-				    "superseded %u, gaps over 25/42/100 ms %u/%u/%u\n", ns / 1000000, copies, empty,
+-				    missed, longest, rescued, superseded, gaps25, gaps42, gaps100);
++				    "superseded %u, gaps over 25/42/100 ms %u/%u/%u, input %u swaps, grouped %u, "
++				    "presents over 8.33 ms %u, gaps over 10/18 ms %u/%u\n",
++				    ns / 1000000, copies, empty, missed, longest, rescued, superseded, gaps25, gaps42, gaps100,
++				    swaps, grouped, slow, gaps10, gaps18);
+ 			}
+ 			start = end;
+ 			copies = empty = missed = longest = rescued = superseded = 0;
+ 			gaps25 = gaps42 = gaps100 = 0;
++			gaps10 = gaps18 = swaps = grouped = slow = 0;
+ 		}
+ 	}
+ };
+@@ -185,6 +291,9 @@ public:
+ 	uint32_t      fHeld, fLost, fNotReady;
+ 	uint64_t      fRetryTicks = 0;
+ 	RodinCadence  fCadence = {};
++	RodinTimer    fTimer = {};
++	uint32_t      fArrivals = 0;    /* under fLock, drained once per tick */
++	bool          fGrouped = false;
+ 	uint32_t readyLocked(uint64_t now) const;
+ 	void takeLocked(uint32_t k);
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+@@ -296,12 +405,24 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	/* Only the explicit rodin test requests the read-only startup probe. */
++	uint32_t gpu = 0;
++	if (hz == 120 && fPhys == 0xfcc20000 && fWidth == 1220 && fHeight == 2712 && fRowBytes == 4992 &&
++	    PE_parse_boot_argn("rodingpu", &gpu, sizeof(gpu)) && gpu == 7) {
++		hz = rodin_display_hz();
++		nanoseconds_to_absolutetime(1000000000ULL / hz, &fTimer.period);
++	}
+ 	uint32_t retry = 1000;
+ 	PE_parse_boot_argn("sweetfb_retry_us", &retry, sizeof(retry));
+ 	if (fFlushTicks == 1 && retry && retry <= 1000) {
+ 		nanoseconds_to_absolutetime((uint64_t)retry * 1000, &fRetryTicks);
+ 	}
+-	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
++	if (fTimer.period) {
++		fTimer.target = mach_absolute_time() + fTimer.period;
++		fVsync->wakeAtTime(fTimer.target);
++	} else {
++		fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
++	}
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+@@ -369,6 +490,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	}
+ 	if (fb->fPowerOff) {
+ 		fb->fCadence = {};
++		fb->fArrivals = 0;
++		fb->fTimer.target = 0;
+ 		/* Fade out: halve every channel each vsync, then black, then idle. */
+ 		uint32_t step = fb->fFadeStep;
+ 		if (step <= 6) {
+@@ -415,6 +538,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		}
+ 	}
+ 	const bool on = !fb->fPowerOff;
++	fb->fCadence.swaps += fb->fArrivals;
++	fb->fArrivals = 0;
+ 	const bool pending = fb->fWaiting || fb->fDirty;
+ 	bool flush = on && fb->fDirty && due;
+ 	uint8_t *rec = NULL;
+@@ -433,11 +558,14 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		/* rodin 0350: how long the copy to the panel takes (the CPU unpacks and stretches the frame) */
+ 		static uint32_t copies, longest;
+ 		static uint64_t total;
++		fb->fGrouped = false;
+ 		uint64_t t0 = mach_absolute_time();
+ 		fb->present(rec);
+ 		end = mach_absolute_time();
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 		absolutetime_to_nanoseconds(end - t0, &ns);
++		fb->fCadence.grouped += fb->fGrouped;
++		fb->fCadence.slow += ns > 8333333;
+ 		uint32_t us = (uint32_t)(ns / 1000);
+ 		total += us;
+ 		longest = us > longest ? us : longest;
+@@ -458,6 +586,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		}
+ 		fb->fCadence.sample(end, copied, pending, retried, skipped);
+ 	}
++	if (fb->fTimer.period) {
++		sender->wakeAtTime(fb->fTimer.next(now, mach_absolute_time()));
++		return;
++	}
+ 	/* rodin 0350: the next tick a period after this one began, not after the copy ended */
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - now, &ns);
+ 	uint64_t spent = ns / 1000;
+@@ -536,12 +668,43 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	memcpy(fQueue[fWaiting].marks, marks, sizeof(marks));
+ 	fQueue[fWaiting].at = mach_absolute_time();
+ 	fWaiting++;
++	fArrivals++;
+ 	IOLockUnlock(fLock);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+ 	}
+ }
+ 
++/* 1125:1220 reduces to 225:244. In each block the lookup floor(x*225/244)
++ * advances by one except at 1+floor(i*244/19), where the pixel repeats.
++ * Constant-size copies stay in cached memory, including the last 12 pixels. */
++template<unsigned i>
++static inline __attribute__((always_inline)) void
++rodin_bgra_span(uint8_t *dst, const uint8_t *src)
++{
++	constexpr unsigned first = 1 + i * 244 / 19;
++	constexpr unsigned limit = i == 18 ? 244 : 1 + (i + 1) * 244 / 19;
++	constexpr unsigned from = first - (i + 1);
++	static_assert(limit - first == 12 || limit - first == 13);
++	static_assert(from + limit - first <= 225);
++	__builtin_memcpy(dst + 4 * first, src + 4 * from, 4 * (limit - first));
++	if constexpr (i < 18) {
++		rodin_bgra_span<i + 1>(dst, src);
++	}
++}
++
++static void
++rodin_bgra_row(uint8_t *dst, const uint8_t *src)
++{
++#pragma clang loop unroll(disable)
++	for (unsigned block = 0; block < 5; ++block) {
++		__builtin_memcpy(dst, src, 4);
++		rodin_bgra_span<0>(dst, src);
++		dst += 244 * 4;
++		src += 225 * 4;
++	}
++}
++
+ static bool
+ sweet_b3a8_display_plane(const sweet_surface_plane &plane, size_t bytes,
+     size_t right, size_t bottom, size_t length)
+@@ -607,6 +770,11 @@ AppleCLCD::presentFill(SweetSurface *s, int32_t sx, int32_t sy, int32_t dx, int3
+ 	if (px0 >= px1 || py0 >= py1) {
+ 		return;
+ 	}
++	const bool grouped = fTimer.period && s->pixelFormat == SWEET_FB_FORMAT_BGRA &&
++	    fWidth == 1220 && fLogicalW == 1125 && sx == 0 && dx == 0 && w == 1125 &&
++	    s->width == 1125 && s->bytesPerRow >= 4500 && !s->planeCount && !s->wrapped &&
++	    s->mapCache == kIOMapDefaultCache && OSDynamicCast(IOBufferMemoryDescriptor, s->memory) != NULL;
++	fGrouped |= grouped;
+ 	int32_t built = -1;
+ 	for (uint32_t py = py0; py < py1; py++) {
+ 		int32_t fy = fMapY[py];
+@@ -624,6 +792,8 @@ AppleCLCD::presentFill(SweetSurface *s, int32_t sx, int32_t sy, int32_t dx, int3
+ 					memcpy(&word, colors + (uint64_t)scol * 4, sizeof(word));
+ 					sweet_b3a8_unpack(word, opacities[scol], fRow + (px - px0) * 4, 1);
+ 				}
++			} else if (grouped) {
++				rodin_bgra_row(fRow, (const uint8_t *)(src + s->offset + srow * s->bytesPerRow));
+ 			} else {
+ 				const uint8_t *row = (const uint8_t *)(src + s->offset + srow * s->bytesPerRow);
+ 				for (uint32_t px = px0; px < px1; px++) {

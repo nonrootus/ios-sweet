@@ -33,6 +33,8 @@ patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-surface-import.patch"
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-bo-map.patch"
 # a Metal pass's scratch attachment is cleared without making the batch cover the whole screen
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-scratch-clear.patch"
+# 0366 joins the submitted framebuffer state to the existing GPU timestamps.
+patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-pass-times.patch"
 # the last 8 surfaces made into EGL images are kept (no import and VM_BIND of the same surface each time)
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-surface-cache.patch"
 # Metal: hakios-klimt's AIR frontend and its panfrost backend (userland/rodin/metal/README.md)
@@ -200,7 +202,15 @@ python3 "$mt/mkmetallib.py" "$disk/metal/fetch.metallib" rv=vertex "$disk/metal/
 [ -f "$out/libhakios-air.dylib" ] && cp "$out/libhakios-air.dylib" "$out/metal_compute_test" "$out/metal_render_test" "$disk/"
 [ -f "$out/HakiosMetal.bundle/HakiosMetal" ] && cp -R "$out/HakiosMetal.bundle" "$disk/"
 for f in "$disk/metal_compute_test" "$disk/metal_render_test" "$disk/mtest"; do
-    [ -f "$f" ] && codesign --force --sign - --timestamp=none "$f"
+    if [ -f "$f" ]; then
+        # The CI artifact download resets modes to 0644, including reused test executables.
+        chmod 0755 "$f"
+        codesign --force --sign - --timestamp=none "$f"
+        codesign --verify "$f"
+        test -x "$f"
+        # Downloaded tests must match the signed programs in the image.
+        if [ "$f" != "$disk/mtest" ]; then cp "$f" "$out/"; fi
+    fi
 done
 echo "Metal on the disk: $(cd "$disk" && ls -d libhakios-air.dylib HakiosMetal.bundle metal_compute_test metal_render_test mtest metal/* 2>/dev/null | tr '\n' ' ')"
 fi
@@ -242,4 +252,9 @@ echo "rodin-mesa.hfs: $(stat -f %z "$out/rodin-mesa.hfs") bytes"
 cp "$mesa/docs/license.rst" "$out/Mesa-license.rst"
 cp "$stage/CREDITS.md" "$out/CREDITS-topaz.md"
 printf 'ios-topaz %s\nhakios %s\nMesa %s %s\n' "$topaz" "$hakios" "$mesa_version" "$mesa_sha" > "$out/SOURCES.txt"
-(cd "$out" && shasum -a 256 rodin-mesa.hfs disk/*.dylib > SHA256SUMS)
+(cd "$out" && {
+    shasum -a 256 rodin-mesa.hfs disk/*.dylib
+    for f in HakiosMetal.bundle/HakiosMetal metal_compute_test metal_render_test; do
+        if [ -f "$f" ]; then shasum -a 256 "$f"; fi
+    done
+} > SHA256SUMS)

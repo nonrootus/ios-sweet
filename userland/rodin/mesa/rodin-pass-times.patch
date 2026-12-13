@@ -1,0 +1,105 @@
+--- mesa/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ mesa-rodin/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -4720,5 +4720,9 @@
+    }
+ 
++#if PAN_ARCH >= 10
++   return JOBX(submit_batch)(batch, fb);
++#else
+    return JOBX(submit_batch)(batch);
++#endif
+ }
+ 
+--- mesa/src/gallium/drivers/panfrost/pan_csf.h
++++ mesa-rodin/src/gallium/drivers/panfrost/pan_csf.h
+@@ -130,5 +130,6 @@
+ int GENX(csf_init_batch)(struct panfrost_batch *batch);
+ void GENX(csf_cleanup_batch)(struct panfrost_batch *batch);
+-int GENX(csf_submit_batch)(struct panfrost_batch *batch);
++int GENX(csf_submit_batch)(struct panfrost_batch *batch,
++                           const struct pan_fb_info *fb);
+ 
+ void GENX(csf_prepare_tiler)(struct panfrost_batch *batch,
+--- mesa/src/gallium/drivers/panfrost/pan_csf.c
++++ mesa-rodin/src/gallium/drivers/panfrost/pan_csf.c
+@@ -7,6 +7,8 @@
+ #include "decode.h"
+ 
+ #include "drm-uapi/panthor_drm.h"
++#include "drm-uapi/drm_fourcc.h"
++#include "util/u_drm.h"
+ 
+ #include "genxml/cs_builder.h"
+ 
+@@ -904,6 +906,56 @@
+ }
+ 
++/* RodinMali 0366 reads this optional suffix using the queue array's stride.
++ * Keep the prefix intact for older kernels and leave the init submit alone. */
++struct rodin_pass_submit {
++   struct drm_panthor_queue_submit queue;
++   uint32_t magic, key, area, draws;
++};
++static_assert(sizeof(struct rodin_pass_submit) == 56, "Rodin pass ABI");
++
++static void
++rodin_pass_tag(struct rodin_pass_submit *out, struct panfrost_batch *batch,
++               const struct pan_fb_info *fb)
++{
++   out->magic = 0x524d5001u;
++   out->draws = batch->draw_count;
++   if (!panfrost_has_fragment_job(batch)) {
++      out->key = 1;
++      return;
++   }
++
++   /* Size, CSF fragment bounding box (not covered pixels), first two RTs.
++    * Shared handles and scanout-sized images are separate observations. */
++   uint64_t size = (uint64_t)fb->width * fb->height;
++   out->key = fb->width == 1125 && fb->height == 2436 ? 5 :
++              size >= 2000000 ? 4 : size >= 262144 ? 3 : 2;
++   if (batch->minx < batch->maxx && batch->miny < batch->maxy &&
++       batch->maxx <= fb->width && batch->maxy <= fb->height) {
++      out->area = (batch->maxx - batch->minx) * (batch->maxy - batch->miny);
++      out->key |= (out->area == size ? 3u : out->area * 4ull >= size ? 2u : 1u) << 4;
++   }
++   for (unsigned i = 0; i < MIN2(fb->rt_count, 2u); i++) {
++      if (!fb->rts[i].view || !batch->key.cbufs[i].texture)
++         continue;
++      struct panfrost_resource *r = pan_resource(batch->key.cbufs[i].texture);
++      uint64_t mod = r->image.props.modifier;
++      unsigned flags = mod == DRM_FORMAT_MOD_LINEAR ? 1 :
++                       mod == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED ? 2 :
++                       drm_is_afbc(mod) ? 3 : 4;
++      flags |= (r->bo && (r->bo->flags & PAN_BO_SHARED)) ? 8 : 0;
++      flags |= fb->rts[i].preload ? 16 : 0;
++      flags |= fb->rts[i].clear ? 32 : 0;
++      flags |= fb->rts[i].discard ? 64 : 0;
++      flags |= (batch->draws & (PIPE_CLEAR_COLOR0 << i)) ? 128 : 0;
++      out->key |= flags << (6 + 8 * i);
++   }
++   out->key |= fb->rt_count > 2 ? 1u << 22 : 0;
++   out->key |= fb->nr_samples > 1 ? 1u << 23 : 0;
++   out->key |= (fb->zs.view.zs || fb->zs.view.s) ? 1u << 24 : 0;
++}
++
+ int
+-GENX(csf_submit_batch)(struct panfrost_batch *batch)
++GENX(csf_submit_batch)(struct panfrost_batch *batch,
++                       const struct pan_fb_info *fb)
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_CSF);
+@@ -943,8 +995,10 @@
+-   struct drm_panthor_queue_submit qsubmit;
++   struct rodin_pass_submit tagged = {0};
+    struct drm_panthor_group_submit gsubmit;
+ 
+    csf_prepare_qsubmit(
+-      ctx, &qsubmit, 0, cs_start, cs_size, util_dynarray_begin(&syncops),
++      ctx, &tagged.queue, 0, cs_start, cs_size, util_dynarray_begin(&syncops),
+       util_dynarray_num_elements(&syncops, struct drm_panthor_sync_op));
+-   csf_prepare_gsubmit(ctx, &gsubmit, &qsubmit, 1);
++   rodin_pass_tag(&tagged, batch, fb);
++   csf_prepare_gsubmit(ctx, &gsubmit, &tagged.queue, 1);
++   gsubmit.queue_submits.stride = sizeof(tagged);
+    ret = csf_submit_gsubmit(ctx, &gsubmit);

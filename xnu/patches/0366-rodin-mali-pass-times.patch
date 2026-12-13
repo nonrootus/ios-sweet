@@ -1,0 +1,112 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index e35e6c3..b152bf0 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -142,6 +142,10 @@ struct group_create { obj_array queues; uint8_t max_compute_cores, max_fragment_
+ struct group_destroy { uint32_t group_handle, pad; };
+ struct queue_submit { uint32_t queue_index, stream_size; uint64_t stream_addr; uint32_t latest_flush,
+ 	                      pad; obj_array syncs; };
++/* Optional Rodin Mesa suffix. The normal 40-byte queue entry is unchanged. */
++struct RMPass { uint32_t magic, key, area, draws; };
++struct RMTaggedSubmit { queue_submit queue; RMPass pass; };
++static_assert(sizeof(RMTaggedSubmit) == 56);
+ struct group_submit { uint32_t group_handle, pad; obj_array queue_submits; };
+ struct group_get_state { uint32_t group_handle, state, fatal_queues, pad; };
+ struct tiler_heap_create { uint32_t vm_id, initial_chunk_count, chunk_size, max_chunks, target_in_flight,
+@@ -204,6 +208,7 @@ struct RMJob {
+ 	uint32_t nsig;
+ 	struct { uint32_t handle; uint64_t value; } sig[kMaxSignals];
+ 	uint64_t given;                 /* 0362: the GPU's timestamp when it was submitted (rodingpustats=1) */
++	RMPass pass;
+ };
+ 
+ struct RMQueue {
+@@ -1609,10 +1614,44 @@ queue_signals(const RMQueue *q, uint32_t handle, uint64_t point)
+ 
+ static void stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done);
+ 
++/* 0366: the first eight signatures in each size class, plus overflow and untagged jobs.
++ * Only statistics use the caller's labels. No allocation or logging on the completion path. */
++struct RMPassTimes {
++	uint64_t run, pixels, draws;
++	uint32_t key, count, slow, longest;
++};
++static constexpr uint32_t kPassSlots = 8, kPassBuckets = 2 * (kPassSlots + 1) + 1;
++
++static void
++pass_time(RMPassTimes *bins, const RMPass &p, uint64_t run)
++{
++	const bool tagged = p.magic == 0x524d5001u && (p.key & 15) && p.key < (1u << 25) &&
++	    p.area <= 16384u * 16384u && p.draws <= 0xffffu;
++	RMPassTimes *b = &bins[0];
++	if (tagged) {
++		const uint32_t first = (p.key & 15) >= 4 ? 1 : 2 + kPassSlots;
++		uint32_t i = first;
++		while (i < first + kPassSlots && bins[i].count && bins[i].key != p.key) {
++			i++;
++		}
++		b = &bins[i];
++		b->key = i == first + kPassSlots ? 0xffffffffu : p.key;
++		b->pixels += p.area;
++		b->draws += p.draws;
++	}
++	b->count++;
++	b->run += run;
++	b->slow += run >= 26000;
++	if (run > b->longest) {
++		b->longest = (uint32_t)run;  /* job_timed caps valid intervals at five seconds */
++	}
++}
++
+ /* 0362: what the jobs' timestamps add up to since the last report (under dev_lock); ticks of the 13 MHz system counter */
+ static struct {
+ 	uint64_t jobs, run, before, after, late, idle, longest, odd;
+ 	uint64_t of[6];                 /* jobs whose program ran under 0.25, 0.5, 1, 2, 4 ms, longer */
++	RMPassTimes passes[kPassBuckets];
+ } job_times;
+ 
+ static inline uint64_t
+@@ -1645,6 +1684,7 @@ job_timed(RMGroup *g, RMQueue *q, const RMJob *j)
+ 	job_times.jobs++;
+ 	job_times.before += t[1] - t[0];
+ 	job_times.run += run;
++	pass_time(job_times.passes, j->pass, run);
+ 	job_times.after += t[3] - t[2];
+ 	if (q->last_end) {
+ 		const uint64_t ready = j->given > q->last_end ? (j->given < t[0] ? j->given : t[0]) : q->last_end;
+@@ -1735,8 +1775,10 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 	bind_render_thread();
+ 	rodin_prof_report();
+ 	for (uint32_t i = 0; i < r->queue_submits.count; i++) {
+-		queue_submit qs;
+-		if (copyin((user_addr_t)(r->queue_submits.array + (uint64_t)i * r->queue_submits.stride), &qs, sizeof(qs))) {
++		RMTaggedSubmit entry = {};
++		const queue_submit &qs = entry.queue;
++		const size_t bytes = call_stats && r->queue_submits.stride == sizeof(entry) ? sizeof(entry) : sizeof(qs);
++		if (copyin((user_addr_t)(r->queue_submits.array + (uint64_t)i * r->queue_submits.stride), &entry, bytes)) {
+ 			return kIOReturnVMError;
+ 		}
+ 		sync_op ops[kMaxSignals * 2];
+@@ -1830,6 +1872,7 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		j->seqno = ++q->submitted;
+ 		j->stream = qs.stream_addr;
+ 		j->stream_size = qs.stream_size;
++		j->pass = entry.pass;
+ 		j->nsig = 0;
+ 		j->given = call_stats ? gpu_clock() : 0;
+ 		const uint64_t times_va = call_stats && qs.queue_index == 0 ?
+@@ -2524,7 +2567,14 @@ call_report(uint64_t now)
+ 		    "%llu us, odd %llu; DRAM %u Mbps (0x%08x)\n", jt.jobs, jt.run / 13, jt.of[0], jt.of[1], jt.of[2], jt.of[3],
+ 		    jt.of[4], jt.of[5], jt.longest / 13, jt.before / 13, jt.after / 13, jt.late / 13, jt.idle / 13, jt.odd, rate,
+ 		    raw);
++		for (uint32_t i = 0; i < kPassBuckets; i++) {
++			const auto &p = jt.passes[i];
++			if (p.count) {
++				IOLog("RODIN MALI GPU: pass %u/%08x jobs %u ticks %llu slow %u max %u draws %llu bbox %llu\n",
++				    i, p.key, p.count, p.run, p.slow, p.longest, p.draws, p.pixels);
++			}
++		}
+ 	}
+ }
+ 
+ IOReturn

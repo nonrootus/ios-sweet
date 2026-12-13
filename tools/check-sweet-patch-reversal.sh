@@ -401,8 +401,13 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp 
 git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0361-rodin-mali-csg-priority.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'CSG priority %u' > /dev/null
 # 0362 (rodin): the GPU's timestamps around each job, the DRAM's data rate, no default lock on the user client.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0362-rodin-mali-job-times.patch"
+# 0363 changed these files of 0362.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0362-rodin-mali-job-times.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'nothing to do %llu us, odd' > /dev/null
 # 0363 (rodin): the display shows a frame only when the GPU work submitted before its swap is done.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0363-rodin-display-waits-for-gpu.patch"
+# 0364 changed 0363's SweetFramebuffer.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/SweetFramebuffer.cpp "$GITHUB_WORKSPACE/xnu/patches/0363-rodin-display-waits-for-gpu.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'frame not drawn yet %u, swaps held %u' > /dev/null
+# 0364 (rodin): one bounded recheck when no queued frame is ready and five-second display statistics.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0364-rodin-display-recheck.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: cadence %llu ms, copies %u' > /dev/null

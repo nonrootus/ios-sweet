@@ -1,5 +1,16 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Rodin branch, display test 0364
+
+The owner reported rare judder at GPU queue depth 3 and no visible speed gain over depth 2.
+Use depth 2 for the next test. Patch 0364 (local XNU tree f89f4ac) rechecks an unfinished
+frame once at 1 ms into a 60 Hz tick. Five-second reports count completed present calls,
+empty ticks, runs with frames still pending and long gaps. Idle UI time also contributes
+to gaps. The ARM64 syntax check and 12 simulated cases passed. The 65 rodin patches
+reproduce the local tree. The only local reverse-check failure is the pre-existing 0196.
+The earlier 0363 run 49013814679 built the kernel but failed verification of 0362.
+Updated the checks for overlapping changes in 0362 and 0363. Hardware test pending.
+
 
 ## A618 offline CP startup inputs
 

@@ -1,0 +1,221 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 6189f1d..abeae1f 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -107,6 +107,50 @@ extern "C" void rodin_mali_marks(uint64_t marks[64]);
+ extern "C" bool rodin_mali_passed(const uint64_t marks[64]);
+ extern "C" void rodin_mali_look(void);
+ 
++/* rodin 0364: time completed present() calls, including gaps when the UI is idle.
++ * Only the vsync work loop writes this. The physical scanout is not timestamped. */
++struct RodinCadence {
++	uint64_t start, lastCopy;
++	uint32_t copies, empty, missed, streak, longest, rescued, superseded;
++	uint32_t gaps25, gaps42, gaps100;
++
++	void sample(uint64_t end, bool copied, bool pending, bool retried, uint32_t skipped)
++	{
++		uint64_t ns = 0;
++		if (copied) {
++			if (lastCopy) {
++				absolutetime_to_nanoseconds(end - lastCopy, &ns);
++				gaps25 += ns > 25000000ULL;
++				gaps42 += ns > 42000000ULL;
++				gaps100 += ns > 100000000ULL;
++			}
++			lastCopy = end;
++			copies++;
++			rescued += retried;
++			superseded += skipped;
++		} else if (pending) {
++			missed++;
++		} else {
++			empty++;
++		}
++		streak = !copied && pending ? streak + 1 : 0;
++		if (streak > longest) {
++			longest = streak;
++		}
++		absolutetime_to_nanoseconds(end - start, &ns);
++		if (ns >= 5000000000ULL) {
++			if (copies || missed) {
++				IOLog("SWEET FB: cadence %llu ms, copies %u, empty %u, pending %u (run %u), rescued %u, "
++				    "superseded %u, gaps over 25/42/100 ms %u/%u/%u\n", ns / 1000000, copies, empty,
++				    missed, longest, rescued, superseded, gaps25, gaps42, gaps100);
++			}
++			start = end;
++			copies = empty = missed = longest = rescued = superseded = 0;
++			gaps25 = gaps42 = gaps100 = 0;
++		}
++	}
++};
++
+ class AppleCLCD : public IOMobileFramebuffer {
+ 	OSDeclareDefaultStructors(AppleCLCD);
+ 
+@@ -139,6 +183,9 @@ public:
+ 	struct { uint8_t rec[SWEET_FB_SWAP_REC_SIZE]; uint64_t marks[64]; uint64_t at; } fQueue[2];
+ 	uint32_t      fWaiting;
+ 	uint32_t      fHeld, fLost, fNotReady;
++	uint64_t      fRetryTicks = 0;
++	RodinCadence  fCadence = {};
++	uint32_t readyLocked(uint64_t now) const;
+ 	void takeLocked(uint32_t k);
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+@@ -249,6 +296,11 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	uint32_t retry = 1000;
++	PE_parse_boot_argn("sweetfb_retry_us", &retry, sizeof(retry));
++	if (fFlushTicks == 1 && retry && retry <= 1000) {
++		nanoseconds_to_absolutetime((uint64_t)retry * 1000, &fRetryTicks);
++	}
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+@@ -269,6 +321,26 @@ AppleCLCD::start(IOService *provider)
+ 	return true;
+ }
+ 
++/* Newest eligible swap, one based. Preserve 0363's one-second fallback. */
++uint32_t
++AppleCLCD::readyLocked(uint64_t now) const
++{
++	for (uint32_t k = fWaiting; k > 0; k--) {
++		const auto &frame = fQueue[k - 1];
++		if (rodin_mali_passed(frame.marks)) {
++			return k;
++		}
++		if (now > frame.at) {
++			uint64_t age = 0;
++			absolutetime_to_nanoseconds(now - frame.at, &age);
++			if (age > 1000000000ULL) {
++				return k;
++			}
++		}
++	}
++	return 0;
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -281,10 +353,12 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		0, 0,
+ 	};
+ 
++	IOLockLock(fb->fLock);
+ 	if (fb->fWaiting) {
++		IOLockUnlock(fb->fLock);
+ 		rodin_mali_look();          /* rodin 0363: what is done by now */
++		IOLockLock(fb->fLock);
+ 	}
+-	IOLockLock(fb->fLock);
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+@@ -294,6 +368,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		fb->takeLocked(fb->fWaiting - 1);       /* shown when the display is on again */
+ 	}
+ 	if (fb->fPowerOff) {
++		fb->fCadence = {};
+ 		/* Fade out: halve every channel each vsync, then black, then idle. */
+ 		uint32_t step = fb->fFadeStep;
+ 		if (step <= 6) {
+@@ -311,24 +386,37 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
+-	if (fb->fWaiting && (count % fb->fFlushTicks) == 0) {
+-		/* rodin 0363: the newest frame the GPU is done with; one that takes over a second is not waited for */
+-		uint32_t k = fb->fWaiting;
+-		while (k > 0) {
+-			uint64_t old = 0;
+-			absolutetime_to_nanoseconds(now - fb->fQueue[k - 1].at, &old);
+-			if (rodin_mali_passed(fb->fQueue[k - 1].marks) || (now > fb->fQueue[k - 1].at && old > 1000000000ULL)) {
+-				break;
++	const bool due = (count % fb->fFlushTicks) == 0;
++	bool retried = false;
++	uint32_t skipped = 0;
++	if (due && fb->fWaiting) {
++		uint32_t k = fb->readyLocked(now);
++		if (!k) {
++			fb->fNotReady++;
++			/* 0364: a just-late frame otherwise waits a whole tick. Give it one more look
++			 * at 1 ms from tick start. Drop the lock and reselect since the queue can change. */
++			const uint64_t deadline = now + fb->fRetryTicks;
++			if (!fb->fDirty && fb->fRetryTicks && mach_absolute_time() < deadline) {
++				IOLockUnlock(fb->fLock);
++				clock_delay_until(deadline);
++				rodin_mali_look();
++				IOLockLock(fb->fLock);
++				const uint64_t recheck = mach_absolute_time();
++				/* Leave time for the copy (up to 11 ms observed) if the timer woke late. */
++				if (!fb->fPowerOff && recheck - now <= 4 * fb->fRetryTicks) {
++					k = fb->readyLocked(recheck);
++					retried = k != 0;
++				}
+ 			}
+-			k--;
+ 		}
+-		if (k > 0) {
+-			fb->takeLocked(k - 1);
+-		} else {
+-			fb->fNotReady++;
++		if (k) {
++			skipped = k - 1;
++			fb->takeLocked(skipped);
+ 		}
+ 	}
+-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
++	const bool on = !fb->fPowerOff;
++	const bool pending = fb->fWaiting || fb->fDirty;
++	bool flush = on && fb->fDirty && due;
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+@@ -339,26 +427,37 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	}
+ 	IOLockUnlock(fb->fLock);
+ 	uint64_t ns = 0;
+-	if (rec != NULL) {
++	const bool copied = rec != NULL;
++	uint64_t end = now;
++	if (copied) {
+ 		/* rodin 0350: how long the copy to the panel takes (the CPU unpacks and stretches the frame) */
+ 		static uint32_t copies, longest;
+ 		static uint64_t total;
+ 		uint64_t t0 = mach_absolute_time();
+ 		fb->present(rec);
++		end = mach_absolute_time();
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+-		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		absolutetime_to_nanoseconds(end - t0, &ns);
+ 		uint32_t us = (uint32_t)(ns / 1000);
+ 		total += us;
+ 		longest = us > longest ? us : longest;
+ 		if (++copies == 300) {
+-			IOLog("SWEET FB: 300 frames copied to the panel, %llu us each, the longest %u us; refreshes that found the next "
+-			    "frame not drawn yet %u, swaps held %u, given up %u\n", total / 300, longest, fb->fNotReady, fb->fHeld,
+-			    fb->fLost);
++			IOLockLock(fb->fLock);
++			const uint32_t notReady = fb->fNotReady, held = fb->fHeld, lost = fb->fLost;
+ 			fb->fNotReady = fb->fHeld = fb->fLost = 0;
++			IOLockUnlock(fb->fLock);
++			IOLog("SWEET FB: 300 frames copied to the panel, %llu us each, the longest %u us; refreshes that found the next "
++			    "frame not drawn yet %u, swaps held %u, given up %u\n", total / 300, longest, notReady, held, lost);
+ 			copies = longest = 0;
+ 			total = 0;
+ 		}
+ 	}
++	if (on && fb->fFlushTicks == 1) {
++		if (!fb->fCadence.start) {
++			fb->fCadence.start = now;
++		}
++		fb->fCadence.sample(end, copied, pending, retried, skipped);
++	}
+ 	/* rodin 0350: the next tick a period after this one began, not after the copy ended */
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - now, &ns);
+ 	uint64_t spent = ns / 1000;

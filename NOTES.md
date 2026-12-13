@@ -11,7 +11,10 @@ reproduce the local tree. The only local reverse-check failure is the pre-existi
 The earlier 0363 run 49013814679 built the kernel but failed verification of 0362.
 Updated the checks for overlapping changes in 0362 and 0363. Run 49090391494 on ec79566
 passed including verification. The local xnu128 image passed the host loader checks
-with depth 2 and the same Mesa 126 as d2. Hardware test pending owner approval.
+with depth 2 and the same Mesa 126 as d2. The approved boot reached SpringBoard with
+Metal. The owner saw about the same smoothness as d2. The six fastest five-second
+reports had 1,400 presents, 33 on recheck, 305 empty ticks and 23 pending ticks.
+The timer averaged 57.52 callbacks/s in those reports. There are no scanout timestamps.
 
 
 ## A618 offline CP startup inputs

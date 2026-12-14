@@ -452,3 +452,6 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0374-rodin
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN DRAM: ceiling %08x; starting DVFSRC' > /dev/null
 # 0375 (rodin): frames shown in their order, one a refresh.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0375-rodin-frames-in-order.patch"
+# 0376 (rodin): the GPU's clock follows its load; the heat takes no more than needed.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0376-rodin-gpu-clock-by-load.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'the heat allows row %u, the load asks for %u' > /dev/null

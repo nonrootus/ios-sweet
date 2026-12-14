@@ -1,0 +1,87 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 8758556..0453e13 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -3219,11 +3219,17 @@ rodin_gpu_shared_dump(const char *tag)
+  * at 72 C and below; the last row at 82 C or with the battery above 43 C, until 65 C and 39 C. (Before, 75 C meant the last
+  * row at once: xnu135 went from 100 to 55 frames a second for the rest of the run.) Nothing much to draw for 1.5 s:
+  * 520 MHz, and back within a frame or two.
++ * 0376: xnu138 drew 115 frames a second at 572 MHz as well as at 832 (75 % busy against 67: most of its time is the
++ * memory's), and the heat rule took it from 832 to 416 in 4 s at 75 C, where less would have done. So: the clock by load, a
++ * row slower each half second under 70 % busy, three faster over 78 %, all at once when 0.1 s is over 92 % full; and the
++ * heat takes a row at a time, two from 78 C, and only while it does not fall.
+  */
+ struct rodin_gpu_gov {
+ 	uint32_t goal, last, calm;      /* rows: the fastest allowed, the slowest, the one for a still screen */
+ 	uint32_t cap;                   /* the fastest the heat allows now */
+ 	uint32_t quiet;                 /* half seconds with little to draw */
++	uint32_t row;                   /* what the load asks for */
++	int temp;                       /* half a second ago */
+ 	bool hot, idle;
+ };
+ 
+@@ -3239,10 +3245,13 @@ rodin_gpu_gov_heat(struct rodin_gpu_gov *g, int temp, uint32_t dk)
+ 	if (g->hot) {
+ 		g->cap = g->last;
+ 	} else if (temp >= 75) {
+-		g->cap = MIN(g->cap + 2, g->last);
+-	} else if (temp <= 72 && g->cap > g->goal) {
++		if (temp >= g->temp) {
++			g->cap = MIN(g->cap + (temp >= 78 ? 2 : 1), g->last);
++		}
++	} else if (temp <= 73 && g->cap > g->goal) {
+ 		g->cap--;
+ 	}
++	g->temp = temp;
+ }
+ 
+ /* busy: per cent of the last stretch the GPU worked, -1 not known; whole: the stretch was a half second */
+@@ -3256,7 +3265,18 @@ rodin_gpu_gov_row(struct rodin_gpu_gov *g, int busy, bool whole)
+ 		g->quiet = busy < 12 ? g->quiet + 1 : 0;
+ 		g->idle = g->idle || g->quiet >= 3;
+ 	}
+-	return g->idle ? MAX(g->cap, g->calm) : g->cap;
++	if (g->idle) {
++		g->row = g->goal;               /* at full speed when it wakes */
++		return MAX(g->cap, g->calm);
++	}
++	if (busy < 0 || busy > 92) {
++		g->row = g->goal;
++	} else if (whole && busy > 78) {
++		g->row = g->row > g->goal + 3 ? g->row - 3 : g->goal;
++	} else if (whole && busy < 70) {
++		g->row = MIN(g->row + 1, MAX(g->goal, 30));
++	}
++	return MAX(g->cap, g->row);
+ }
+ 
+ extern uint64_t rodin_mali_worked(void);
+@@ -3367,7 +3387,8 @@ rodin_gpu_opp_run(void)
+ 	}
+ 	rodin_gpu_opp_show("raised");
+ 	rodin_gpu_ipi_quiet = true;
+-	struct rodin_gpu_gov g = { .goal = goal, .last = last, .calm = MIN(MAX(goal, 30), last), .cap = goal };
++	struct rodin_gpu_gov g = { .goal = goal, .last = last, .calm = MIN(MAX(goal, 30), last), .cap = goal,
++		.row = goal };
+ 	bool was_ok = true;
+ 	uint32_t row = goal, told = 0, ms = 0, n = 0, changes = 0, idles = 0;
+ 	uint64_t worked = rodin_mali_worked(), at = mach_absolute_time(), worked5 = worked, at5 = at;
+@@ -3402,12 +3423,14 @@ rodin_gpu_opp_run(void)
+ 		bool ok = rodin_gpu_opp_commit(want);
+ 		if (ok != was_ok || (half && ++n % 60 == 0)) {
+ 			rodin_gpu_opp_show(ok ? (g.hot ? "hot" : "guard") : "not as asked");
+-			printf("RODIN GPU: clock: %u changes so far, %u rests, the heat allows row %u\n", changes, idles, g.cap);
++			printf("RODIN GPU: clock: %u changes so far, %u rests, the heat allows row %u, the load asks for %u\n", changes,
++			    idles, g.cap, g.row);
+ 		}
+ 		was_ok = ok;
+-		if (want != row && g.cap != g.goal && !g.idle && told++ < 60) {
+-			printf("RODIN GPU: GPU %d C, battery %u.%u K: row %u, %u MHz\n", (int)rodin_gpu_word(12),
+-			    rodin_batt_dk / 10, rodin_batt_dk % 10, want, rodin_gpu_word(rodin_gpu_table + 6 * want) / 1000);
++		if (half && !g.idle && busy > 25 && told++ % 4 == 0 && told < 800) {
++			printf("RODIN GPU: %u MHz, %d %% busy, %d C, battery %u.%u K, the heat allows row %u\n",
++			    rodin_gpu_word(rodin_gpu_table + 6 * want) / 1000, busy, (int)rodin_gpu_word(12),
++			    rodin_batt_dk / 10, rodin_batt_dk % 10, g.cap);
+ 		}
+ 		row = want;
+ 	}

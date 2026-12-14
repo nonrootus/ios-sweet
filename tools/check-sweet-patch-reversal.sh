@@ -413,7 +413,8 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/SweetFramebuffer.cpp "$GITHUB_WORKSPACE/xnu/patches/0364-rodin-display-recheck.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: cadence %llu ms, copies %u' > /dev/null
 # 0365 (rodin): read the overlay cadence before scheduling 120 Hz, group BGRA copies and measure swaps.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0365-rodin-overlay-cadence-bgra.patch"
+# 0370 changed 0365's SweetFramebuffer.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/SweetFramebuffer.cpp "$GITHUB_WORKSPACE/xnu/patches/0365-rodin-overlay-cadence-bgra.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: OVL0 highest row %u' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'input %u swaps, grouped %u' > /dev/null
 # 0366 groups completed jobs by their Panfrost framebuffer state.
@@ -429,3 +430,6 @@ git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c "$GITHUB_
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '%u frames/s, bridged %u, merged %u' > /dev/null
 # 0369 (rodin): a weak contact on a long side is the hand that holds the phone.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0369-rodin-touch-holding-hand.patch"
+# 0370 (rodin): the copy to the panel in step with the overlay's scan-out.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0370-rodin-scanout-step.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: scan-out: %u copies started at rows' > /dev/null

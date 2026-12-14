@@ -1,0 +1,138 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 143c88f..aaf7e1a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -160,8 +160,59 @@ struct RodinScan {
+ 	}
+ };
+ 
++/* 0370: the copy to the panel in step with the scan-out. There is one panel buffer, the overlay reads it from the top
++ * down in 8.07 of each 8.33 ms, and a copy (2.2-7 ms) that crosses its row shows half of each of two frames: the owner
++ * saw tearing (xnu134). The overlay's current row is readable (OVL0 ADDCON_DBG, as the probe above reads it), so a
++ * copy starts at row 2000: the scan is ahead of it to the end of this refresh, and it is ahead of the next scan.
++ * Nothing is written to the display's registers. */
++struct RodinBeam {
++	static constexpr uint32_t kTotal = 2712 + 16 + 4 + 68;  /* rows with the vertical blanking (120 Hz mode) */
++	static constexpr uint32_t kStart = 2000, kFirst = 1400; /* where a copy starts; the earliest row where it may */
++	const volatile uint32_t *regs = NULL;
++	uint32_t copies = 0, low = ~0u, high = 0, waited = 0, unsafe = 0, streak = 0;
++	uint64_t reported = 0;
++
++	uint32_t row() const
++	{
++		return (regs[0x244 / 4] >> 16) & 0x1fff;
++	}
++
++	/* May a copy start now? If the next refresh has begun it waits for that one's lower half, which shows it just as
++	 * soon. A row that never gets there does not stop the picture: the third time in a row it goes ahead. */
++	bool clear()
++	{
++		const uint32_t r = row();
++		if (r < kFirst) {
++			if (++streak < 3) {
++				waited++;
++				return false;
++			}
++			unsafe++;
++		}
++		streak = 0;
++		copies++;
++		low = r < low ? r : low;
++		high = r > high ? r : high;
++		return true;
++	}
++
++	/* the time of the next row kStart, 0 if the row makes no sense */
++	uint64_t next(uint64_t now, uint64_t period) const
++	{
++		const uint32_t r = row();
++		if (r >= kTotal) {
++			return 0;
++		}
++		uint32_t rows = (kStart + kTotal - r) % kTotal;
++		if (rows < 100) {               /* this one's tick was just now */
++			rows += kTotal;
++		}
++		return now + period * rows / kTotal;
++	}
++};
++
+ static uint32_t
+-rodin_display_hz()
++rodin_display_hz(const volatile uint32_t **overlay)
+ {
+ 	RodinScan scan;
+ 	IOMemoryDescriptor *ovl = IOMemoryDescriptor::withPhysicalAddress(0x14402000, 0x1000, kIODirectionIn);
+@@ -184,9 +235,14 @@ rodin_display_hz()
+ 			}
+ 		}
+ 	}
+-	OSSafeReleaseNULL(map);
+-	OSSafeReleaseNULL(ovl);
+ 	uint32_t hz = scan.at120() ? 120 : 60;
++	if (hz == 120) {
++		/* 0370: the mapping stays, for good: the display driver is never unloaded */
++		*overlay = (const volatile uint32_t *)map->getVirtualAddress();
++	} else {
++		OSSafeReleaseNULL(map);
++	}
++	OSSafeReleaseNULL(ovl);
+ 	IOLog("SWEET FB: OVL0 highest row %u, wraps %u, mean period %u us, fast %u, timer %u Hz\n",
+ 	    scan.high, scan.wraps, scan.periodUS(), scan.fast, hz);
+ 	return hz;
+@@ -295,6 +351,7 @@ public:
+ 	uint64_t      fRetryTicks = 0;
+ 	RodinCadence  fCadence = {};
+ 	RodinTimer    fTimer = {};
++	RodinBeam     fBeam = {};
+ 	uint32_t      fArrivals = 0;    /* under fLock, drained once per tick */
+ 	bool          fGrouped = false;
+ 	uint32_t readyLocked(uint64_t now) const;
+@@ -454,7 +511,7 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t gpu = 0;
+ 	if (hz == 120 && fPhys == 0xfcc20000 && fWidth == 1220 && fHeight == 2712 && fRowBytes == 4992 &&
+ 	    PE_parse_boot_argn("rodingpu", &gpu, sizeof(gpu)) && gpu == 7) {
+-		hz = rodin_display_hz();
++		hz = rodin_display_hz(&fBeam.regs);
+ 		nanoseconds_to_absolutetime(1000000000ULL / hz, &fTimer.period);
+ 	}
+ 	uint32_t retry = 1000;
+@@ -589,7 +646,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	fb->fCadence.swaps += fb->fArrivals;
+ 	fb->fArrivals = 0;
+ 	const bool pending = fb->fWaiting || fb->fDirty;
+-	bool flush = on && fb->fDirty && due;
++	/* 0370: the frame stays pending (or gives way to a newer one) if the scan-out has begun the next refresh */
++	bool flush = on && fb->fDirty && due && (!fb->fBeam.regs || fb->fBeam.clear());
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+@@ -635,7 +693,27 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		fb->fCadence.sample(end, copied, pending, retried, skipped);
+ 	}
+ 	if (fb->fTimer.period) {
+-		sender->wakeAtTime(fb->fTimer.next(now, mach_absolute_time()));
++		const uint64_t done = mach_absolute_time();
++		uint64_t at = 0;
++		if (fb->fBeam.regs) {
++			RodinBeam &beam = fb->fBeam;
++			at = beam.next(done, fb->fTimer.period);
++			if (done - beam.reported > 600 * fb->fTimer.period) {
++				if (beam.copies) {
++					IOLog("SWEET FB: scan-out: %u copies started at rows %u to %u, %u put off to the next refresh, "
++					    "%u across the scan\n", beam.copies, beam.low, beam.high, beam.waited, beam.unsafe);
++				}
++				beam.copies = beam.high = beam.waited = beam.unsafe = 0;
++				beam.low = ~0u;
++				beam.reported = done;
++			}
++		}
++		if (at) {
++			fb->fTimer.target = at;
++		} else {
++			at = fb->fTimer.next(now, done);
++		}
++		sender->wakeAtTime(at);
+ 		return;
+ 	}
+ 	/* rodin 0350: the next tick a period after this one began, not after the copy ended */

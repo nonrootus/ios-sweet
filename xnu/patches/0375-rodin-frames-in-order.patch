@@ -1,0 +1,19 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index aaf7e1a..26e8117 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -551,6 +551,14 @@ AppleCLCD::start(IOService *provider)
+ uint32_t
+ AppleCLCD::readyLocked(uint64_t now) const
+ {
++	/* 0375: at 120 Hz the older of two finished frames first. CoreAnimation's own 120 Hz clock and the panel's are not in
++	 * step: two frames fell into one refresh, the older was thrown away, and the next refresh had nothing new (xnu137: 4
++	 * of 117 frames a second). In order each gets its refresh, up to one later. After a stall (25 ms: three refreshes)
++	 * the newest again, so that the picture does not stay behind. */
++	if (fTimer.period && fWaiting == 2 && now >= fQueue[0].at && now - fQueue[0].at < 3 * fTimer.period &&
++	    rodin_mali_passed(fQueue[0].marks)) {
++		return 1;
++	}
+ 	for (uint32_t k = fWaiting; k > 0; k--) {
+ 		const auto &frame = fQueue[k - 1];
+ 		if (rodin_mali_passed(frame.marks)) {

@@ -450,3 +450,5 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0374 (rodin): a ceiling for the DRAM's gear, lower on a still screen.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0374-rodin-dram-ceiling.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN DRAM: ceiling %08x; starting DVFSRC' > /dev/null
+# 0375 (rodin): frames shown in their order, one a refresh.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0375-rodin-frames-in-order.patch"

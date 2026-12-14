@@ -1,0 +1,85 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 4fb496a..8758556 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -3260,6 +3260,25 @@ rodin_gpu_gov_row(struct rodin_gpu_gov *g, int busy, bool whole)
+ }
+ 
+ extern uint64_t rodin_mali_worked(void);
++
++/*
++ * 0374: the DRAM's fastest gear allowed, as the vendor's dvfsrc_set_ceiling_ddr_opp (DVFSRC +0x6a8: gear + 1 in bits 7:4,
++ * bit 16 on). xnu137 asked for gear 4 (4218 Mbps) and DVFSRC ran at 8 (8533) all the time, with Vcore gear 4 (825 mV) named
++ * beside it while the PMIC gave 712.5 mV: too little by the firmware's own table. Gears up to 6 (6378) go with Vcore gear 3
++ * (725 mV) in the vendor's table of the chip before this one (mt6897), so 6 is the ceiling. On a still screen 3 (3094, LK's).
++ */
++#define DRAM_GEAR_MAX           6u
++#define DRAM_GEAR_REST          3u
++static vm_offset_t rodin_dvfsrc;                /* 0: DVFSRC does not run */
++
++static void
++rodin_dram_ceiling(uint32_t gear)
++{
++	if (rodin_dvfsrc) {
++		const uint32_t v = rd32(rodin_dvfsrc, 0x6a8);
++		wr32(rodin_dvfsrc, 0x6a8, (v & ~(0xfu << 4)) | (gear + 1) << 4 | 1u << 16);
++	}
++}
+ static uint32_t rodin_gpu_table;        /* word index of row 0, 0: not found */
+ 
+ static uint32_t
+@@ -3372,6 +3391,9 @@ rodin_gpu_opp_run(void)
+ 		const bool was_idle = g.idle;
+ 		const uint32_t want = rodin_gpu_gov_row(&g, busy, half);
+ 		idles += g.idle && !was_idle;
++		if (g.idle != was_idle) {
++			rodin_dram_ceiling(g.idle ? DRAM_GEAR_REST : DRAM_GEAR_MAX);
++		}
+ 		if (want == row && !half) {
+ 			continue;
+ 		}
+@@ -4514,19 +4536,43 @@ rodin_dram_thread(void *arg, wait_result_t result)
+ 	}
+ 	rodin_wait_ms(100);
+ 	(void)rodin_dram_show(dv, "requested");
++	rodin_dvfsrc = dv;
++	rodin_dram_ceiling(DRAM_GEAR_MAX);      /* before it runs, and again after: the start may clear it */
+ 	if (!(rd32(dv, 0x0) & 1)) {
+-		printf("RODIN DRAM: starting DVFSRC in 2.5 s\n");
++		printf("RODIN DRAM: ceiling %08x; starting DVFSRC in 2.5 s\n", rd32(dv, 0x6a8));
+ 		rodin_wait_ms(2500);
+ 		uint64_t type = 0;
+ 		const uint64_t e = rodin_smc_vcorefs(VCOREFS_INIT, 0, &type);
++		rodin_dram_ceiling(DRAM_GEAR_MAX);
+ 		const uint32_t at_once = rodin_dram_rate();
+ 		if (at_once < before) {                 /* it went down: all it has */
+ 			wr32(dv, 0x18, (want & ~0xf070u) | 8u << 12 | 5u << 4);
+ 		}
+ 		printf("RODIN DRAM: DVFSRC started: %lld, DRAM type %llu, %u Mbps at once\n", (long long)e, type, at_once);
+ 	}
++	/* who asks for what (the vendor's dvfsrc_dump_reg) and what the gears mean (pairs of 16 bits: DRAM 15:12, EMI 7:4,
++	 * Vcore 2:0; 107 levels) */
++	printf("RODIN DRAM: ceiling %08x %08x, SW_REQ %08x %08x %08x %08x %08x %08x %08x %08x, hrt %08x\n", rd32(dv, 0x6a8),
++	    rd32(dv, 0x600), rd32(dv, 0x10), rd32(dv, 0x14), rd32(dv, 0x18), rd32(dv, 0x1c), rd32(dv, 0x20), rd32(dv, 0x24),
++	    rd32(dv, 0x28), rd32(dv, 0x2c), rd32(dv, 0x20c));
++	for (uint32_t o = 0x29c; o < 0x29c + 44; o += 16) {
++		printf("RODIN DRAM: state +%03x: %08x %08x %08x %08x\n", o, rd32(dv, o), rd32(dv, o + 4), rd32(dv, o + 8),
++		    rd32(dv, o + 12));
++	}
++	printf("RODIN DRAM: ddr requests %08x %08x, qos %08x %08x %08x %08x %08x %08x %08x %08x\n", rd32(dv, 0x2c8),
++	    rd32(dv, 0x5e4), rd32(dv, 0x5e8), rd32(dv, 0x5ec), rd32(dv, 0x5f4), rd32(dv, 0x5f8), rd32(dv, 0x5fc), rd32(dv, 0x604),
++	    rd32(dv, 0x608), rd32(dv, 0x60c));
++	for (uint32_t i = 0; i < 64; i += 8) {
++		printf("RODIN DRAM: levels %u..: %08x %08x %08x %08x\n", i, rd32(dv, 0xfc + 2 * i), rd32(dv, 0x100 + 2 * i),
++		    rd32(dv, 0x104 + 2 * i), rd32(dv, 0x108 + 2 * i));
++	}
+ 	for (uint32_t n = 0; n < 60; n++) {
+ 		const uint32_t now = rodin_dram_show(dv, n ? "running" : "started");
++		if (n == 2 && now > 6500) {
++			/* the ceiling does not hold: then at least the voltage that goes with the top gear */
++			printf("RODIN DRAM: %u Mbps over the ceiling: asking for the highest Vcore\n", now);
++			wr32(dv, 0x18, (rd32(dv, 0x18) & ~0x70u) | 5u << 4);
++		}
+ 		if (n == 0) {
+ 			printf("RODIN DRAM: %u -> %u Mbps\n", before, now);
+ 		}

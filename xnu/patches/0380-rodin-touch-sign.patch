@@ -1,0 +1,33 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 55884d7..c3cb223 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -687,7 +687,7 @@ gdx_read_info(void)
+  * drive line the piecewise-linear line through the medians of its 4 segments is subtracted (offline
+  * on the xnu16 dumps that leaves max 39, sd 5, from max 297). Then peaks above an adaptive
+  * threshold, 3x3 centroids, nearest-match finger ids. Boot-args: rodintouchthr (minimum threshold,
+- * default 100), rodinthpsign (+1/-1 sign of a touch, else found at run time), rodintouchflip (1 x,
++ * default 100), rodinthpsign (+1/-1 sign of a touch, default -1; 0: found at run time), rodintouchflip (1 x,
+  * 2 y, 4 swap), rodinthpreport=1 (touches to iOS), rodinthpdump / rodinthpevdump (raw dumps every
+  * 8 s / raw dumps and residual maps when something is touched), rodinthpoff, rodinthprs,
+  * rodinthpbe, rodintouchlayout (a fixed node layout instead of block 0x0a).
+@@ -1144,7 +1144,7 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ {
+ 	const uint32_t R = gdx_drv, C = gdx_sen, N = R * C;
+ 	uint32_t foff = 0, rs = 0;
+-	int be = 0, ndump = 0, nev = 0, report = 0, fsign = 0;
++	int be = 0, ndump = 0, nev = 0, report = 0, fsign = -1;
+ 	PE_parse_boot_argn("rodinthpreport", &report, sizeof(report));
+ 	PE_parse_boot_argn("rodinthpoff", &foff, sizeof(foff));
+ 	PE_parse_boot_argn("rodinthprs", &rs, sizeof(rs));
+@@ -1310,7 +1310,9 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 			thp_dump_raw(++dumps, frames, polls, flen, true);
+ 			thp_dump_map(dumps, R, C, thr);
+ 		}
+-		/* Sign of a touch: the stronger extreme above 3 x threshold, the same for 4 frames in a row. */
++		/* Sign of a touch, only with rodinthpsign=0: the stronger extreme above 3 x threshold, the same for 4 frames in a row.
++		 * 0380: not by default. 186 boots found -1; on 2026-12-14 one found +1 (first contact +1587/-1136: many nodes at once push
++		 * the rest of their rows up when the common part is taken away) and touch was unusable until the next boot. */
+ 		if (!sign) {
+ 			int32_t sx = fpos >= -fneg ? 1 : -1;
+ 			if (famp > 3 * thr) {

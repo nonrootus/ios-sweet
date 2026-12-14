@@ -462,3 +462,5 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0379 (rodin): the flashlight (kern.rodin_torch).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0379-rodin-torch.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN TORCH: level %d: %s' > /dev/null
+# 0380 (rodin): the sign of a touch is known, not learned (no new string).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0380-rodin-touch-sign.patch"

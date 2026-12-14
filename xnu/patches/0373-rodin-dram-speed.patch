@@ -1,0 +1,204 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 4a5e98d..4fb496a 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -125,7 +125,8 @@ rodin_pmic_readable(uint8_t sid, uint16_t addr)
+ 	}
+ 	switch (sid) {
+ 	case MT6363_SID:
+-		return addr == MT6363_TOPSTATUS || addr == 0x08 || addr == 0x09;  /* + chip id */
++		return addr == MT6363_TOPSTATUS || addr == 0x08 || addr == 0x09 ||      /* + chip id */
++		       addr == 0x24e;                   /* 0373: VBUCK2's voltage (Vcore) */
+ 	case MT6368_SID:
+ 		return addr == MT6368_LDO_VTP_EN || addr == MT6368_VTP_VOSEL || addr == 0x08 || addr == 0x09;
+ 	default:
+@@ -4396,6 +4397,143 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 	}
+ }
+ 
++/*
++ * ---- The DRAM's speed (0373; rodindram=N: the level asked for, 0: nothing is touched) ----
++ * LK leaves the DRAM at 3094 Mbps of 8533 and nobody asks for more under XNU. On Android the kernel asks DVFSRC (0x1c00f000),
++ * whose firmware side (ATF and the SPM) moves the DRAM's clock and Vcore together. As the vendor's mtk-dvfsrc.c does for
++ * mt6899: SMC MTK_SIP_VCOREFS_CONTROL, command 0 (DVFSRC_INIT, flag and vmode 0: the device tree has neither), and the
++ * requests in SW_REQ: DRAM level in bits 15:12 (0 slowest), Vcore level in 6:4 (575, 600, 650, 725, 825, 875 mV).
++ * Started without a request it could take both to their lowest under the running display and UFS, so the requests go in
++ * before it is started: the Vcore level is at least what VBUCK2 gives now. Each step waits until the line before it is on
++ * disk. Everything here is gone with the next reboot.
++ */
++#define SIP_VCOREFS_CONTROL     0xC2000506ull
++#define VCOREFS_INIT            0
++#define VCOREFS_GET_VCORE_UV    4
++#define VCOREFS_GET_DRAM_FREQ   5
++#define SPM_PC_STA              0x194           /* the SPM's program counter */
++#define MT6363_VBUCK2_VOSEL     0x24e           /* Vcore, 6.25 mV a step */
++static const uint32_t rodin_vcore_uv[6] = { 575000, 600000, 650000, 725000, 825000, 875000 };
++extern uint32_t rodin_dram_rate(void);
++
++static uint64_t
++rodin_smc_vcorefs(uint64_t cmd, uint64_t arg, uint64_t *value)
++{
++	register uint64_t x0 __asm__("x0") = SIP_VCOREFS_CONTROL;
++	register uint64_t x1 __asm__("x1") = cmd;
++	register uint64_t x2 __asm__("x2") = arg;
++	register uint64_t x3 __asm__("x3") = 0;
++	register uint64_t x4 __asm__("x4") = 0;
++	register uint64_t x5 __asm__("x5") = 0;
++	register uint64_t x6 __asm__("x6") = 0;
++	register uint64_t x7 __asm__("x7") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7) : :
++	    "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	if (value) {
++		*value = x1;
++	}
++	return x0;
++}
++
++static uint32_t
++rodin_vcore_now(void)                   /* uV as asked of the PMIC, 0: not read */
++{
++	uint8_t v = 0;
++	rodin_pmif_hold = true;
++	rodin_wait_ms(60);              /* a keys read in flight ends */
++	int e = rodin_pmic_read(MT6363_SID, MT6363_VBUCK2_VOSEL, &v);
++	rodin_pmif_hold = false;
++	return e ? 0 : v * 6250u;
++}
++
++/* the lowest level that gives at least uv; the highest if none does or it is not known */
++static uint32_t
++rodin_vcore_level(uint32_t uv)
++{
++	uint32_t l = 0;
++	while (l < 5 && (uv == 0 || rodin_vcore_uv[l] < uv)) {
++		l++;
++	}
++	return l;
++}
++
++static uint32_t
++rodin_dram_show(vm_offset_t dv, const char *tag)
++{
++	const uint32_t rate = rodin_dram_rate(), uv = rodin_vcore_now();
++	printf("RODIN DRAM: [%s] %u Mbps, Vcore %u uV; control %08x level %08x gear %08x request %08x %08x bandwidth %08x %08x "
++	    "vcore %08x halt %08x\n", tag, rate, uv, rd32(dv, 0x0), rd32(dv, 0x5f0), rd32(dv, 0x6ac), rd32(dv, 0x18),
++	    rd32(dv, 0x604), rd32(dv, 0x1e8), rd32(dv, 0x96c), rd32(dv, 0x80), rd32(dv, 0xc4));
++	return rate;
++}
++
++static void
++rodin_dram_thread(void *arg, wait_result_t result)
++{
++	uint32_t level = (uint32_t)(uintptr_t)arg;
++	(void)result;
++	rodin_wait_ms(25000);                   /* the screen is up, the log is being written */
++	vm_offset_t dv = ml_io_map(0x1c00f000, 0x1000), sp = ml_io_map(0x1c001000, 0x1000);
++	if (!dv || !sp) {
++		printf("RODIN DRAM: MMIO mapping failed\n");
++		return;
++	}
++	const uint32_t before = rodin_dram_show(dv, "before"), uv = rodin_vcore_now();
++	uint32_t pc[4];
++	for (int i = 0; i < 4; i++) {
++		pc[i] = rd32(sp, SPM_PC_STA);
++		rodin_wait_ms(1);
++	}
++	printf("RODIN DRAM: SPM pc %08x %08x %08x %08x; table %08x %08x %08x %08x\n", pc[0], pc[1], pc[2], pc[3],
++	    rd32(dv, 0xfc), rd32(dv, 0x100), rd32(dv, 0x104), rd32(dv, 0x108));
++	if (!before || uv < 500000 || uv > 900000) {
++		printf("RODIN DRAM: rate or Vcore make no sense: left alone\n");
++		return;
++	}
++	printf("RODIN DRAM: asking the firmware for its tables in 2.5 s\n");
++	rodin_wait_ms(2500);
++	for (uint32_t i = 0; i < 10; i++) {
++		uint64_t v = 0, f = 0;
++		const uint64_t ev = i < 6 ? rodin_smc_vcorefs(VCOREFS_GET_VCORE_UV, i, &v) : 0;
++		const uint64_t ef = rodin_smc_vcorefs(VCOREFS_GET_DRAM_FREQ, i, &f);
++		printf("RODIN DRAM: opp %u: Vcore %llu uV (%lld), DRAM %llu (%lld)\n", i, v, (long long)ev, f, (long long)ef);
++		if ((int32_t)ev == -1 && (int32_t)ef == -1) {
++			printf("RODIN DRAM: the firmware does not know the call: left alone\n");
++			return;
++		}
++	}
++	const uint32_t vlevel = rodin_vcore_level(uv), old = rd32(dv, 0x18);
++	const uint32_t want = (old & ~0xf070u) | level << 12 | vlevel << 4;
++	printf("RODIN DRAM: request %08x -> %08x (DRAM level %u, Vcore level %u for %u uV) in 2.5 s\n", old, want, level, vlevel, uv);
++	rodin_wait_ms(2500);
++	wr32(dv, 0x18, want);
++	if (rd32(dv, 0x18) != want) {
++		printf("RODIN DRAM: the request did not stay (%08x): not started\n", rd32(dv, 0x18));
++		wr32(dv, 0x18, old);
++		return;
++	}
++	rodin_wait_ms(100);
++	(void)rodin_dram_show(dv, "requested");
++	if (!(rd32(dv, 0x0) & 1)) {
++		printf("RODIN DRAM: starting DVFSRC in 2.5 s\n");
++		rodin_wait_ms(2500);
++		uint64_t type = 0;
++		const uint64_t e = rodin_smc_vcorefs(VCOREFS_INIT, 0, &type);
++		const uint32_t at_once = rodin_dram_rate();
++		if (at_once < before) {                 /* it went down: all it has */
++			wr32(dv, 0x18, (want & ~0xf070u) | 8u << 12 | 5u << 4);
++		}
++		printf("RODIN DRAM: DVFSRC started: %lld, DRAM type %llu, %u Mbps at once\n", (long long)e, type, at_once);
++	}
++	for (uint32_t n = 0; n < 60; n++) {
++		const uint32_t now = rodin_dram_show(dv, n ? "running" : "started");
++		if (n == 0) {
++			printf("RODIN DRAM: %u -> %u Mbps\n", before, now);
++		}
++		rodin_wait_ms(n < 3 ? 2000 : 30000);
++	}
++}
++
+ void
+ rodin_input_init(void)
+ {
+@@ -4448,6 +4586,13 @@ rodin_input_init(void)
+ 	if (gpu > 0 && kernel_thread_start(rodin_gpu_thread, (void *)(uintptr_t)gpu, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	/* 0373: level 4: 24.9 GB/s (opp4) if the device tree's nine steps are levels 0..8, 19.7 if there are ten; LK's is 13.2 */
++	int dram = 4;
++	PE_parse_boot_argn("rodindram", &dram, sizeof(dram));
++	if (dram > 0 && dram <= 9 && gpu > 0 &&
++	    kernel_thread_start(rodin_dram_thread, (void *)(uintptr_t)dram, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ 	int touch = 0;
+ 	PE_parse_boot_argn("rodintouch", &touch, sizeof(touch));
+ 	/* VTP first, here: the keys thread below shares the PMIF channel. */
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index af854d4..7324f40 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -529,8 +529,9 @@ static uint32_t user_attr_index = 6;
+  * every vertex at (0,0)); cached mappings with the flush before each job drew (xnu64).
+  */
+ static int user_wc = 0;
+-/* 0371: rodingpublocks=0: 4 KiB pages only, as before */
+-static int user_blocks = 1;
++/* 0371: rodingpublocks=1: 2 MiB blocks. Off (0373): no faster (xnu136: 2.12 ms against 2.13 for a full-screen write), and
++ * finding memory in one piece took up to 32 ms. */
++static int user_blocks = 0;
+ /*
+  * What the GPU writes does not leave the CPU's lines (xnu66: frame 2 read back as frame 1, the CA test's first
+  * case as the previous context's picture), and Mesa's gallium driver does no cache maintenance of its own. So the
+@@ -1883,6 +1884,15 @@ dram_rate(uint32_t *raw)
+ 	return dqs && ca ? f >> 1 : f;
+ }
+ 
++/* 0373: for rodin_input.c's memory thread. Reads only. */
++extern "C" uint32_t rodin_dram_rate(void);
++extern "C" uint32_t
++rodin_dram_rate(void)
++{
++	uint32_t raw = 0;
++	return dram_rate(&raw);
++}
++
+ /* 0361: every group's endpoints and every busy queue's blocked reason (under dev_lock) */
+ static void
+ groups_report(void)

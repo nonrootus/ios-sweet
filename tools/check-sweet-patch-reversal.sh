@@ -436,8 +436,12 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0369-rodin
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0370-rodin-scanout-step.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: scan-out: %u copies started at rows' > /dev/null
 # 0371 (rodin): 2 MiB blocks in the GPU's page tables, big buffers in one piece.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0371-rodin-mali-blocks.patch"
+# 0373 changed 0371's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0371-rodin-mali-blocks.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '2 MiB blocks: %u mapped, %u split' > /dev/null
 # 0372 (rodin): the GPU's clock follows heat step by step and rests on a still screen.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0372-rodin-gpu-governor.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'clock: %u changes so far, %u rests' > /dev/null
+# 0373 (rodin): the DRAM's speed asked of DVFSRC (rodindram=0: not).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0373-rodin-dram-speed.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN DRAM: DVFSRC started: %lld' > /dev/null

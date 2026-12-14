@@ -1,0 +1,159 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index f6f26bc..55884d7 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -32,7 +32,9 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
++#include <sys/sysctl.h>
+ #include <kern/clock.h>
++#include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+@@ -1730,6 +1732,144 @@ rodin_charger_log(void)
+ 	    3900 + (mivr & 0x7fu) * 100, (wdt & 8u) ? "on" : "off");
+ }
+ 
++/*
++ * ---- Flashlight (0379): kern.rodin_torch, 0 off, 1..4 brightness ----
++ * An OCP81377 at 0x63 on i2c@11283000 (I2C13) drives the two LEDs; its enable pin is GPIO 62. Everything below is what HyperOS does
++ * (recorded 2026-12-14): the bus's settings, the chip's registers and the currents, whose highest (0x16) is HyperOS's own for a
++ * bright torch. Registers: 1 mode (0x80 idle, bits 1:0 the LEDs, bit 3 torch), 5 and 6 the torch current of each LED, 8, 10 faults.
++ * The bootloader does not use this bus, so its timing is set here (i2c_torch_setup).
++ */
++static struct rodin_i2c i2c_torch = { "I2C13", 0x11283000u, 0x11284000u, 3, 0, 0, 0 };
++static LCK_GRP_DECLARE(rodin_torch_grp, "rodin_torch");
++static LCK_MTX_DECLARE(rodin_torch_lock, &rodin_torch_grp);
++static int rodin_torch_level;
++
++static int
++i2c_wr_reg(struct rodin_i2c *b, uint8_t addr7, uint8_t reg, uint8_t val)
++{
++	vm_offset_t r = b->base;
++	const uint16_t bad = I2C_ST_ACKERR | I2C_ST_HS_NACKERR | I2C_ST_ARB_LOST;
++	uint16_t st = 0;
++	if (b->state <= 0) {
++		return EINVAL;
++	}
++	wr16(r, I2C_CONTROL, 0x28);             /* acknowledge errors, clock extension */
++	wr16(r, I2C_SLAVE_ADDR1, (uint16_t)(addr7 << 1));
++	wr16(r, I2C_INTR_STAT, I2C_ST_RS_TRANSFER | I2C_ST_CONFERR | bad | I2C_ST_COMP);
++	wr16(r, I2C_FIFO_ADDR_CLR, 1);
++	wr16(r, I2C_INTR_MASK, 0);
++	wr16(r, I2C_TRANSFER_LEN, 2);
++	wr16(r, I2C_TRANSAC_LEN, 1);
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint8_t *)(r + I2C_DATA_PORT) = reg;
++	*(volatile uint8_t *)(r + I2C_DATA_PORT) = val;
++	wr16(r, I2C_START, I2C_START_TRANSAC | I2C_START_RS_MUL_TRIG);
++	for (int i = 0; i < 4000 && !(st & (bad | I2C_ST_COMP)); i++) {     /* 20 ms */
++		delay(5);
++		st = rd16(r, I2C_INTR_STAT);
++	}
++	wr16(r, I2C_INTR_STAT, st);
++	if (!(st & I2C_ST_COMP) || (st & bad)) {
++		wr16(r, I2C_FIFO_ADDR_CLR, 1);
++		return (st & bad) ? ENXIO : ETIMEDOUT;
++	}
++	return 0;
++}
++
++static bool
++i2c_torch_setup(void)
++{
++	struct rodin_i2c *b = &i2c_torch;
++	if (b->state) {
++		return b->state > 0;
++	}
++	b->base = ml_io_map(b->pa, 0x1000);
++	b->gate = ml_io_map(b->gate_pa, 0x1000);
++	if (!b->base || !b->gate || !gpio) {
++		b->state = -1;
++		return false;
++	}
++	uint32_t cg = rd32(b->gate, 0xe00), bit = 1u << b->gate_bit;
++	if (cg & bit) {
++		wr32(b->gate, 0xe04, bit);
++	}
++	/* GPIO 135 and 136 are the bus in mode 2 */
++	uint32_t m135 = rd32(gpio, 0x400) >> 28, m136 = rd32(gpio, 0x410) & 0xfu;
++	wr32(gpio, 0x400, (rd32(gpio, 0x400) & ~0xf0000000u) | 0x20000000u);
++	wr32(gpio, 0x410, (rd32(gpio, 0x410) & ~0xfu) | 2u);
++	printf("RODIN TORCH: I2C13 clock gate 0x%x, pins' modes %u %u, TIMING 0x%04x left by LK\n", cg, m135, m136,
++	    rd16(b->base, I2C_TIMING));
++	/* mt6989-i2c: reset, then 400 kHz, as HyperOS's driver writes them */
++	static const struct { uint16_t reg, val; } set[] = {
++		{ 0x24, 0 }, { 0x0c, 0 }, { 0x50, 0x21 }, { 0x50, 0 }, { 0x34, 3 }, { 0x30, 0 }, { 0x2c, 0 }, { 0x28, 0xd001 }, { 0x48, 0x202 },
++		{ 0x90, 0 }, { 0x3c, 0 }, { 0x20, 0x23f }, { 0x30, 0 }, { 0x2c, 0x166 }, { 0x10, 0x2c }, { 0x1c, 2 },
++	};
++	for (uint32_t i = 0; i < sizeof(set) / sizeof(set[0]); i++) {
++		wr16(b->base, set[i].reg, set[i].val);
++		delay(set[i].reg == 0x50 ? 50 : 1);
++	}
++	b->state = 1;
++	return true;
++}
++
++static int
++rodin_torch_set(int level)
++{
++	static const uint8_t current[4] = { 0x04, 0x0a, 0x10, 0x16 };
++	uint8_t was = 0, fault = 0;
++	int e = 0;
++	if (!i2c_torch_setup()) {
++		return ENODEV;
++	}
++	if (level == 0) {
++		e = i2c_wr_reg(&i2c_torch, 0x63, 1, 0x80);
++		wr32(gpio, 0x110, rd32(gpio, 0x110) & ~(1u << 30));
++		return e;
++	}
++	/* GPIO 62: output, high */
++	wr32(gpio, 0x370, rd32(gpio, 0x370) & ~0x0f000000u);
++	wr32(gpio, 0x110, rd32(gpio, 0x110) | (1u << 30));
++	wr32(gpio, 0x010, rd32(gpio, 0x010) | (1u << 30));
++	delay(2000);
++	e = i2c_wrrd(&i2c_torch, 0x63, 8, &was, 1);
++	e = e ? e : i2c_wr_reg(&i2c_torch, 0x63, 8, 0x19);
++	e = e ? e : i2c_wr_reg(&i2c_torch, 0x63, 5, current[level - 1]);
++	e = e ? e : i2c_wr_reg(&i2c_torch, 0x63, 6, current[level - 1]);
++	e = e ? e : i2c_wr_reg(&i2c_torch, 0x63, 1, 0x88);
++	e = e ? e : i2c_wr_reg(&i2c_torch, 0x63, 1, 0x8b);
++	(void)i2c_wrrd(&i2c_torch, 0x63, 10, &fault, 1);
++	static uint32_t told;
++	if (e || told++ < 8) {
++		printf("RODIN TORCH: level %d: %s (error %d, register 8 was 0x%02x, faults 0x%02x)\n", level, e ? "FAILED" : "on", e, was,
++		    fault);
++	}
++	if (e) {
++		wr32(gpio, 0x110, rd32(gpio, 0x110) & ~(1u << 30));
++	}
++	return e;
++}
++
++static int
++rodin_torch_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int level = rodin_torch_level, changed = 0;
++	int e = sysctl_io_number(req, level, sizeof(level), &level, &changed);
++	if (e || !changed) {
++		return e;
++	}
++	if (level < 0 || level > 4) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&rodin_torch_lock);
++	e = rodin_torch_set(level);
++	rodin_torch_level = e ? 0 : level;
++	lck_mtx_unlock(&rodin_torch_lock);
++	return e;
++}
++SYSCTL_PROC(_kern, OID_AUTO, rodin_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, rodin_torch_sysctl, "I",
++    "flashlight: 0 off, 1..4");
++
+ int rodin_battery_read(unsigned *percent, unsigned *mv, int *ma, unsigned *decikelvin);
+ 
+ static volatile uint32_t rodin_batt_dk;         /* last battery temperature (0.1 K), for the CPU guard */

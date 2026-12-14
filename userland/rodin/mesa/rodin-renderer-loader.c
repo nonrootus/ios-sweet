@@ -4,6 +4,7 @@
  * Made from sweet's userland/gpu/sweet-renderer-loader.c.
  *
  *   SpringBoard: CoreImage contexts on the CPU renderer (as sweet: there is no OpenGL ES of Apple's behind them).
+ *   SpringBoard also: the flashlight's button (kern.rodin_torch, kernel 0379).
  *   backboardd, with sweetcagpu=1 and the 20H392 shared cache:
  *     gltestenv=NAME:VALUE/NAME:VALUE ('+' in a value is ',') from the boot-args into the environment first,
  *       so Mesa's options (PAN_MESA_DEBUG=linear, ...) reach it;
@@ -18,6 +19,7 @@
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <mach-o/loader.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -142,11 +144,150 @@ ci_on_cpu(void)
 	fputs("RODIN CA: CoreImage contexts of SpringBoard use the CPU renderer\n", stderr);
 }
 
+/*
+ * SpringBoard: the flashlight. AVFlashlight asks mediaserverd, which asks the camera for its LED; there is no camera here. The
+ * kernel has the LED itself (kern.rodin_torch: 0 off, 1..4), so AVFlashlight's methods go there. Control Center shows the button
+ * only where MobileGestalt says "camera-flash": the module is asked for its needs without that one.
+ * Nothing is changed on the disk, and only if the kernel has the sysctl. Every method is replaced only if it is there.
+ */
+static float torch_level;
+static int torch_hooks = -1;            /* methods replaced; -1: no flashlight in the kernel */
+static IMP torch_original_needs;
+
+static bool
+torch_set(float level)
+{
+	int value = level <= 0 ? 0 : level >= 1 ? 4 : 1 + (int)(level * 4);
+	if (value > 4) {
+		value = 4;
+	}
+	if (sysctlbyname("kern.rodin_torch", NULL, NULL, &value, sizeof(value)) != 0) {
+		perror("RODIN TORCH: kern.rodin_torch");
+		return false;
+	}
+	torch_level = value ? level : 0;
+	return true;
+}
+
 static void
-ci_image_loaded(const struct mach_header *header)
+torch_change(id self, float level)
+{
+	/* the button follows it by key-value observing */
+	((void (*)(id, SEL, CFStringRef))objc_msgSend)(self, sel_registerName("willChangeValueForKey:"), CFSTR("flashlightLevel"));
+	(void)torch_set(level);
+	((void (*)(id, SEL, CFStringRef))objc_msgSend)(self, sel_registerName("didChangeValueForKey:"), CFSTR("flashlightLevel"));
+}
+
+static BOOL torch_yes(id self, SEL cmd) { (void)self; (void)cmd; return YES; }
+static BOOL torch_no(id self, SEL cmd) { (void)self; (void)cmd; return NO; }
+static float torch_get_level(id self, SEL cmd) { (void)self; (void)cmd; return torch_level; }
+
+static id
+torch_init(id self, SEL cmd)
+{
+	struct objc_super super = { self, objc_getClass("NSObject") };
+	return ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super, cmd);
+}
+
+/* its own dealloc takes apart what its own init made, which torch_init does not */
+static void
+torch_dealloc(id self, SEL cmd)
+{
+	struct objc_super super = { self, objc_getClass("NSObject") };
+	((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super, cmd);
+}
+
+static BOOL
+torch_set_level(id self, SEL cmd, float level, id *error)
+{
+	(void)cmd;
+	if (error) {
+		*error = nil;
+	}
+	torch_change(self, level);
+	return YES;
+}
+
+static BOOL
+torch_on(id self, SEL cmd, id *error)
+{
+	return torch_set_level(self, cmd, 1, error);
+}
+
+static void
+torch_off(id self, SEL cmd)
+{
+	(void)cmd;
+	torch_change(self, 0);
+}
+
+/* a set of the module's needs, without the camera's flash */
+static id
+torch_needs(id self, SEL cmd, id info)
+{
+	id needs = ((id (*)(id, SEL, id))torch_original_needs)(self, cmd, info);
+	SEL has = sel_registerName("containsObject:"), copy = sel_registerName("mutableCopy");
+	if (!needs || !class_respondsToSelector(object_getClass(needs), has) ||
+	    !((BOOL (*)(id, SEL, CFStringRef))objc_msgSend)(needs, has, CFSTR("camera-flash"))) {
+		return needs;
+	}
+	id fewer = ((id (*)(id, SEL))objc_msgSend)(needs, copy);
+	((void (*)(id, SEL, CFStringRef))objc_msgSend)(fewer, sel_registerName("removeObject:"), CFSTR("camera-flash"));
+	fputs("RODIN TORCH: the flashlight's button is let into Control Center\n", stderr);
+	return ((id (*)(id, SEL))objc_msgSend)(fewer, sel_registerName("autorelease"));
+}
+
+static IMP
+torch_replace(Class cls, const char *name, IMP imp)
+{
+	Method method = cls ? class_getInstanceMethod(cls, sel_registerName(name)) : NULL;
+	if (!method) {
+		return NULL;
+	}
+	/* the class's own method, not one it has from its parent */
+	if (class_getSuperclass(cls) && method == class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(name))) {
+		return NULL;
+	}
+	torch_hooks++;
+	return method_setImplementation(method, imp);
+}
+
+static void
+torch_hook(void)
+{
+	static bool light, center;
+	if (torch_hooks < 0) {
+		return;
+	}
+	Class cls = light ? Nil : objc_getClass("AVFlashlight");
+	if (cls) {
+		light = true;
+		torch_hooks = 0;
+		torch_replace(object_getClass((id)cls), "hasFlashlight", (IMP)torch_yes);
+		torch_replace(cls, "init", (IMP)torch_init);
+		torch_replace(cls, "dealloc", (IMP)torch_dealloc);
+		torch_replace(cls, "isAvailable", (IMP)torch_yes);
+		torch_replace(cls, "isOverheated", (IMP)torch_no);
+		torch_replace(cls, "flashlightLevel", (IMP)torch_get_level);
+		torch_replace(cls, "setFlashlightLevel:withError:", (IMP)torch_set_level);
+		torch_replace(cls, "turnPowerOnWithError:", (IMP)torch_on);
+		torch_replace(cls, "turnPowerOff", (IMP)torch_off);
+		fprintf(stderr, "RODIN TORCH: AVFlashlight drives the kernel's flashlight (%d of 9 methods)\n", torch_hooks);
+	}
+	cls = center ? Nil : objc_getClass("CCSModuleMetadata");
+	if (cls) {
+		center = true;
+		torch_original_needs = torch_replace(object_getClass((id)cls), "_requiredCapabilitiesForInfoDictionary:", (IMP)torch_needs);
+		fprintf(stderr, "RODIN TORCH: Control Center's list of needs %s\n", torch_original_needs ? "found" : "NOT FOUND");
+	}
+}
+
+static void
+image_loaded(const struct mach_header *header)
 {
 	(void)header;
 	ci_on_cpu();
+	torch_hook();
 }
 
 static double
@@ -237,7 +378,13 @@ load_rodin_renderer(void)
 	if (name && strcmp(name, "SpringBoard") == 0) {
 		if (requested) {
 			ci_on_cpu();
-			objc_addLoadImageFunc(ci_image_loaded);   /* (also called for images already loaded) */
+			int value = 0;
+			size_t size = sizeof(value);
+			if (sysctlbyname("kern.rodin_torch", &value, &size, NULL, 0) == 0) {
+				torch_hooks = 0;
+				torch_hook();
+			}
+			objc_addLoadImageFunc(image_loaded);   /* (also called for images already loaded) */
 		}
 		return;
 	}

@@ -459,3 +459,6 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0378 (rodin): the brightness slider (AppleARMBacklight, DCS 0x51 in the vertical blank).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0378-rodin-brightness.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN BL: AppleARMBacklight %s' > /dev/null
+# 0379 (rodin): the flashlight (kern.rodin_torch).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0379-rodin-torch.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN TORCH: level %d: %s' > /dev/null

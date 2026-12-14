@@ -1,0 +1,592 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index d991d0a..365cea0 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -813,12 +813,333 @@ thp_dump_map(uint32_t n, uint32_t R, uint32_t C, int32_t thr)
+ 	}
+ }
+ 
++/* 0368: fingers from the residuals. What went wrong before: a finger that moved over 3 nodes between two frames (a
++ * fast swipe) ended and a new one began, which iOS takes for a tap; one frame without a peak ended a touch; a finger
++ * could be two peaks; a lifted finger lived on in the noise (half the threshold), its last positions jumping by
++ * nodes; the 3x3 centroid jumped 0.2 node where the strongest node changes, and never came nearer to the panel's
++ * border than half a node.
++ */
++struct thp_finger {
++	bool down, seen, sent, edge, grip, moved;
++	int32_t rf, cf;                 /* position, nodes x256 */
++	int32_t vr, vc;                 /* step of the last frame */
++	int32_t r0, c0;                 /* where it began */
++	int32_t pr, pc;                 /* position given to iOS */
++	int32_t value, top;             /* this frame's peak, the strongest so far */
++	uint32_t held, miss;
++};
++static struct thp_finger thp_f[GDX_FINGERS];
++static uint32_t thp_peaks_seen, thp_downs, thp_ups, thp_bridged, thp_merged, thp_grips;
++
++static int32_t
++thp_log2(int32_t v)                     /* x256, linear between powers of two */
++{
++	if (v < 1) {
++		v = 1;
++	}
++	int b = 31 - __builtin_clz((unsigned)v);
++	return b * 256 + (int32_t)((((int64_t)v << 8) >> b) - 256);
++}
++
++static inline int32_t
++thp_at(uint32_t C, int32_t sg, int r, int c)
++{
++	return sg * thp_d[(uint32_t)r * C + (uint32_t)c];
++}
++
++/* A finger is a bell of sigma^2 = 0.5 node^2 (xnu132's maps: 325 1314 724). On a border node one half of it is off
++ * the panel: the position comes from the ratio to the next node inwards. Returns nodes outwards from that node,
++ * x256: 0.35 x log2(ratio) - 0.5, at most half a node (the panel's border). */
++static int32_t
++thp_border(int32_t at, int32_t inwards)
++{
++	int32_t o = (thp_log2(at) - thp_log2(MAX(inwards, 8))) * 89 / 256 - 128;
++	return MIN(MAX(o, -128), 128);
++}
++
++static void
++thp_centroid(uint32_t R, uint32_t C, int32_t sg, int r0, int c0, int32_t floor, int32_t *rf, int32_t *cf)
++{
++	int64_t sw = 0, sr = 0, sc = 0;
++	for (int dr = -2; dr <= 2; dr++) {
++		for (int dc = -2; dc <= 2; dc++) {
++			int rr = r0 + dr, cc = c0 + dc;
++			if (rr < 0 || cc < 0 || rr >= (int)R || cc >= (int)C) {
++				continue;
++			}
++			int32_t w = thp_at(C, sg, rr, cc) - floor;
++			if (w > 0) {
++				sw += w;
++				sr += (int64_t)w * rr;
++				sc += (int64_t)w * cc;
++			}
++		}
++	}
++	*rf = (int32_t)(sw ? (sr * 256 + sw / 2) / sw : r0 * 256);
++	*cf = (int32_t)(sw ? (sc * 256 + sw / 2) / sw : c0 * 256);
++	int32_t v = thp_at(C, sg, r0, c0);
++	if (r0 == 0) {
++		*rf = -thp_border(v, thp_at(C, sg, 1, c0));
++	} else if (r0 == (int)R - 1) {
++		*rf = r0 * 256 + thp_border(v, thp_at(C, sg, r0 - 1, c0));
++	}
++	if (c0 == 0) {
++		*cf = -thp_border(v, thp_at(C, sg, r0, 1));
++	} else if (c0 == (int)C - 1) {
++		*cf = c0 * 256 + thp_border(v, thp_at(C, sg, r0, c0 - 1));
++	}
++}
++
++/* Are these two peaks one finger? Within 3 nodes (12 mm) always; up to 4 nodes if there is no valley. */
++static bool
++thp_same_finger(uint32_t C, int32_t sg, uint32_t a, uint32_t b, int32_t weaker)
++{
++	int ra = (int)(a >> 8), ca = (int)(a & 0xff), rb = (int)(b >> 8), cb = (int)(b & 0xff);
++	int dr = rb - ra, dc = cb - ca, dd = dr * dr + dc * dc;
++	if (dd <= 9) {
++		return true;
++	}
++	if (dd > 16) {
++		return false;
++	}
++	for (int t = 1; t < 4; t++) {
++		int r = ra + (dr * t + (dr < 0 ? -2 : 2)) / 4, c = ca + (dc * t + (dc < 0 ? -2 : 2)) / 4;
++		if (thp_at(C, sg, r, c) * 4 < weaker * 3) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++thp_send(int f, bool down, uint32_t R, uint32_t C, int flip, bool report)
++{
++	struct thp_finger *p = &thp_f[f];
++	int64_t fx = (((int64_t)p->pr + 128) << 16) / (int64_t)(R * 256);
++	int64_t fy = (((int64_t)p->pc + 128) << 16) / (int64_t)(C * 256);
++	if (flip & 4) {
++		int64_t t = fx; fx = fy; fy = t;
++	}
++	if (flip & 1) {
++		fx = 65535 - fx;
++	}
++	if (flip & 2) {
++		fy = 65535 - fy;
++	}
++	int32_t nx = (int32_t)MIN(MAX(fx, 0), 65535), ny = (int32_t)MIN(MAX(fy, 0), 65535);
++	if (!p->sent) {
++		p->edge = nx < 2900 || nx > 65536 - 2900 || ny < 1310 || ny > 65536 - 1310;
++	}
++	p->sent = true;
++	if (report) {
++		sweet_hid_touch_norm(f, down, nx, ny, p->edge);
++	}
++}
++
++/* One frame: thp_d holds the residuals, sg the sign of a touch, thr the threshold. Returns the number of peaks. */
++static uint32_t
++thp_track(uint32_t R, uint32_t C, int32_t sg, int32_t thr, int flip, bool report)
++{
++	uint32_t pk[THP_PEAKS], np = 0;
++	int32_t pv[THP_PEAKS];
++	const int32_t tkeep = thr * 4 / 5;
++	for (uint32_t r = 0; sg && r < R; r++) {
++		for (uint32_t c = 0; c < C; c++) {
++			uint32_t i = r * C + c;
++			int32_t v = sg * thp_d[i];
++			if (v <= tkeep) {
++				continue;
++			}
++			bool top = true;
++			for (int dr = -1; dr <= 1 && top; dr++) {
++				for (int dc = -1; dc <= 1; dc++) {
++					int rr = (int)r + dr, cc = (int)c + dc;
++					if ((dr || dc) && rr >= 0 && cc >= 0 && rr < (int)R && cc < (int)C) {
++						uint32_t j = (uint32_t)rr * C + (uint32_t)cc;
++						int32_t w = sg * thp_d[j];
++						if (w > v || (w == v && j < i)) {
++							top = false;
++							break;
++						}
++					}
++				}
++			}
++			if (!top) {
++				continue;
++			}
++			uint32_t at;
++			if (np < THP_PEAKS) {
++				at = np++;
++			} else if (v > pv[THP_PEAKS - 1]) {
++				at = THP_PEAKS - 1;     /* replaces the weakest */
++			} else {
++				continue;
++			}
++			pk[at] = r * 256 + c;
++			pv[at] = v;
++			for (uint32_t q = at; q > 0 && pv[q] > pv[q - 1]; q--) {     /* keep sorted */
++				uint32_t tk = pk[q]; int32_t tv = pv[q];
++				pk[q] = pk[q - 1]; pv[q] = pv[q - 1];
++				pk[q - 1] = tk; pv[q - 1] = tv;
++			}
++		}
++	}
++	thp_peaks_seen += np;
++	const uint32_t found = np;
++	/* Two peaks of one finger: the stronger stays. */
++	for (uint32_t q = 1; q < np;) {
++		uint32_t a = 0;
++		while (a < q && !thp_same_finger(C, sg, pk[a], pk[q], pv[q])) {
++			a++;
++		}
++		if (a == q) {
++			q++;
++			continue;
++		}
++		thp_merged++;
++		np--;
++		for (uint32_t k = q; k < np; k++) {
++			pk[k] = pk[k + 1];
++			pv[k] = pv[k + 1];
++		}
++	}
++	int32_t rf[THP_PEAKS], cf[THP_PEAKS];
++	int owner[THP_PEAKS];
++	for (uint32_t q = 0; q < np; q++) {
++		thp_centroid(R, C, sg, (int)(pk[q] >> 8), (int)(pk[q] & 0xff), thr / 4, &rf[q], &cf[q]);
++		owner[q] = -1;
++	}
++	for (int f = 0; f < (int)GDX_FINGERS; f++) {
++		thp_f[f].seen = false;
++	}
++	/* The closest pairs first: a peak to where a finger should be by its last step. The reach grows with its speed. */
++	for (;;) {
++		int bf = -1, bq = -1;
++		int64_t bd = 0;
++		for (int f = 0; f < (int)GDX_FINGERS; f++) {
++			const struct thp_finger *p = &thp_f[f];
++			if (!p->down || p->seen) {
++				continue;
++			}
++			int64_t n = (int64_t)p->miss + 1;
++			int64_t v2 = (int64_t)p->vr * p->vr + (int64_t)p->vc * p->vc;
++			int64_t reach = MIN((int64_t)(3 * 256) * (3 * 256) + 4 * v2 * n * n, (int64_t)(9 * 256) * (9 * 256));
++			for (uint32_t q = 0; q < np; q++) {
++				if (owner[q] >= 0 || pv[q] * 12 < p->top) {
++					continue;
++				}
++				int64_t dx = rf[q] - (p->rf + p->vr * n), dy = cf[q] - (p->cf + p->vc * n);
++				int64_t ex = rf[q] - p->rf, ey = cf[q] - p->cf;
++				/* a finger may stop dead: the smaller of the distances to the two places */
++				int64_t dd = MIN(dx * dx + dy * dy, ex * ex + ey * ey);
++				if (dd < reach && (bf < 0 || dd < bd)) {
++					bd = dd;
++					bf = f;
++					bq = (int)q;
++				}
++			}
++		}
++		if (bf < 0) {
++			break;
++		}
++		struct thp_finger *p = &thp_f[bf];
++		int32_t n = (int32_t)p->miss + 1;
++		owner[bq] = bf;
++		p->seen = true;
++		p->value = pv[bq];
++		p->top = MAX(p->top, p->value);
++		if (p->miss) {
++			thp_bridged++;
++		}
++		p->miss = 0;
++		p->held++;
++		/* Under a quarter of its strength it is being lifted: it stays where it was. */
++		if (p->value * 4 >= p->top) {
++			p->vr = (rf[bq] - p->rf) / n;
++			p->vc = (cf[bq] - p->cf) / n;
++			p->rf = rf[bq];
++			p->cf = cf[bq];
++		} else {
++			p->vr = p->vc = 0;
++		}
++	}
++	/* New fingers. */
++	for (uint32_t q = 0; q < np; q++) {
++		if (owner[q] >= 0 || pv[q] <= thr + thr / 2 || pv[q] * 4 < pv[0]) {
++			continue;               /* below the threshold of a new touch, or a ghost of a stronger one */
++		}
++		int f = 0, others = 0;
++		for (int k = 0; k < (int)GDX_FINGERS; k++) {
++			others += thp_f[k].down && !thp_f[k].grip;
++		}
++		while (f < (int)GDX_FINGERS && thp_f[f].down) {
++			f++;
++		}
++		if (f == (int)GDX_FINGERS) {
++			break;
++		}
++		struct thp_finger *p = &thp_f[f];
++		bzero(p, sizeof(*p));
++		p->down = p->seen = true;
++		p->rf = p->r0 = p->pr = rf[q];
++		p->cf = p->c0 = p->pc = cf[q];
++		p->value = p->top = pv[q];
++		p->held = 1;
++		/* A further touch on a long side while a finger is on the screen is the hand that holds the phone,
++		 * unless it moves inwards. */
++		p->grip = others > 0 && (rf[q] < 32 || rf[q] > (int32_t)(R - 1) * 256 - 32);
++		thp_grips += p->grip;
++		if (thp_downs++ < 200) {
++			printf("RODIN TOUCH: THP down id %d at node %d,%d (%d, %d)/256 value %d thr %d%s\n", f, pk[q] >> 8,
++			    pk[q] & 0xff, rf[q], cf[q], pv[q], thr, p->grip ? " grip" : "");
++		}
++	}
++	for (int f = 0; f < (int)GDX_FINGERS; f++) {
++		struct thp_finger *p = &thp_f[f];
++		if (!p->down) {
++			continue;
++		}
++		if (!p->seen) {
++			if (++p->miss < 2) {
++				continue;               /* one frame without it is bridged */
++			}
++			p->down = false;
++			if (thp_ups++ < 200) {
++				printf("RODIN TOUCH: THP up id %d after %u frames at (%d, %d)/256 top %d%s\n", f, p->held, p->rf,
++				    p->cf, p->top, p->grip ? " grip" : "");
++			}
++			if (p->sent) {
++				thp_send(f, false, R, C, flip, report);
++			}
++			continue;
++		}
++		int64_t tr = p->rf - p->r0, tc = p->cf - p->c0;
++		if (p->grip && tr * tr + tc * tc > 256 * 256) {
++			p->grip = false;
++		}
++		if (p->grip || p->held < 2) {   /* to iOS from the second frame on */
++			continue;
++		}
++		/* At rest it stays put: 20/256 node (5 panel pixels) until it first moves, 3/256 after that. */
++		int32_t dr = p->rf - p->pr, dc = p->cf - p->pc, lock = p->moved ? 3 : 20;
++		if (dr * dr + dc * dc > lock * lock) {
++			p->moved = true;
++			p->pr = p->rf;
++			p->pc = p->cf;
++		} else if (p->sent) {
++			continue;
++		}
++		thp_send(f, true, R, C, flip, report);
++	}
++	return found;
++}
++
+ static void
+ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ {
+ 	const uint32_t R = gdx_drv, C = gdx_sen, N = R * C;
+ 	uint32_t foff = 0, rs = 0;
+-	int be = 0, ndump = 26, nev = 30, report = 0, fsign = 0;
++	int be = 0, ndump = 0, nev = 0, report = 0, fsign = 0;
+ 	PE_parse_boot_argn("rodinthpreport", &report, sizeof(report));
+ 	PE_parse_boot_argn("rodinthpoff", &foff, sizeof(foff));
+ 	PE_parse_boot_argn("rodinthprs", &rs, sizeof(rs));
+@@ -831,11 +1152,9 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 		rs = inner;
+ 	}
+ 	const uint32_t span = N ? ((outer - 1) * rs + inner) * 2 : 0;     /* bytes of node data */
+-	bool down[GDX_FINGERS] = { false }, edge[GDX_FINGERS] = { false };
+-	int32_t lx[GDX_FINGERS] = { 0 }, ly[GDX_FINGERS] = { 0 };
+-	int32_t lrf[GDX_FINGERS] = { 0 }, lcf[GDX_FINGERS] = { 0 };    /* last position, nodes x256 */
+-	uint32_t held[GDX_FINGERS] = { 0 };
+-	uint32_t polls = 0, frames = 0, bad = 0, nomut = 0, reports = 0, downs = 0, ups = 0, peaks_seen = 0;
++	uint32_t polls = 0, frames = 0, bad = 0, nomut = 0, reports = 0, last_touch = 0, need = 0, rep_frames = 0;
++	bool got = false;
++	uint64_t rep_at = mach_absolute_time();
+ 	uint32_t dumps = 0, next_dump = 0, last_ev = 0, hops = 0, slot_next = 0, cur_freq = 0, freq_logs = 0;
+ 	int32_t noise16 = 16 * 20, sign = fsign > 0 ? 1 : (fsign < 0 ? -1 : 0), maxpos = 0, maxneg = 0, thr = thr_min;
+ 	int32_t cand = 0;
+@@ -845,7 +1164,7 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 
+ 	printf("RODIN TOUCH: THP: %ux%u nodes, frames at 0x%x, head %u, mutual %u bytes\n", R, C, gdx_frame_addr,
+ 	    gdx_frame_head_len, gdx_mutual_len);
+-	printf("RODIN THP v19: nodes %s %u, row stride %u, %s rows, %s-endian; threshold min %d, sign %d, report %d, "
++	printf("RODIN THP v20: nodes %s %u, row stride %u, %s rows, %s-endian; threshold min %d, sign %d, report %d, "
+ 	    "dumps %d + %d\n", foff ? "at offset" : "from block 0x0a, offset", foff ? foff : 12, rs,
+ 	    layout ? "sensor" : "drive", be ? "big" : "little", thr_min, sign, report, ndump, nev);
+ 	if (N == 0 || N > THP_MAX_NODES || C < 2 * THP_SEGS || C / THP_SEGS + 1 > THP_MAP_COLS || rs < inner ||
+@@ -855,13 +1174,22 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 		return;
+ 	}
+ 	for (;;) {
+-		rodin_wait_ms(8);
++		/* 0368: the chip makes a frame every 7.4 ms (135 Hz). In use: 3 ms after the last one, then every ms;
++		 * untouched for about 2 s: every 8 ms. */
++		rodin_wait_ms(frames - last_touch > 250 ? 8 : (got ? 3 : 1));
++		got = false;
+ 		polls++;
+-		if (polls % 250 == 0 && reports < 120) {
++		if (frames - rep_frames >= 500 && reports < 120) {
++			uint64_t now = mach_absolute_time(), ns = 0;
++			absolutetime_to_nanoseconds(now - rep_at, &ns);
++			const uint32_t rate = ns ? (uint32_t)((uint64_t)(frames - rep_frames) * 1000000000ULL / ns) : 0;
++			rep_at = now;
++			rep_frames = frames;
+ 			reports++;
+ 			printf("RODIN TOUCH: THP %u polls, %u frames, %u bad, %u without mutual, freq %u (%u hops), sign %d, "
+-			    "max +%d/-%d, noise %d, thr %d, peaks %u, downs %u, ups %u\n", polls, frames, bad, nomut, cur_freq,
+-			    hops, sign, maxpos, -maxneg, noise16 / 16, thr, peaks_seen, downs, ups);
++			    "max +%d/-%d, noise %d, thr %d, peaks %u, downs %u, ups %u, %u frames/s, bridged %u, merged %u, "
++			    "grips %u\n", polls, frames, bad, nomut, cur_freq, hops, sign, maxpos, -maxneg, noise16 / 16, thr,
++			    thp_peaks_seen, thp_downs, thp_ups, rate, thp_bridged, thp_merged, thp_grips);
+ 			maxpos = maxneg = 0;
+ 		}
+ 		if (gdx_read(gdx_frame_addr, thp_frame, 8) || !(thp_frame[0] & 0x80)) {
+@@ -874,6 +1202,10 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 		if (foff && flen < foff + span) {
+ 			flen = foff + span;
+ 		}
++		/* 0368: only up to the end of the node data once its place is known (1.7 of 2.5 KB); dumps take it all. */
++		if (need && (int)dumps >= ndump && evdumps >= nev) {
++			flen = MIN(flen, need);
++		}
+ 		if (gdx_read(gdx_frame_addr, thp_frame, flen)) {
+ 			bad++;
+ 			continue;
+@@ -888,6 +1220,7 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 			continue;
+ 		}
+ 		frames++;
++		got = true;
+ 		if ((int)dumps < ndump && polls >= next_dump) {
+ 			next_dump = polls + 1000;
+ 			thp_dump_raw(++dumps, frames, polls, flen, false);
+@@ -897,11 +1230,12 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 		if (!foff) {
+ 			for (uint32_t o = gdx_frame_head_len; o + 4 <= flen;) {
+ 				uint32_t ln = thp_frame[o] | (thp_frame[o + 1] << 8), ty = thp_frame[o + 2] | (thp_frame[o + 3] << 8);
+-				if (ln < 4 || o + ln > flen) {
++				if (ln < 4 || o + ln > GDX_MAX_LEN) {
+ 					break;
+ 				}
+-				if (ty == 0x0a && ln >= 12 + span) {
++				if (ty == 0x0a && ln >= 12 + span && o + 12 + span <= flen) {
+ 					mo = o + 12;
++					need = mo + span;
+ 					fq = thp_frame[o + 6] | (thp_frame[o + 7] << 8);
+ 					break;
+ 				}
+@@ -909,6 +1243,7 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 			}
+ 		}
+ 		if (!mo) {
++			need = 0;               /* it may have moved: the next frame is read whole */
+ 			if (nomut++ < 3) {
+ 				printf("RODIN TOUCH: THP frame %u has no mutual block (len %u)\n", frames, flen);
+ 			}
+@@ -985,154 +1320,19 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 				cand_n = 0;
+ 			}
+ 		}
+-		int32_t sg = sign ? sign : 1, fmax = sg > 0 ? fpos : -fneg;
+-		/* Peaks: local maxima above the threshold, the THP_PEAKS strongest. */
+-		uint32_t pk[THP_PEAKS];
+-		int32_t pv[THP_PEAKS];
+-		uint32_t np = 0;
+-		const int32_t tlow = thr / 2;
+-		if (sign && fmax > tlow) {
+-			for (uint32_t r = 0; r < R; r++) {
+-				for (uint32_t c = 0; c < C; c++) {
+-					uint32_t i = r * C + c;
+-					int32_t v = sg * thp_d[i];
+-					if (v <= tlow) {
+-						continue;
+-					}
+-					bool top = true;
+-					for (int dr = -1; dr <= 1 && top; dr++) {
+-						for (int dc = -1; dc <= 1; dc++) {
+-							int rr = (int)r + dr, cc = (int)c + dc;
+-							if ((dr || dc) && rr >= 0 && cc >= 0 && rr < (int)R && cc < (int)C) {
+-								uint32_t j = (uint32_t)rr * C + (uint32_t)cc;
+-								int32_t w = sg * thp_d[j];
+-								if (w > v || (w == v && j < i)) {
+-									top = false;
+-									break;
+-								}
+-							}
+-						}
+-					}
+-					if (!top) {
+-						continue;
+-					}
+-					uint32_t at;
+-					if (np < THP_PEAKS) {
+-						at = np++;
+-					} else if (v > pv[THP_PEAKS - 1]) {
+-						at = THP_PEAKS - 1;     /* replaces the weakest */
+-					} else {
+-						continue;
+-					}
+-					pk[at] = r * 256 + c;
+-					pv[at] = v;
+-					for (uint32_t q = at; q > 0 && pv[q] > pv[q - 1]; q--) {     /* keep sorted */
+-						uint32_t tk = pk[q]; int32_t tv = pv[q];
+-						pk[q] = pk[q - 1]; pv[q] = pv[q - 1];
+-						pk[q - 1] = tk; pv[q - 1] = tv;
+-					}
+-				}
+-			}
++		uint32_t np = thp_track(R, C, sign, thr, flip, report != 0);
++		if (np) {
++			last_touch = frames;
+ 		}
+ 		/* The baseline follows: untouched nodes at 1/64 per frame, touched ones at 1/1024 (a stuck
+-		 * phantom fades in seconds). Noise: the frame's largest residual while nothing is touched. */
++		 * phantom fades in seconds), a finger's at 1/4096 (0368: a finger held still lost half in 5 s). Noise: the frame's largest residual while nothing is touched. */
+ 		for (uint32_t i = 0; i < N; i++) {
+ 			int32_t a = sign ? sign * thp_d[i] : (thp_d[i] < 0 ? -thp_d[i] : thp_d[i]);
+-			base[i] += (thp_raw[i] * 16 - base[i]) / (a < thr / 2 ? 64 : 1024);
++			base[i] += (thp_raw[i] * 16 - base[i]) / (a < thr / 2 ? 64 : (a < 300 ? 1024 : 4096));
+ 		}
+ 		if (np == 0) {
+ 			noise16 += (MIN(famp, thr_min) * 16 - noise16) / 32;     /* so thr stays <= 2 x thr_min */
+ 		}
+-		peaks_seen += np;
+-		/* Centroids, then match to the fingers of the last frame. */
+-		bool seen[GDX_FINGERS] = { false };
+-		for (uint32_t q = 0; q < np; q++) {
+-			int r0 = (int)(pk[q] >> 8), c0 = (int)(pk[q] & 0xff);
+-			int64_t sw = 0, sr = 0, sc = 0;
+-			for (int dr = -1; dr <= 1; dr++) {
+-				for (int dc = -1; dc <= 1; dc++) {
+-					int rr = r0 + dr, cc = c0 + dc;
+-					if (rr < 0 || cc < 0 || rr >= (int)R || cc >= (int)C) {
+-						continue;
+-					}
+-					int32_t w = sg * thp_d[(uint32_t)rr * C + (uint32_t)cc];
+-					if (w > 0) {
+-						sw += w;
+-						sr += (int64_t)w * rr;
+-						sc += (int64_t)w * cc;
+-					}
+-				}
+-			}
+-			int32_t rf = (int32_t)(sw ? (sr * 256 + sw / 2) / sw : r0 * 256);  /* nodes x256 */
+-			int32_t cf = (int32_t)(sw ? (sc * 256 + sw / 2) / sw : c0 * 256);
+-			/* nearest finger of the last frame within 3 nodes, else a free id */
+-			int best = -1;
+-			int64_t bd = (int64_t)(3 * 256) * (3 * 256);
+-			for (int f = 0; f < (int)GDX_FINGERS; f++) {
+-				if (down[f] && !seen[f]) {
+-					int64_t dx = rf - lrf[f], dy = cf - lcf[f], dd = dx * dx + dy * dy;
+-					if (dd < bd) {
+-						bd = dd;
+-						best = f;
+-					}
+-				}
+-			}
+-			if (best < 0 && (pv[q] <= thr + thr / 2 || pv[q] * 4 < pv[0])) {
+-				continue;       /* not a new touch: below the threshold, or a ghost of a stronger one */
+-			}
+-			if (best < 0) {
+-				for (int f = 0; f < (int)GDX_FINGERS && best < 0; f++) {
+-					if (!down[f] && !seen[f]) {
+-						best = f;
+-					}
+-				}
+-			}
+-			if (best < 0) {
+-				continue;
+-			}
+-			int64_t fx = (((int64_t)rf + 128) << 16) / (int64_t)(R * 256);
+-			int64_t fy = (((int64_t)cf + 128) << 16) / (int64_t)(C * 256);
+-			if (flip & 4) {
+-				int64_t t = fx; fx = fy; fy = t;
+-			}
+-			if (flip & 1) {
+-				fx = 65535 - fx;
+-			}
+-			if (flip & 2) {
+-				fy = 65535 - fy;
+-			}
+-			int32_t nx = (int32_t)MIN(MAX(fx, 0), 65535), ny = (int32_t)MIN(MAX(fy, 0), 65535);
+-			if (!down[best]) {
+-				edge[best] = nx < 2900 || nx > 65536 - 2900 || ny < 1310 || ny > 65536 - 1310;
+-				held[best] = 0;
+-				if (downs++ < 200) {
+-					printf("RODIN TOUCH: THP down id %d at node %d,%d (%d.%02d, %d.%02d) value %d thr %d -> %d,%d/65536\n",
+-					    best, r0, c0, rf / 256, (rf % 256) * 100 / 256, cf / 256, (cf % 256) * 100 / 256,
+-					    pv[q], thr, nx, ny);
+-				}
+-			}
+-			seen[best] = true;
+-			down[best] = true;
+-			held[best]++;
+-			lrf[best] = rf;
+-			lcf[best] = cf;
+-			lx[best] = nx;
+-			ly[best] = ny;
+-			if (report && held[best] >= 2) {       /* from the second frame on */
+-				sweet_hid_touch_norm(best, 1, nx, ny, edge[best]);
+-			}
+-		}
+-		for (int f = 0; f < (int)GDX_FINGERS; f++) {
+-			if (down[f] && !seen[f]) {
+-				down[f] = false;
+-				if (ups++ < 200) {
+-					printf("RODIN TOUCH: THP up id %d after %u frames at %d,%d/65536\n", f, held[f], lx[f], ly[f]);
+-				}
+-				if (report && held[f] >= 2) {
+-					sweet_hid_touch_norm(f, 0, lx[f], ly[f], edge[f]);
+-				}
+-			}
+-		}
+ 	}
+ }
+ 

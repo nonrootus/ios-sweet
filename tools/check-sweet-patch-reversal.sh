@@ -423,3 +423,6 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0367-rodin-display-refresh.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: IOMFBDisplayRefresh published %u' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'backboardd requested IOMFBDisplayRefresh' > /dev/null
+# 0368 (rodin): the touch tracker: a fast finger stays one, a lost frame is bridged, the chip is read at its own rate.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0368-rodin-touch-tracker.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '%u frames/s, bridged %u, merged %u' > /dev/null

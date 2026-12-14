@@ -1,0 +1,259 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index b152bf0..634b4c7 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -365,10 +365,79 @@ table_cpu(uint64_t pa)
+ 	return (uint64_t *)(table_va + (pa - table_pa));
+ }
+ 
++/* 0371: a level 2 entry maps 2 MiB at once (type 1, "block"; a table is 3). A linear full-screen image has each row of
++ * a tile in another 4 KiB page; the pass that writes one took as long at 260 MHz as at 832 (xnu135), so it waits for the
++ * memory, address translation included. */
++static constexpr uint64_t kBlock = 2ULL << 20;
++static uint32_t blocks_mapped, blocks_split;
++
++/* the level 2 entry for va, the tables above it made when make */
++static uint64_t *
++pde(RMVm *vm, uint64_t va, bool make)
++{
++	uint64_t t = vm->l0_pa;
++	for (int level = 0; level < 2; level++) {
++		uint64_t *e = table_cpu(t) + ((va >> (39 - 9 * level)) & 511);
++		if (!(*e & 1)) {
++			uint64_t n = make ? table_alloc() : 0;
++			if (!n) {
++				return NULL;
++			}
++			*e = n | 3;
++			rodin_mali_cpu_to_gpu(t + ((va >> (39 - 9 * level)) & 511) * 8, 8);
++		}
++		t = *e & kPteAddr;
++	}
++	return table_cpu(t) + ((va >> 21) & 511);
++}
++
++static void
++pde_set(uint64_t *e, uint64_t v)
++{
++	*e = v;
++	rodin_mali_cpu_to_gpu(table_pa + ((uint8_t *)e - table_va), 8);
++}
++
++/* a block that is to change in part: the same 2 MiB as a table of pages first */
++static bool
++pde_split(uint64_t *e)
++{
++	if ((*e & 3) != 1) {
++		return true;
++	}
++	const uint64_t n = table_alloc(), block = *e;
++	if (!n) {
++		return false;
++	}
++	uint64_t *p = table_cpu(n);
++	for (uint32_t i = 0; i < 512; i++) {
++		p[i] = (block + i * 4096ULL) | 3;
++	}
++	rodin_mali_cpu_to_gpu(n, 4096);
++	pde_set(e, n | 3);
++	blocks_split++;
++	return true;
++}
++
+ /* the leaf entry for va, tables made on the way when make */
+ static uint64_t *
+ pte(RMVm *vm, uint64_t va, bool make)
+ {
++	uint64_t *d = pde(vm, va, make);
++	if (!d) {
++		return NULL;
++	}
++	if ((*d & 3) == 1) {
++		if (make) {
++			if (!pde_split(d)) {
++				return NULL;
++			}
++		} else {
++			static uint64_t inside;         /* for reading only (under dev_lock) */
++			inside = (*d + (va & (kBlock - 4096))) | 3;
++			return &inside;
++		}
++	}
+ 	uint64_t t = vm->l0_pa;
+ 	for (int level = 0; level < 3; level++) {
+ 		uint64_t *e = table_cpu(t) + ((va >> (39 - 9 * level)) & 511);
+@@ -394,7 +463,7 @@ table_tree_free(uint64_t t, int level)
+ 	if (level < 3) {
+ 		uint64_t *e = table_cpu(t);
+ 		for (int i = 0; i < 512; i++) {
+-			if (e[i] & 1) {
++			if ((e[i] & 3) == 3) {          /* 0371: not a block */
+ 				table_tree_free(e[i] & kPteAddr, level + 1);
+ 			}
+ 		}
+@@ -460,6 +529,8 @@ static uint32_t user_attr_index = 6;
+  * every vertex at (0,0)); cached mappings with the flush before each job drew (xnu64).
+  */
+ static int user_wc = 0;
++/* 0371: rodingpublocks=0: 4 KiB pages only, as before */
++static int user_blocks = 1;
+ /*
+  * What the GPU writes does not leave the CPU's lines (xnu66: frame 2 read back as frame 1, the CA test's first
+  * case as the previous context's picture), and Mesa's gallium driver does no cache maintenance of its own. So the
+@@ -480,9 +551,24 @@ vm_map(RMVm *vm, uint64_t va, RMBo *bo, uint64_t off, uint64_t size, uint32_t fl
+ 	}
+ 	/* UNCACHED, else coherent (ACE-Lite: write-back, outer shareable) */
+ 	attrs |= (flags & 4) ? 5ULL << 2 : ((uint64_t)(user_attr_index & 7) << 2 | 2ULL << 8);
++	uint64_t old[16];               /* tables that blocks replaced: free once the GPU has forgotten them */
++	uint32_t nold = 0;
+ 	for (uint64_t p = 0; p < size; p += 4096) {
+ 		IOByteCount len = 0;
+ 		addr64_t pa = bo->mem->getPhysicalSegment(off + p, &len, kIOMemoryMapperNone);
++		if (pa && !((pa | (va + p)) & (kBlock - 1)) && len >= kBlock && size - p >= kBlock && nold < 16) {
++			uint64_t *d = pde(vm, va + p, true);
++			if (!d) {
++				return ENOMEM;
++			}
++			if ((*d & 3) == 3) {
++				old[nold++] = *d & kPteAddr;
++			}
++			pde_set(d, (pa & kPteAddr) | (attrs & ~3ULL) | 1);
++			blocks_mapped++;
++			p += kBlock - 4096;
++			continue;
++		}
+ 		uint64_t *e = pte(vm, va + p, true);
+ 		if (!pa || !e) {
+ 			return ENOMEM;
+@@ -493,6 +579,9 @@ vm_map(RMVm *vm, uint64_t va, RMBo *bo, uint64_t off, uint64_t size, uint32_t fl
+ 		}
+ 	}
+ 	mmu_flush(vm->as, va, size);
++	while (nold) {
++		table_free(old[--nold]);
++	}
+ 	return 0;
+ }
+ 
+@@ -500,6 +589,22 @@ static void
+ vm_unmap(RMVm *vm, uint64_t va, uint64_t size)
+ {
+ 	for (uint64_t p = 0; p < size; p += 4096) {
++		uint64_t *d = pde(vm, va + p, false);
++		if (!d || !*d) {                /* nothing in these 2 MiB */
++			p += kBlock - 4096 - ((va + p) & (kBlock - 1));
++			continue;
++		}
++		if ((*d & 3) == 1) {
++			if (!((va + p) & (kBlock - 1)) && size - p >= kBlock) {
++				pde_set(d, 0);
++				p += kBlock - 4096;
++				continue;
++			}
++			if (!pde_split(d)) {
++				pde_set(d, 0);          /* no table left: better nothing than memory that is gone */
++				continue;
++			}
++		}
+ 		uint64_t *e = pte(vm, va + p, false);
+ 		if (e) {
+ 			*e = 0;
+@@ -509,11 +614,37 @@ vm_unmap(RMVm *vm, uint64_t va, uint64_t size)
+ 	mmu_flush(vm->as, va, size);
+ }
+ 
++/*
++ * 0371: wired memory in one piece, aligned to 2 MiB, for a big buffer; NULL if there is none (the caller takes scattered
++ * pages). Looking for it walks the free pages, so it gives up for good after four times over 8 ms.
++ */
++static uint32_t big_made, big_failed, big_slow, big_longest;
++IOBufferMemoryDescriptor *
++rodin_big_buffer(IOOptionBits options, uint64_t size)
++{
++	if (!user_blocks || big_slow >= 4) {
++		return NULL;
++	}
++	const uint64_t t0 = mach_absolute_time();
++	IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options, size, kBlock);
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	const uint32_t us = (uint32_t)(ns / 1000);
++	big_longest = us > big_longest ? us : big_longest;
++	big_slow += us > 8000;
++	big_made += m != NULL;
++	big_failed += m == NULL;
++	return m;
++}
++
+ static bool
+ bo_alloc(RMBo *bo, uint64_t size, RodinMaliUserClient *owner)
+ {
+ 	size = (size + 0x3fff) & ~0x3fffULL;
+-	bo->mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, size, 16384);
++	bo->mem = size >= 2 * kBlock ? rodin_big_buffer(kIODirectionInOut, size) : NULL;        /* 0371 */
++	if (!bo->mem) {
++		bo->mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, size, 16384);
++	}
+ 	if (!bo->mem) {
+ 		return false;
+ 	}
+@@ -913,7 +1044,7 @@ RodinMaliUserClient::devQuery(dev_query *q)
+ 		size = 4;
+ 		break;
+ 	case 4:
+-		u.mmu = 1ULL << 12;
++		u.mmu = 1ULL << 12 | (user_blocks ? kBlock : 0);        /* 0371: Mesa aligns big buffers to it */
+ 		size = 8;
+ 		break;
+ 	default:
+@@ -2567,6 +2698,8 @@ call_report(uint64_t now)
+ 		    "%llu us, odd %llu; DRAM %u Mbps (0x%08x)\n", jt.jobs, jt.run / 13, jt.of[0], jt.of[1], jt.of[2], jt.of[3],
+ 		    jt.of[4], jt.of[5], jt.longest / 13, jt.before / 13, jt.after / 13, jt.late / 13, jt.idle / 13, jt.odd, rate,
+ 		    raw);
++		IOLog("RODIN MALI GPU: 2 MiB blocks: %u mapped, %u split; big buffers %u made, %u not, the longest %u us, %u over "
++		    "8 ms\n", blocks_mapped, blocks_split, big_made, big_failed, big_longest, big_slow);
+ 		for (uint32_t i = 0; i < kPassBuckets; i++) {
+ 			const auto &p = jt.passes[i];
+ 			if (p.count) {
+@@ -2961,6 +3094,7 @@ RodinMaliStart(void)
+ 	(void)PE_parse_boot_argn("rodingpustats", &call_stats, sizeof(call_stats));
+ 	(void)PE_parse_boot_argn("rodingpuorder", &submit_order, sizeof(submit_order));
+ 	(void)PE_parse_boot_argn("rodingpudepth", &submit_depth, sizeof(submit_depth));
++	(void)PE_parse_boot_argn("rodingpublocks", &user_blocks, sizeof(user_blocks));
+ 	(void)PE_parse_boot_argn("rodingpubind", &bind_cores, sizeof(bind_cores));
+ 	(void)PE_parse_boot_argn("rodingpuspin", &wait_spin, sizeof(wait_spin));
+ 	(void)PE_parse_boot_argn("rodingpusurf", &surface_buffers, sizeof(surface_buffers));
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7b12209..88b97e4 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -855,8 +855,14 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+-			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			/* 0371: full-screen surfaces in one piece: the GPU maps them in 2 MiB blocks */
++			if (s->width >= 1000 && s->height >= 2000 && s->allocSize >= (4u << 20)) {
++				mem = rodin_big_buffer(kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize);
++			}
++			if (mem == NULL) {
++				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++				    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			}
+ 		}
+ 		if (mem == NULL) {
+ 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 0cdb1cc..687aa49 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -64,4 +64,8 @@ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ 
+ #endif /* SWEET */
++/* RodinMali.cpp, 0371: wired memory in one piece for the GPU's 2 MiB blocks, or NULL */
++class IOBufferMemoryDescriptor;
++IOBufferMemoryDescriptor *rodin_big_buffer(IOOptionBits options, uint64_t size);
++
+ #endif /* _SWEET_SURFACE_H */

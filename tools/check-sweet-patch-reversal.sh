@@ -369,7 +369,8 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0352 (rodin): samples what the bound render thread does (rodinprof=1); shows the GPU's operating points and raises
 # the GPU's clock only when asked (rodingpumhz=N), with a temperature guard.
 # 0354 changed these files of 0352.
-git -C dxb/xnu apply --reverse --check --exclude=osfmk/arm/rtclock.c --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0352-rodin-render-thread-sampler-gpu-points.patch"
+# 0372 changed 0352's rodin_input.c.
+git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c --exclude=osfmk/arm/rtclock.c --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0352-rodin-render-thread-sampler-gpu-points.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PROF: image 0x%llx' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN GPU: operating points' > /dev/null
 # 0353 (rodin): waits for the GPU look every 20 us, then nap 100 us (rodingpuspin, rodingpunap), not 1 ms.
@@ -418,7 +419,8 @@ git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/SweetFramebuff
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: OVL0 highest row %u' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'input %u swaps, grouped %u' > /dev/null
 # 0366 groups completed jobs by their Panfrost framebuffer state.
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0366-rodin-mali-pass-times.patch"
+# 0371 changed 0366's RodinMali.cpp.
+git -C dxb/xnu apply --reverse --check --exclude=iokit/Kernel/arm/RodinMali.cpp "$GITHUB_WORKSPACE/xnu/patches/0366-rodin-mali-pass-times.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: pass %u/%08x jobs %u ticks %llu' > /dev/null
 # 0367 publishes both forms of the interval after the 120 Hz scan probe succeeds.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0367-rodin-display-refresh.patch"
@@ -433,3 +435,9 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0369-rodin
 # 0370 (rodin): the copy to the panel in step with the overlay's scan-out.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0370-rodin-scanout-step.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: scan-out: %u copies started at rows' > /dev/null
+# 0371 (rodin): 2 MiB blocks in the GPU's page tables, big buffers in one piece.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0371-rodin-mali-blocks.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '2 MiB blocks: %u mapped, %u split' > /dev/null
+# 0372 (rodin): the GPU's clock follows heat step by step and rests on a still screen.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0372-rodin-gpu-governor.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'clock: %u changes so far, %u rests' > /dev/null

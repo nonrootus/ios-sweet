@@ -1,0 +1,149 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 66d9930..4a5e98d 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -3213,9 +3213,52 @@ rodin_gpu_shared_dump(const char *tag)
+  * 27/28 regulator voltage, 45/46 ceiling/floor, 47 who set the ceiling, 12 temperature. The table's place in the shared
+  * block depends on the firmware's structure, so it is looked for: rows of 6 words, frequency falling, voltage sane.
+  * rodingpumhz=N (absent: the row is left alone): the slowest row of at least N MHz, reached row by row, each step
+- * checked; any surprise goes back to the last row and stops. Guard every 2 s: the last row while the GPU is at 75 C
+- * or the battery above 43 C, again below 65 C and 39 C. The GPUEB keeps its own limits whatever is asked.
++ * checked; any surprise goes back to the last row and stops. The GPUEB keeps its own limits whatever is asked.
++ * 0372: that row is the fastest one ever asked for. From 75 C on two rows (52 MHz) less every half second, one more again
++ * at 72 C and below; the last row at 82 C or with the battery above 43 C, until 65 C and 39 C. (Before, 75 C meant the last
++ * row at once: xnu135 went from 100 to 55 frames a second for the rest of the run.) Nothing much to draw for 1.5 s:
++ * 520 MHz, and back within a frame or two.
+  */
++struct rodin_gpu_gov {
++	uint32_t goal, last, calm;      /* rows: the fastest allowed, the slowest, the one for a still screen */
++	uint32_t cap;                   /* the fastest the heat allows now */
++	uint32_t quiet;                 /* half seconds with little to draw */
++	bool hot, idle;
++};
++
++/* each half second: what the heat allows */
++static void
++rodin_gpu_gov_heat(struct rodin_gpu_gov *g, int temp, uint32_t dk)
++{
++	if (temp >= 82 || dk > 3162) {
++		g->hot = true;
++	} else if (g->hot && temp < 65 && dk < 3121) {
++		g->hot = false;
++	}
++	if (g->hot) {
++		g->cap = g->last;
++	} else if (temp >= 75) {
++		g->cap = MIN(g->cap + 2, g->last);
++	} else if (temp <= 72 && g->cap > g->goal) {
++		g->cap--;
++	}
++}
++
++/* busy: per cent of the last stretch the GPU worked, -1 not known; whole: the stretch was a half second */
++static uint32_t
++rodin_gpu_gov_row(struct rodin_gpu_gov *g, int busy, bool whole)
++{
++	if (busy < 0 || busy > 25) {
++		g->idle = false;
++		g->quiet = 0;
++	} else if (whole) {
++		g->quiet = busy < 12 ? g->quiet + 1 : 0;
++		g->idle = g->idle || g->quiet >= 3;
++	}
++	return g->idle ? MAX(g->cap, g->calm) : g->cap;
++}
++
++extern uint64_t rodin_mali_worked(void);
+ static uint32_t rodin_gpu_table;        /* word index of row 0, 0: not found */
+ 
+ static uint32_t
+@@ -3304,24 +3347,46 @@ rodin_gpu_opp_run(void)
+ 	}
+ 	rodin_gpu_opp_show("raised");
+ 	rodin_gpu_ipi_quiet = true;
+-	bool hot = false, was_ok = true;
+-	for (uint32_t n = 1;; n++) {
+-		rodin_wait_ms(2000);
+-		/* asked again each time: GPUEB reads its temperature when it is asked for a row */
+-		bool ok = rodin_gpu_opp_commit(hot ? last : goal);
+-		int temp = (int)rodin_gpu_word(12);
+-		uint32_t dk = rodin_batt_dk;
+-		if (ok != was_ok || n % 15 == 0) {
+-			rodin_gpu_opp_show(ok ? (hot ? "hot" : "guard") : "not as asked");
++	struct rodin_gpu_gov g = { .goal = goal, .last = last, .calm = MIN(MAX(goal, 30), last), .cap = goal };
++	bool was_ok = true;
++	uint32_t row = goal, told = 0, ms = 0, n = 0, changes = 0, idles = 0;
++	uint64_t worked = rodin_mali_worked(), at = mach_absolute_time(), worked5 = worked, at5 = at;
++	for (;;) {
++		const uint32_t step = g.idle ? 16 : 100;
++		rodin_wait_ms(step);
++		ms += step;
++		const bool half = ms >= 500;
++		uint64_t w = rodin_mali_worked(), now = mach_absolute_time();
++		/* the counter and mach time both tick at 13 MHz here */
++		int busy = w && now > at ? (int)MIN((w - worked) * 100 / (now - at), 100) : -1;
++		worked = w;
++		at = now;
++		if (half) {
++			ms = 0;
++			busy = w && now > at5 ? (int)MIN((w - worked5) * 100 / (now - at5), 100) : -1;
++			worked5 = w;
++			at5 = now;
++			rodin_gpu_gov_heat(&g, (int)rodin_gpu_word(12), rodin_batt_dk);
++		}
++		const bool was_idle = g.idle;
++		const uint32_t want = rodin_gpu_gov_row(&g, busy, half);
++		idles += g.idle && !was_idle;
++		if (want == row && !half) {
++			continue;
++		}
++		changes += want != row;
++		/* asked again each half second: GPUEB reads its temperature when it is asked for a row */
++		bool ok = rodin_gpu_opp_commit(want);
++		if (ok != was_ok || (half && ++n % 60 == 0)) {
++			rodin_gpu_opp_show(ok ? (g.hot ? "hot" : "guard") : "not as asked");
++			printf("RODIN GPU: clock: %u changes so far, %u rests, the heat allows row %u\n", changes, idles, g.cap);
+ 		}
+ 		was_ok = ok;
+-		if (!hot && (temp >= 75 || dk > 3162)) {
+-			hot = true;
+-			printf("RODIN GPU: GPU %d C, battery %u.%u K: the last row\n", temp, dk / 10, dk % 10);
+-		} else if (hot && temp < 65 && dk < 3121) {
+-			hot = false;
+-			printf("RODIN GPU: GPU %d C: row %u again\n", temp, goal);
++		if (want != row && g.cap != g.goal && !g.idle && told++ < 60) {
++			printf("RODIN GPU: GPU %d C, battery %u.%u K: row %u, %u MHz\n", (int)rodin_gpu_word(12),
++			    rodin_batt_dk / 10, rodin_batt_dk % 10, want, rodin_gpu_word(rodin_gpu_table + 6 * want) / 1000);
+ 		}
++		row = want;
+ 	}
+ }
+ 
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 634b4c7..af854d4 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -1785,6 +1785,15 @@ static struct {
+ 	RMPassTimes passes[kPassBuckets];
+ } job_times;
+ 
++/* 0372: the GPU's working time so far, in ticks of 13 MHz (rodingpustats=1; else 0), for the clock's governor */
++static volatile uint64_t gpu_worked;
++extern "C" uint64_t rodin_mali_worked(void);
++extern "C" uint64_t
++rodin_mali_worked(void)
++{
++	return gpu_worked;
++}
++
+ static inline uint64_t
+ gpu_clock(void)
+ {
+@@ -1815,6 +1824,7 @@ job_timed(RMGroup *g, RMQueue *q, const RMJob *j)
+ 	job_times.jobs++;
+ 	job_times.before += t[1] - t[0];
+ 	job_times.run += run;
++	gpu_worked += run;
+ 	pass_time(job_times.passes, j->pass, run);
+ 	job_times.after += t[3] - t[2];
+ 	if (q->last_end) {

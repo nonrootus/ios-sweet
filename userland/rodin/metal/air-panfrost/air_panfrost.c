@@ -37,6 +37,7 @@
 #include "util/simple_mtx.h"
 
 #include "pan_public.h"
+#include "pan_resource.h"          /* rodin: the working copies of surfaces */
 #include "pipe/p_context.h"
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
@@ -56,6 +57,8 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/types.h>
+#include <sys/sysctl.h>
 
 /* ---- the objects ---------------------------------------------------------------------------- */
 
@@ -421,9 +424,216 @@ struct rwa_texture {
    struct pipe_sampler_view *view;  /* what a dispatch samples it through, made on first use */
    const struct rwa_pixel_format *fmt;
    struct rwa_texture_shape shape;
+   struct rwa_surface *surface;     /* rodin: the full-screen IOSurface this is, see below */
    bool swizzled;                   /* rodin: Metal's swizzle of the channels, for the sampler view */
    unsigned char swizzle[4];        /* PIPE_SWIZZLE_* for r, g, b, a */
 };
+
+/* ---- rodin: the working copy of a full-screen surface --------------------------------------------------------------
+ * An IOSurface is linear, and the GPU is slow at linear full-screen targets: CoreAnimation's pass over 1125x2436 took
+ * 2.8 ms with the surface as its target and 0.8 ms into an AFBC texture (xnu133's pass times), and there are about three
+ * such passes a frame. So the first pass that draws into such a surface makes an AFBC copy of it, every later use
+ * of the surface in this process goes to the copy, and the end of a command buffer (rwa_submit, rwa_finish) writes the
+ * part that changed to the surface once, for the display and for other processes. The copy lives as long as a texture of
+ * the surface does. All under the caller's lock (rwa_set_pipe_lock). Boot-arg metal_shadow=0: none. */
+struct rwa_surface {
+   struct rwa_surface *next;
+   struct rwa_device *device;
+   int id;
+   unsigned refs;                   /* the textures of it */
+   struct pipe_resource *linear;    /* the IOSurface's memory */
+   struct pipe_resource *copy;      /* the AFBC working copy, or NULL */
+   bool dirty;
+   struct pipe_scissor_state area;  /* what of the copy the surface does not have yet */
+   bool refused;
+};
+static struct rwa_surface *surfaces;
+static unsigned long long surface_stats[4];
+
+/* since the last call: working copies made, surfaces written, full-screen ones among them, textures of such surfaces */
+void
+rwa_surface_stats(unsigned long long out[4])
+{
+   memcpy(out, surface_stats, sizeof(surface_stats));
+   memset(surface_stats, 0, sizeof(surface_stats));
+}
+
+static struct panfrost_bo *
+surface_memory(struct pipe_resource *res)
+{
+   return pan_resource(res)->bo;
+}
+
+static bool
+surface_copies_on(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      char args[1024] = "";
+      size_t size = sizeof(args) - 1;
+      on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || strstr(args, "metal_shadow=0") == NULL;
+   }
+   return on != 0;
+}
+
+/* a texture just imported: joined with the others of the same surface */
+static void
+surface_join(struct rwa_texture *t, int id)
+{
+   const struct pipe_resource *r = t->res;
+   if (!surface_copies_on() || r->width0 < 1000 || r->height0 < 2000 || r->format != PIPE_FORMAT_B8G8R8A8_UNORM)
+      return;
+   surface_stats[3]++;
+   struct rwa_surface *s = surfaces;
+   while (s && !(s->device == t->device && s->id == id && s->linear->width0 == r->width0 &&
+                 s->linear->height0 == r->height0 && surface_memory(s->linear) == surface_memory(t->res)))
+      s = s->next;
+   if (!s) {
+      s = calloc(1, sizeof(*s));
+      if (!s)
+         return;
+      s->device = t->device;
+      s->id = id;
+      pipe_resource_reference(&s->linear, t->res);
+      s->next = surfaces;
+      surfaces = s;
+   }
+   s->refs++;
+   t->surface = s;
+}
+
+static void
+surface_write(struct rwa_surface *s)
+{
+   struct pipe_context *pipe = s->device->pipe;
+   const unsigned w = s->linear->width0, h = s->linear->height0;
+   /* whole tiles (64x64 at most), so that nothing of the surface has to be loaded first */
+   const unsigned x0 = s->area.minx & ~63u, y0 = s->area.miny & ~63u;
+   const unsigned x1 = MIN2(align(s->area.maxx, 64), w), y1 = MIN2(align(s->area.maxy, 64), h);
+   s->dirty = false;
+   if (x0 >= x1 || y0 >= y1)
+      return;
+   surface_stats[1]++;
+   surface_stats[2] += x0 == 0 && y0 == 0 && x1 == w && y1 == h;
+   struct pipe_blit_info b = { 0 };
+   b.src.resource = s->copy;
+   b.dst.resource = s->linear;
+   b.src.format = b.dst.format = s->linear->format;
+   u_box_2d(x0, y0, x1 - x0, y1 - y0, &b.src.box);
+   b.dst.box = b.src.box;
+   b.mask = PIPE_MASK_RGBA;
+   b.filter = PIPE_TEX_FILTER_NEAREST;
+   /* the scissor keeps the GPU's job to those tiles */
+   b.scissor_enable = true;
+   b.scissor = (struct pipe_scissor_state){ .minx = x0, .miny = y0, .maxx = x1, .maxy = y1 };
+   BITSET_CLEAR(pan_resource(s->linear)->valid.data, 0);
+   pipe->blit(pipe, &b);
+}
+
+/* the end of a command buffer: the surfaces get what was drawn into their copies */
+static void
+surfaces_write(struct rwa_device *device)
+{
+   for (struct rwa_surface **at = &surfaces, *s = *at; s; s = *at) {
+      if (s->device == device && s->dirty)
+         surface_write(s);
+      if (s->refs == 0 && !s->dirty) {
+         *at = s->next;
+         pipe_resource_reference(&s->copy, NULL);
+         pipe_resource_reference(&s->linear, NULL);
+         free(s);
+      } else {
+         at = &s->next;
+      }
+   }
+}
+
+static void
+surface_leave(struct rwa_texture *t)
+{
+   struct rwa_surface *s = t->surface;
+   t->surface = NULL;
+   if (!s || --s->refs || s->dirty)
+      return;                       /* a dirty one goes once it is written: surfaces_write */
+   for (struct rwa_surface **at = &surfaces; *at; at = &(*at)->next) {
+      if (*at == s) {
+         *at = s->next;
+         break;
+      }
+   }
+   pipe_resource_reference(&s->copy, NULL);
+   pipe_resource_reference(&s->linear, NULL);
+   free(s);
+}
+
+/* before a use of t->res: the working copy in its place, if there is one (a texture may be older than the copy) */
+static void
+surface_use(struct rwa_texture *t)
+{
+   struct rwa_surface *s = t ? t->surface : NULL;
+   if (!s || !s->copy || t->res == s->copy)
+      return;
+   pipe_sampler_view_reference(&t->view, NULL);
+   pipe_resource_reference(&t->res, s->copy);
+}
+
+/* t is about to be drawn into: a surface gets its working copy now, with what the surface holds */
+static void
+surface_target(struct rwa_texture *t)
+{
+   struct rwa_surface *s = t ? t->surface : NULL;
+   if (!s)
+      return;
+   if (!s->copy && !s->refused) {
+      struct pipe_context *pipe = s->device->pipe;
+      struct pipe_resource templ = {
+         .target = PIPE_TEXTURE_2D, .format = s->linear->format, .width0 = s->linear->width0,
+         .height0 = s->linear->height0, .depth0 = 1, .array_size = 1,
+         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET, .flags = PIPE_RESOURCE_FLAG_FRONTEND_PRIV,
+      };
+      s->copy = s->device->screen->resource_create(s->device->screen, &templ);
+      if (!s->copy) {
+         s->refused = true;
+      } else {
+         struct pipe_blit_info b = { 0 };
+         b.src.resource = s->linear;
+         b.dst.resource = s->copy;
+         b.src.format = b.dst.format = templ.format;
+         u_box_2d(0, 0, templ.width0, templ.height0, &b.src.box);
+         b.dst.box = b.src.box;
+         b.mask = PIPE_MASK_RGBA;
+         b.filter = PIPE_TEX_FILTER_NEAREST;
+         pipe->blit(pipe, &b);
+         surface_stats[0]++;
+      }
+   }
+   surface_use(t);
+}
+
+/* this part of t is written */
+static void
+surface_wrote(struct rwa_texture *t, unsigned minx, unsigned miny, unsigned maxx, unsigned maxy)
+{
+   struct rwa_surface *s = t ? t->surface : NULL;
+   if (!s || !s->copy || t->res != s->copy || minx >= maxx || miny >= maxy)
+      return;
+   if (!s->dirty) {
+      s->area = (struct pipe_scissor_state){ .minx = minx, .miny = miny, .maxx = maxx, .maxy = maxy };
+      s->dirty = true;
+      return;
+   }
+   s->area.minx = MIN2(s->area.minx, minx);
+   s->area.miny = MIN2(s->area.miny, miny);
+   s->area.maxx = MAX2(s->area.maxx, maxx);
+   s->area.maxy = MAX2(s->area.maxy, maxy);
+}
+
+static void
+surface_wrote_all(struct rwa_texture *t)
+{
+   if (t && t->surface)
+      surface_wrote(t, 0, 0, t->res->width0, t->res->height0);
+}
 
 /* rodin: a texture's sampler view template, its Metal swizzle composed in */
 static void
@@ -1340,6 +1550,9 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
             say(why, why_size, "%s reads texture %u, and nothing is bound there", name, src);
             return -1;
          }
+         surface_use(t);
+         if (r->kind == AIR_RESOURCE_IMAGE && r->write)
+            surface_wrote_all(t);
          if (r->kind == AIR_RESOURCE_TEXTURE) {
             /* made once and kept with the texture: a view of it serves every kernel that samples it */
             if (!t->view) {
@@ -1469,6 +1682,7 @@ rwa_dispatch(struct rwa_compute *compute, const struct rwa_bindings *bindings,
 int
 rwa_finish(struct rwa_device *device, char *why, size_t why_size)
 {
+   surfaces_write(device);
    return wait_for_gpu(device, "outstanding work", why, why_size);
 }
 
@@ -1477,6 +1691,7 @@ rwa_submit(struct rwa_device *device, void **out, char *why, size_t why_size)
 {
    struct pipe_fence_handle *fence = NULL;
    int64_t t0 = os_time_get_nano();
+   surfaces_write(device);
    device->pipe->flush(device->pipe, &fence, 0);
    finish_ms[0] += (os_time_get_nano() - t0) / 1e6;
    if (!fence) {
@@ -1764,6 +1979,7 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape, i
          free(texture);
          return NULL;
       }
+      surface_join(texture, surface_id);
       return texture;
    }
 
@@ -1791,6 +2007,7 @@ rwa_texture_destroy(struct rwa_texture *texture)
       return;
    pipe_sampler_view_reference(&texture->view, NULL);
    pipe_resource_reference(&texture->res, NULL);
+   surface_leave(texture);
    free(texture);
 }
 
@@ -1816,6 +2033,8 @@ rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t 
    t->view = NULL;
    t->res = NULL;
    pipe_resource_reference(&t->res, of->res);
+   if (t->surface)
+      t->surface->refs++;
    t->fmt = fmt;
    t->shape.pixel_format = mtl_format;
    return t;
@@ -1842,6 +2061,9 @@ texture_copy_texels(struct rwa_texture *texture, unsigned level, unsigned layer,
                     size_t stride, bool write, char *why, size_t why_size)
 {
    struct pipe_context *pipe = texture->device->pipe;
+   surface_use(texture);
+   if (write)
+      surface_wrote(texture, origin[0], origin[1], origin[0] + size[0], origin[1] + size[1]);
    struct pipe_resource *res = texture->res;
    if (res->nr_samples > 1) {
       say(why, why_size, "a multisample texture cannot be read or written by texel");
@@ -2155,6 +2377,9 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
                  size_t why_size)
 {
    struct pipe_context *pipe = src->device->pipe;
+   surface_use(src);
+   surface_use(dst);
+   surface_wrote(dst, dst_origin[0], dst_origin[1], dst_origin[0] + size[0], dst_origin[1] + size[1]);
    enum pipe_format sf = src->res->format, df = dst->res->format;
    struct pipe_box box;
 
@@ -2236,6 +2461,10 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
    struct pipe_box box;
    unsigned depth = MAX2(size[2], 1u);
 
+   surface_use(texture);
+   if (to_texture)
+      surface_wrote(texture, origin[0], origin[1], origin[0] + size[0], origin[1] + size[1]);
+
    u_box_3d(origin[0], origin[1], layer_or_z(texture, slice, origin[2]), size[0], size[1], depth,
             &box);
    if (!buffer->map || offset + bytes_per_image * (depth - 1) + bytes_per_row * size[1] >
@@ -2273,6 +2502,7 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
 int
 rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_size)
 {
+   surface_use(texture);
    struct pipe_resource *res = texture->res;
 
    if (res->last_level == 0)
@@ -2336,14 +2566,18 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
       say(why, why_size, "a pass with no attachment");
       return -1;
    }
-   for (unsigned i = 0; i < color_count; i++)
-      if (color[i])
-         surface_init(&cs[i], color[i], color_level ? color_level[i] : 0,
-                      color_layer ? color_layer[i] : 0);
-   if (depth)
-      surface_init(&zs, depth, 0, 0);
    if (pipe_enter)
       pipe_enter();
+   for (unsigned i = 0; i < color_count; i++)
+      if (color[i]) {
+         surface_target(color[i]);
+         if (clear_mask & (1u << i))
+            surface_wrote_all(color[i]);
+         surface_init(&cs[i], color[i], color_level ? color_level[i] : 0,
+                      color_layer ? color_layer[i] : 0);
+      }
+   if (depth)
+      surface_init(&zs, depth, 0, 0);
    clear_attachments(device, cs, color_count, clear_mask, clear_colors, NULL,
                      depth ? &zs : NULL, clear_depth, clear_stencil);
    if (pipe_leave)
@@ -2889,6 +3123,9 @@ bind_render_stage(struct rwa_device *device, const struct air_shader_info *info,
             say(why, why_size, "%s reads texture %u, and nothing is bound there", name, src);
             return -1;
          }
+         surface_use(t);
+         if (r->kind == AIR_RESOURCE_IMAGE && r->write)
+            surface_wrote_all(t);
          if (r->kind == AIR_RESOURCE_TEXTURE) {
             if (r->index >= PIPE_MAX_SHADER_SAMPLER_VIEWS) {
                say(why, why_size, "%s samples texture slot %u, past the views Gallium has", name,
@@ -3626,14 +3863,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
          say(why, why_size, "colour attachment %u has no texture", i);
          return -1;
       }
+   }
+   if (pipe_enter)
+      pipe_enter();
+   for (unsigned i = 0; i < draw->color_count; i++) {
+      surface_target(draw->color[i]);
       surface_init(&cs[i], draw->color[i], draw->color_level ? draw->color_level[i] : 0,
                    draw->color_layer ? draw->color_layer[i] : 0);
    }
    if (draw->depth)
       surface_init(&zs, draw->depth, 0, 0);
-
-   if (pipe_enter)
-      pipe_enter();
 
    struct pipe_framebuffer_state fb = { 0 };
    fb.width = w;
@@ -3659,6 +3898,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
       sc.miny = MIN2(draw->scissor[1], h);
       sc.maxx = MIN2(draw->scissor[0] + draw->scissor[2], w);
       sc.maxy = MIN2(draw->scissor[1] + draw->scissor[3], h);
+   }
+   for (unsigned i = 0; i < draw->color_count && i < 8; i++) {
+      if (draw->clear_colors ? (draw->clear_mask & (1u << i)) != 0 : draw->clear_color != NULL)
+         surface_wrote_all(draw->color[i]);
+      else
+         surface_wrote(draw->color[i], sc.minx, sc.miny, sc.maxx, sc.maxy);
    }
    /* the load actions run before the draw, as Metal's do at the start of the pass */
    clear_bound(pipe, draw, cs, &zs, &sc);

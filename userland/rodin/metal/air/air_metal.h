@@ -1327,6 +1327,9 @@ struct rwa_vertex_stream {
  * constant blocks off the GPU's alignment given as the bytes the shader reads [2], as a copy of the whole rest of
  * the buffer [3], and the megabytes of those copies [4] */
 void rwa_finish_times(double ms[5]);
+/* rodin: since the last call: compressed working copies of full-screen IOSurfaces made [0], surfaces written from them
+ * [1], whole ones among these [2], textures made of such surfaces [3] */
+void rwa_surface_stats(unsigned long long out[4]);
 /* rodin: what has been recorded is handed to the GPU; *fence stands for its end. rwa_submit_wait waits for it (and
  * lets go of it): from any thread, without the lock the other calls need. 0, or -1 and `why`. */
 int rwa_submit(struct rwa_device *device, void **fence, char *why, size_t why_size);

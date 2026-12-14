@@ -1,0 +1,35 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 365cea0..66d9930 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -820,7 +820,7 @@ thp_dump_map(uint32_t n, uint32_t R, uint32_t C, int32_t thr)
+  * border than half a node.
+  */
+ struct thp_finger {
+-	bool down, seen, sent, edge, grip, moved;
++	bool down, seen, sent, edge, grip, alone, moved;
+ 	int32_t rf, cf;                 /* position, nodes x256 */
+ 	int32_t vr, vc;                 /* step of the last frame */
+ 	int32_t r0, c0;                 /* where it began */
+@@ -1086,8 +1086,10 @@ thp_track(uint32_t R, uint32_t C, int32_t sg, int32_t thr, int flip, bool report
+ 		p->value = p->top = pv[q];
+ 		p->held = 1;
+ 		/* A further touch on a long side while a finger is on the screen is the hand that holds the phone,
+-		 * unless it moves inwards. */
+-		p->grip = others > 0 && (rf[q] < 32 || rf[q] > (int32_t)(R - 1) * 256 - 32);
++		 * unless it moves inwards. 0369: so is a weak one by itself (xnu133: 230 and 340 for seconds while the
++		 * side buttons were held; a finger there reaches 450 within a frame or two). */
++		p->grip = rf[q] < 32 || rf[q] > (int32_t)(R - 1) * 256 - 32;
++		p->alone = others == 0;
+ 		thp_grips += p->grip;
+ 		if (thp_downs++ < 200) {
+ 			printf("RODIN TOUCH: THP down id %d at node %d,%d (%d, %d)/256 value %d thr %d%s\n", f, pk[q] >> 8,
+@@ -1114,7 +1116,7 @@ thp_track(uint32_t R, uint32_t C, int32_t sg, int32_t thr, int flip, bool report
+ 			continue;
+ 		}
+ 		int64_t tr = p->rf - p->r0, tc = p->cf - p->c0;
+-		if (p->grip && tr * tr + tc * tc > 256 * 256) {
++		if (p->grip && (tr * tr + tc * tc > 256 * 256 || (p->alone && p->top >= 450))) {
+ 			p->grip = false;
+ 		}
+ 		if (p->grip || p->held < 2) {   /* to iOS from the second frame on */

@@ -869,6 +869,7 @@ static struct {
 	int (*depth_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
 			  const unsigned[3], float *, uint8_t *, char *, size_t);
 	void (*texture_destroy)(struct rwa_texture *);
+	void (*surface_stats)(unsigned long long[4]);   /* rodin: the working copies of full-screen surfaces */
 	struct rwa_sampler *(*sampler_create)(struct rwa_device *,
 					      const struct rwa_sampler_state *, char *, size_t);
 	void (*sampler_destroy)(struct rwa_sampler *);
@@ -962,6 +963,7 @@ mesa_available(void)
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
 	*(void **)&mesa.texture_destroy = dlsym(mesa.handle, "rwa_texture_destroy");
+	*(void **)&mesa.surface_stats = dlsym(mesa.handle, "rwa_surface_stats");
 	*(void **)&mesa.sampler_create = dlsym(mesa.handle, "rwa_sampler_create");
 	*(void **)&mesa.sampler_destroy = dlsym(mesa.handle, "rwa_sampler_destroy");
 	*(void **)&mesa.dispatch = dlsym(mesa.handle, "rwa_dispatch");
@@ -6194,6 +6196,12 @@ done:
 			pthread_mutex_unlock(&rw_cb_lock);
 			rw_print("  ... ended without holding up the commit: %llu, %.1f ms each from submission to end, at most %u at "
 			         "once\n", (unsigned long long)ended, ended != 0 ? with_gpu / 1000.0 / ended : 0.0, most);
+			if (mesa.surface_stats != NULL) {
+				unsigned long long n[4] = { 0 };
+				MESA_VOID(surface_stats, n);
+				rw_print("  ... full-screen surfaces: %llu written from their compressed copies (%llu whole), %llu copies "
+				         "made, %llu textures\n", n[1], n[2], n[0], n[3]);
+			}
 			if (display.admitted || display.ended || display.timeouts)
 				rw_print("display targets in %llu ms: %u admitted, peak %u, %u waits %llu us, %u timeouts, "
 				         "%u ended in %llu us total, %u over 8.33 ms, %u errors\n",

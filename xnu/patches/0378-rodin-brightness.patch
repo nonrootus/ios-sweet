@@ -1,0 +1,164 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 26e8117..9496045 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -41,6 +41,8 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #if defined(SWEET)
+ #include "sweet_b3a8.h"
+ #include <IOKit/IOService.h>
++#include <kern/thread_call.h>
++#include <os/atomic_private.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
+@@ -97,6 +99,140 @@ enum {
+ #define SWEET_FB_LOGICAL_H              2436
+ #define SWEET_FB_FORMAT_BGRA            0x42475241
+ 
++/*
++ * rodin 0378: the brightness. CoreBrightness looks for a service with backlight-control = true whose class is AppleARMBacklight,
++ * reads IODisplayParameters.brightness {min, max, value} and, without "new-backlight-architecture", sets "brightness" in that
++ * range at each move of the slider (found by the OnePlus Nord 2 port, ios-denniz 0495 and 0501; the code here is our own).
++ * The panel (o10_42_02_0a, an OLED) takes DCS 0x51 with two bytes, the high one first: 0..16383, where 8191 is 500 nits and more
++ * is for sunlight. HyperOS sends it as a long packet in the vertical blank while the picture runs. The same here, with the DSI's
++ * (0x1420a000) registers for that and no others: VM_CMD_DATA0 +0x208, VM_CMD_CON +0x200, INTSTA +0x0c bit 5 (sent), START +0x00
++ * bit 16. rodinbl=0: not published. Until a level over kSafe was asked for once, nothing darker than it is shown.
++ */
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++	enum { kTop = 2047, kFirst = 1024, kSafe = 700, kDark = 14, kBright = 8191 };
++	volatile uint32_t *fDsi;
++	thread_call_t fCall;
++	uint32_t fWant, fSent, fSends, fFails, fAsked, fOther;
++	bool fSafe;
++
++	static uint32_t level(uint32_t ask)     /* the eye's scale to the panel's: a square */
++	{
++		ask = MIN(ask, (uint32_t)kTop);
++		return kDark + (uint32_t)((uint64_t)(kBright - kDark) * ask * ask / (kTop * kTop));
++	}
++	static void run(thread_call_param_t self, thread_call_param_t) { ((AppleARMBacklight *)self)->send(); }
++	void send(void);
++public:
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	static void publish(IOService *display);
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++/* One thread at a time (THREAD_CALL_OPTIONS_ONCE) */
++void
++AppleARMBacklight::send(void)
++{
++	uint32_t want;
++	while (fFails < 3 && (want = os_atomic_load(&fWant, relaxed)) != fSent) {
++		uint32_t start = fDsi[0], mode = fDsi[0x14 / 4];
++		if (!(start & 1) || (mode & 3) == 0) {
++			fFails = 3;
++			IOLog("RODIN BL: the DSI does not run a video picture (START 0x%08x, MODE 0x%08x): no brightness\n", start, mode);
++			return;
++		}
++		uint32_t before = fDsi[0x200 / 4];
++		fDsi[0x208 / 4] = 0x51 | (want >> 8) << 8 | (want & 0xff) << 16;
++		fDsi[0x200 / 4] = 3u << 16 | 0x39u << 8 | 1u << 5 | 1u << 1 | 1u << 0;   /* 3 bytes, DCS long write, in the front porch */
++		fDsi[0x0c / 4] = fDsi[0x0c / 4] & ~(1u << 5);
++		fDsi[0] = start & ~(1u << 16);
++		fDsi[0] = start | 1u << 16;
++		OSSynchronizeIO();
++		uint32_t ms = 0, state;
++		while (!((state = fDsi[0x0c / 4]) & 1u << 5) && ms < 50) {
++			IOSleep(1);
++			ms++;
++		}
++		if (!(state & 1u << 5)) {
++			fFails++;
++			IOLog("RODIN BL: level %u was not sent (INTSTA 0x%08x, START 0x%08x), failure %u\n", want, state, fDsi[0], fFails);
++			continue;
++		}
++		fSent = want;
++		if (++fSends <= 8 || fSends % 64 == 0) {
++			IOLog("RODIN BL: level %u of 16383 sent in %u ms (%u so far, %u asked; VM_CMD_CON was 0x%08x)\n", want, ms, fSends,
++			    fAsked, before);
++		}
++	}
++}
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	if (d == NULL) {
++		return kIOReturnBadArgument;
++	}
++	OSNumber *n = OSDynamicCast(OSNumber, d->getObject("brightness"));
++	if (n == NULL) {                /* what else CoreBrightness sets is accepted and not used */
++		if (fOther++ < 4) {
++			IOLog("RODIN BL: a request without brightness (nits: %d)\n", d->getObject("brightness-nits") != NULL);
++		}
++		return kIOReturnSuccess;
++	}
++	int32_t ask = MAX((int32_t)n->unsigned32BitValue(), 0);
++	if (ask > kSafe) {
++		fSafe = true;
++	}
++	if (fAsked++ < 12) {
++		IOLog("RODIN BL: brightness %d of %d asked\n", ask, kTop);
++	}
++	os_atomic_store(&fWant, level(fSafe ? ask : kSafe), relaxed);
++	thread_call_enter(fCall);
++	return kIOReturnSuccess;
++}
++
++void
++AppleARMBacklight::publish(IOService *display)
++{
++	int on = 1;
++	PE_parse_boot_argn("rodinbl", &on, sizeof(on));
++	AppleARMBacklight *b = on ? OSTypeAlloc(AppleARMBacklight) : NULL;
++	if (b == NULL || !b->init()) {
++		OSSafeReleaseNULL(b);
++		return;
++	}
++	IOMemoryDescriptor *dsi = IOMemoryDescriptor::withPhysicalAddress(0x1420a000, 0x1000, kIODirectionInOut);
++	IOMemoryMap *map = dsi ? dsi->map(kIOMapInhibitCache) : NULL;   /* stays, like the display driver */
++	b->fDsi = map ? (volatile uint32_t *)map->getVirtualAddress() : NULL;
++	b->fCall = thread_call_allocate_with_options(&AppleARMBacklight::run, b, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++	OSDictionary *all = OSDictionary::withCapacity(1), *range = OSDictionary::withCapacity(3);
++	OSNumber *lo = OSNumber::withNumber(0ULL, 32), *hi = OSNumber::withNumber((unsigned long long)kTop, 32),
++	    *now = OSNumber::withNumber((unsigned long long)kFirst, 32);
++	bool ok = b->fDsi && b->fCall && all && range && lo && hi && now;
++	if (ok) {
++		range->setObject("min", lo);
++		range->setObject("max", hi);
++		range->setObject("value", now);
++		all->setObject("brightness", range);
++		b->setProperty("IODisplayParameters", all);
++		b->setProperty("backlight-control", true);
++		ok = b->attach(display);
++	}
++	if (ok) {
++		b->registerService();
++	}
++	IOLog("RODIN BL: AppleARMBacklight %s\n", ok ? "published" : "NOT published");
++	OSSafeReleaseNULL(now);
++	OSSafeReleaseNULL(hi);
++	OSSafeReleaseNULL(lo);
++	OSSafeReleaseNULL(range);
++	OSSafeReleaseNULL(all);
++	OSSafeReleaseNULL(dsi);
++	OSSafeReleaseNULL(b);           /* the registry holds it */
++}
++
+ class IOMobileFramebuffer : public IOService {
+ 	OSDeclareDefaultStructors(IOMobileFramebuffer);
+ };
+@@ -544,6 +680,9 @@ AppleCLCD::start(IOService *provider)
+ 	if (fKeepOn) {
+ 		IOLog("SWEET FB: sweetfb_keepon: display off requests are ignored\n");
+ 	}
++	if (fPhys == 0xfcc20000 && fWidth == 1220 && fHeight == 2712) {
++		AppleARMBacklight::publish(this);
++	}
+ 	return true;
+ }
+ 

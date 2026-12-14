@@ -456,3 +456,6 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0377 (rodin): Wi-Fi's start as HyperOS's own driver does it; the memory where LK put it.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0377-rodin-wifi-as-hyperos.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'THE WI-FI PROCESSOR ANSWERS' > /dev/null
+# 0378 (rodin): the brightness slider (AppleARMBacklight, DCS 0x51 in the vertical blank).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0378-rodin-brightness.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN BL: AppleARMBacklight %s' > /dev/null

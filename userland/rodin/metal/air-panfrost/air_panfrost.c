@@ -1719,6 +1719,8 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape, i
       .array_size = array_size,
       .last_level = mips - 1,
       .bind = PIPE_BIND_SAMPLER_VIEW,
+      /* rodin: not one of OSMesa's full-screen targets, which rodin-linear-target.patch makes linear */
+      .flags = PIPE_RESOURCE_FLAG_FRONTEND_PRIV,
    };
    if (util_format_is_depth_or_stencil(fmt->pipe))
       templ.bind |= PIPE_BIND_DEPTH_STENCIL;

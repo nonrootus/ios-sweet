@@ -1,17 +1,18 @@
 --- mesa/src/gallium/drivers/panfrost/pan_resource.c
 +++ mesa-linear/src/gallium/drivers/panfrost/pan_resource.c
-@@ -788,6 +788,16 @@
+@@ -788,6 +788,17 @@
     if (unlikely(dev->debug & PAN_DBG_LINEAR))
        return DRM_FORMAT_MOD_LINEAR;
  
 +   /* rodin: EAGL reads every frame back from the full-screen target. Out of a tiled or compressed layout
 +    * that took about 4.5 ms more a frame than out of a linear one (xnu83/84 against xnu82). Everything else keeps
-+    * its layout: draws were cheaper with it.
++    * its layout: draws were cheaper with it. Metal's textures (FRONTEND_PRIV, air_panfrost.c) keep theirs too: nobody
++    * reads them back, and CoreAnimation's second target cost 11 MB of writes a full-screen pass (xnu132).
 +    */
 +   if (pres->base.target == PIPE_TEXTURE_2D && pres->base.width0 >= 1000 &&
 +       pres->base.height0 >= 2000 && pres->base.last_level == 0 &&
 +       pres->base.nr_samples <= 1 && (pres->base.bind & PIPE_BIND_RENDER_TARGET) &&
-+       util_format_get_blocksize(fmt) == 4)
++       util_format_get_blocksize(fmt) == 4 && !(pres->base.flags & PIPE_RESOURCE_FLAG_FRONTEND_PRIV))
 +      return DRM_FORMAT_MOD_LINEAR;
 +
     int afrc_rate = screen->force_afrc_rate;

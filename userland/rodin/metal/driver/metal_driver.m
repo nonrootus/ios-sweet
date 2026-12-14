@@ -7152,9 +7152,11 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		if (_colorCount > 1 && _color[1] != nil) {
 			IOSurfaceRef s1 = [_color[1] respondsToSelector:@selector(hakiosSurface)]
 			    ? [(HakiosMetalTexture *)_color[1] hakiosSurface] : NULL;
+			MTLRenderPassColorAttachmentDescriptor *a1 = [[descriptor colorAttachments] objectAtIndexedSubscript:1];
 			size_t at = strlen(_commandBuffer->_drawablePass);
 			snprintf(_commandBuffer->_drawablePass + at, sizeof(_commandBuffer->_drawablePass) - at,
-			         ", attachment 1 %s", s1 != NULL ? "a surface" : "not a surface");
+			         ", attachment 1 %s load %lu store %lu", s1 != NULL ? "a surface" : "not a surface",
+			         (unsigned long)[a1 loadAction], (unsigned long)[a1 storeAction]);
 		}
 	}
 	/* every pass, for the first frames' diagnostics: its target, and its draws (recordDraw counts them) */

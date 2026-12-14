@@ -1,0 +1,587 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 0453e13..f6f26bc 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -2078,9 +2078,7 @@ static const struct rodin_conn_op rodin_conn_lp_post[] = {
+ 	{ 3, 0, 0, 0x1800e110, 0x00010000, 0 },
+ 	{ 3, 0, 0, 0x1800e104, 0x00004000, 0 },
+ 	{ 3, 0, 0, 0x1800e104, 0x00010000, 0 },
+-	{ 2, 0, 0, 0x1804b374, 0x00000c63, 0x00000c63 },
+-	{ 2, 0, 0, 0x1804b024, 0x00000268, 0x000007f8 },
+-	{ 3, 0, 0, 0x1804b024, 0x00000001, 0 },
++	/* 0377: not 0x1804b374 = 0xc63 (the bus access protector) and 0x1804b024: see rodin_wifi_adie */
+ 	{ 2, 0, 0, 0x1800e038, 0x00000188, 0x000007f8 },
+ 	{ 3, 0, 0, 0x1800e038, 0x00000001, 0 },
+ 	{ 2, 0, 0, 0x1800e024, 0x00000498, 0x000007f8 },
+@@ -2508,6 +2506,8 @@ rodin_conn_wr(uint32_t pa, uint32_t v)
+ 	}
+ }
+ 
++static void rodin_wifi_snapshot(const char *tag);
++
+ static void
+ rodin_wifi_wf_on(void)
+ {
+@@ -2557,6 +2557,16 @@ rodin_wifi_wf_on(void)
+ 		}
+ 	}
+ 	printf("RODIN WIFI: WF on: WF top sleep protection %d/%d (0x%08x), WF IP version 0x%08x\n", p1, p2, v, ip);
++	/* the bus timeouts inside WF: without them an access that hangs never ends */
++	rodin_conn_wr(0x184f0440, (rodin_conn_rd(0x184f0440) & ~0xffu) | 3u);
++	rodin_conn_wr(0x184f0440, rodin_conn_rd(0x184f0440) | 0x90000000u);
++	rodin_conn_wr(0x18400120, 0x810f0000);                 /* the 0x18500000 window: WF's debug_ctrl_ao */
++	rodin_conn_wr(0x18500000, rodin_conn_rd(0x18500000) | (1u << 3));
++	rodin_conn_wr(0x18500000, rodin_conn_rd(0x18500000) | (1u << 9));
++	rodin_conn_wr(0x18500000, rodin_conn_rd(0x18500000) & ~(1u << 9));
++	rodin_conn_wr(0x18500000, (rodin_conn_rd(0x18500000) & 0xffffu) | 0x04f50000u);
++	rodin_conn_wr(0x1850000c, rodin_conn_rd(0x1850000c) | (1u << 8));
++	rodin_conn_wr(0x18500000, rodin_conn_rd(0x18500000) | 0x1cu);
+ 	/* WF monitor flag to the host mailbox, then the WF CPU out of reset */
+ 	rodin_conn_wr(0x18060b00, rodin_conn_rd(0x18060b00) | 1u);
+ 	rodin_conn_wr(0x18060b04, (rodin_conn_rd(0x18060b04) & ~0x1fu) | 0xcu);
+@@ -2567,12 +2577,39 @@ rodin_wifi_wf_on(void)
+ 	    rom ? "WIFI MCU ROM DONE" : "no ROM done");
+ 	if (rom) {
+ 		rodin_wait_ms(2500);            /* that line on disk first */
+-		rodin_wifi_fw_start();          /* conn_infra stays awake: the host WFDMA is in it */
+-	} else {
+-		rodin_conn_wr(0x180601a4, rodin_conn_rd(0x180601a4) & ~1u);    /* conn_infra may sleep */
++		rodin_wifi_snapshot("after ROM done");  /* while the block surely is awake */
++	}
++	rodin_conn_wr(0x180601a4, rodin_conn_rd(0x180601a4) & ~1u);    /* conn_infra may sleep: from here the driver's own keeps it up */
++	if (rom) {
++		rodin_wifi_fw_start();
+ 	}
+ }
+ 
++/*
++ * 0377: the bootloader places the connectivity block's firmware and the Wi-Fi DMA pool anew for each kind of boot (recovery:
++ * 0x8de00000 and 0x8eb00000; HyperOS: 0x87e00000 and 0x88b00000) and lets the block reach only those. Our loader reads
++ * them from LK's device tree and leaves them behind boot_args, in the last page below topOfKernelData.
++ */
++#define RODIN_RECORD_MAGIC      0x314345524e444f52ull   /* "RODNREC1" */
++static uint64_t rodin_wifi_pool, rodin_wifi_pool_size;
++
++static bool
++rodin_wifi_places(void)
++{
++	const boot_args *ba = (const boot_args *)PE_state.bootArgs;
++	const volatile uint64_t *rec = (const volatile uint64_t *)ml_static_ptovirt(ba->topOfKernelData - 0x4000 + 0x400);
++	if (rec[0] != RODIN_RECORD_MAGIC) {
++		printf("RODIN WIFI: the loader left no record: no Wi-Fi\n");
++		return false;
++	}
++	printf("RODIN WIFI: LK's places: connsys memory 0x%llx +0x%llx, Wi-Fi DMA pool 0x%llx +0x%llx\n", rec[1], rec[2],
++	    rec[3], rec[4]);
++	rodin_wifi_pool = rec[3];
++	rodin_wifi_pool_size = rec[4];
++	return rec[3] >= 0x40000000ull && rec[3] + rec[4] <= 0xc0000000ull && rec[4] >= 0x100000ull &&
++	       (rec[3] & 0xffffull) == 0;
++}
++
+ /*
+  * conninfra's POS part 3 step 1, the connsys EMI remapping, is done by ATF on mt6899
+  * (mt6899_atf.c: MTK_SIP_KERNEL_CONNSYS_CONTROL = SiP 0x534, op 70, all other arguments 0). Without
+@@ -2609,36 +2646,23 @@ rodin_wifi_emi_remap(void)
+ 	printf("RODIN WIFI: EMI remap by ATF -> 0x%llx: MCU EMI 0x%08x -> 0x%08x, GPS EMI 0x%08x -> 0x%08x, "
+ 	    "WF peri 0x%08x -> 0x%08x, scpsys sram 0x%08x\n", r, b0, rd32(csr, 0x354), b1, rd32(csr, 0x360), b2,
+ 	    rd32(bcr, 0x364), rd32(bcr, 0x370));
+-	if ((rd32(csr, 0x354) & 0xfffffu) == 0) {
+-		/* ATF did not: the same writes ourselves (mt6899_pos_gen.c, EMI base >> 16; DT consys
+-		 * emi-addr 0x8de00000, gps emi-addr 0x8ea00000) */
+-		wr32(csr, 0x354, (rd32(csr, 0x354) & ~0xfffffu) | (0x8de00000u >> 16));
+-		wr32(csr, 0x360, (rd32(csr, 0x360) & ~0xfffffu) | (0x8ea00000u >> 16));
+-		rodin_mask32(bcr, 0x364, 0x1000, 0xfffff);
+-		rodin_mask32(bcr, 0x368, 0x1100, 0xfffff);
+-		rodin_mask32(bcr, 0x36c, 0x1c00, 0xfffff);
+-		rodin_mask32(bcr, 0x370, 0x1ca0, 0xfffff);
+-		printf("RODIN WIFI: EMI remap written by the kernel: MCU EMI 0x%08x, GPS EMI 0x%08x, WF peri 0x%08x\n",
+-		    rd32(csr, 0x354), rd32(csr, 0x360), rd32(bcr, 0x364));
+-	}
+ }
+ 
+ /*
+- * Wi-Fi step 4: the host WFDMA (soc7_0 AXI: host DMA0 at 0x18024000) and the one command the
+- * LK-loaded firmware needs, INIT_CMD_ID_FW_IMAGE_START (0x42, {u4Override 0, u4Address 0}), after
+- * gen4m (BSD-2-Clause): fw_dl.c wlanFwImageSendStart, wlan_oid.c wlanSendInitSetQueryCmdImpl /
+- * wlanWaitInitEvt, cmm_asic_connac2x.c FillInitCmdTxdInfo / WfdmaControl / LowPowerOwn,
+- * soc7_0.c WpdmaConfig / WfdmaManualPrefetch, hal_pdma.c ring init. Init commands go on TX ring 15
+- * (AXI: TX_RING_CMD); the answer, INIT_EVENT_ID_CMD_RESULT (1), comes on an RX ring: rings 0..3
+- * are all set up and watched. Descriptors and buffers live in the Wi-Fi DMA pool (DT
+- * wifi-reserve-memory 0x8eb00000 + 20 MiB: the WFDMA reaches only below 0xc0000000).
++ * Wi-Fi step 4: the host WFDMA (soc7_0 AXI: host DMA0 at 0x18024000) and the first commands, after gen4m (BSD-2-Clause) and,
++ * since 0377, after what HyperOS's driver does on this phone, register by register: no HIF reset, the rings 0-2, 15 and 16
++ * out and 0-3 in, commands on ring 15, answers on ring 2. What it sends: ACCESS_REG (3) twice, PHY_ACTION (8) twice with
++ * the front-end module's numbers of this model (the second one calibrates: 150 ms), WIFI_START (0x42), and then the first
++ * command to the firmware proper, NIC_CAPABILITY_V2 (0x8a). An answer is a 24-byte RXD, then {length, type 7, event id,
++ * sequence number}, then at +32 its contents.
++ * Descriptors and buffers live in the Wi-Fi DMA pool (rodin_wifi_places): the WFDMA reaches only below 0xc0000000, and LK
++ * lets it read only there.
+  */
+ #define WFDMA_PA                0x18024000u
+-#define WIFI_POOL_PA            0x8eb00000u
+-#define WF_TXR                  15u             /* TX ring for init commands */
+-#define WF_TXN                  16u             /* TX descriptors */
+-#define WF_RXN                  8u              /* RX descriptors per ring */
+-#define WF_RXBUF                2048u
++#define WF_RINGN                16u             /* descriptors a ring */
++#define WF_BUF                  4096u           /* the place of a buffer */
++#define WF_RXBUF                2352u           /* what the DMA may fill of it */
++#define WF_BUFS                 0x10000u        /* the buffers: 4 rings in, then the commands */
+ 
+ /*
+  * Wi-Fi state snapshot: is the WF MCU alive and where (conn_dbg_ctl 0x18023000: +0x610 PC log, +0x608
+@@ -2683,234 +2707,212 @@ rodin_wifi_dbg_flags(const char *who, vm_offset_t base)
+ 	}
+ }
+ 
++struct rodin_wf {
++	vm_offset_t dma, pool;
++	uint32_t pa;                    /* of the pool */
++	uint32_t tx, rx, seq;
++};
++static struct rodin_wf rodin_wf;
++
++static void
++rodin_wifi_ring(uint32_t reg, uint32_t ext, uint32_t pa, uint32_t cidx)
++{
++	vm_offset_t dma = rodin_wf.dma;
++	wr32(dma, reg, pa);
++	wr32(dma, reg + 8, cidx);
++	wr32(dma, reg + 4, WF_RINGN);
++	wr32(dma, ext, 4);
++	wr32(dma, reg + 4, rd32(dma, reg + 4));         /* the address's upper bits: none */
++}
++
++/* One command on ring 15 and its answer from ring 2. body: what follows the 32-byte command header. Returns the answer's
++ * contents (kernel address; the event id in *eid), or 0. */
++static vm_offset_t
++rodin_wifi_cmd(uint32_t cid, uint32_t flags, const uint32_t *body, uint32_t words, uint32_t ms, uint32_t *eid, uint32_t *len)
++{
++	struct rodin_wf *w = &rodin_wf;
++	uint32_t slot = w->tx % WF_RINGN, n = 64 + words * 4, seq = ++w->seq;
++	uint32_t b = WF_BUFS + (4 * WF_RINGN + slot) * WF_BUF, d = 3 * 0x100 + slot * 16;
++	for (uint32_t o = 0; o < 64; o += 4) {
++		wr32(w->pool, b + o, 0);
++	}
++	wr32(w->pool, b + 0, n | (2u << 23));                   /* TXD: length, a command */
++	wr32(w->pool, b + 4, 1u << 16);                         /* header format: command */
++	wr32(w->pool, b + 32, n - 32);
++	wr32(w->pool, b + 36, cid | (0xa0u << 8) | (flags << 16) | (seq << 24));
++	for (uint32_t i = 0; i < words; i++) {
++		wr32(w->pool, b + 64 + i * 4, body[i]);
++	}
++	wr32(w->pool, d + 0, w->pa + b);
++	wr32(w->pool, d + 8, 0);
++	wr32(w->pool, d + 12, 0);
++	wr32(w->pool, d + 4, (n << 16) | (1u << 30));
++	__asm__ volatile ("dsb sy" ::: "memory");
++	w->tx++;
++	wr32(w->dma, 0x3f8, w->tx % WF_RINGN);
++
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	uint32_t rd = 2 * 0x100 + 0x500;                        /* ring 2's descriptors */
++	for (;;) {
++		uint32_t r = w->rx % WF_RINGN, w1 = rd32(w->pool, rd + r * 16 + 4);
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		if (w1 & (1u << 31)) {
++			vm_offset_t a = w->pool + WF_BUFS + (2 * WF_RINGN + r) * WF_BUF;
++			uint32_t h = rd32(a, 24), e = rd32(a, 28);
++			w->rx++;
++			wr32(w->pool, rd + r * 16 + 4, WF_RXBUF << 16);
++			__asm__ volatile ("dsb sy" ::: "memory");
++			wr32(w->dma, 0x528, r);
++			printf("RODIN WIFI: command 0x%02x #%u: event 0x%02x #%u, %u bytes, after %llu us: %08x %08x %08x %08x\n",
++			    cid, seq, e & 0xff, (e >> 8) & 0xff, h & 0xffff, ns / 1000, rd32(a, 32), rd32(a, 36), rd32(a, 40),
++			    rd32(a, 44));
++			if (((e >> 8) & 0xff) != (seq & 0xff)) {
++				continue;                       /* the firmware speaks on its own too */
++			}
++			*eid = e & 0xff;
++			*len = h & 0xffff;
++			return a + 32;
++		}
++		if (ns > ms * 1000000ull) {
++			break;
++		}
++		if (ns < 2000000) {
++			delay(20);
++		} else {
++			rodin_wait_ms(1);
++		}
++	}
++	printf("RODIN WIFI: command 0x%02x #%u: NO ANSWER in %u ms: sent %u of %u, GLO_CFG 0x%08x, INT_STA 0x%08x, in %u %u %u "
++	    "%u\n", cid, seq, ms, rd32(w->dma, 0x3fc), w->tx % WF_RINGN, rd32(w->dma, 0x208), rd32(w->dma, 0x200),
++	    rd32(w->dma, 0x50c), rd32(w->dma, 0x51c), rd32(w->dma, 0x52c), rd32(w->dma, 0x53c));
++	return 0;
++}
++
+ static void
+ rodin_wifi_fw_start(void)
+ {
+-	rodin_wifi_snapshot("after ROM done");
+-	vm_offset_t dma = ml_io_map(WFDMA_PA, 0x1000), pool = ml_io_map(WIFI_POOL_PA, 0x10000);
+-	if (!dma || !pool) {
++	struct rodin_wf *w = &rodin_wf;
++	uint32_t eid = 0, len = 0, v = 0;
++	vm_offset_t a;
++	w->dma = ml_io_map(WFDMA_PA, 0x1000);
++	w->pa = (uint32_t)rodin_wifi_pool;
++	w->pool = ml_io_map(w->pa, WF_BUFS + 5 * WF_RINGN * WF_BUF);
++	vm_offset_t dma = w->dma, pool = w->pool, shdl = ml_io_map(0x18026000, 0x1000);
++	if (!dma || !pool || !shdl) {
+ 		printf("RODIN WIFI: FW start: no mapping\n");
+ 		return;
+ 	}
++	rodin_conn_wr(0x18060018, 1u);                          /* IRQ enable */
+ 	/* driver own: HOST_CLR_OWN (bit 1) to LPCTL, wait for the owner sync bit (2) to drop */
+ 	uint32_t lp0 = rodin_conn_rd(0x18060010);
+ 	rodin_conn_wr(0x18060010, 1u << 1);
+-	uint32_t lp = 0;
+-	bool own = rodin_conn_poll(0x18060010, 1u << 2, 0, 100, 500, &lp);
+-	printf("RODIN WIFI: FW start: LPCTL 0x%08x -> 0x%08x, driver own %d; WFDMA GLO_CFG 0x%08x\n", lp0, lp, own,
+-	    rd32(dma, 0x208));
++	bool own = rodin_conn_poll(0x18060010, 1u << 2, 0, 1000, 100, &v);
++	printf("RODIN WIFI: FW start: LPCTL 0x%08x -> 0x%08x, driver own %d; WFDMA GLO_CFG 0x%08x, HIF_RST 0x%08x, DMASHDL "
++	    "0x%08x\n", lp0, v, own, rd32(dma, 0x208), rd32(dma, 0x100), rd32(shdl, 0x1c));
+ 	if (!own) {
+ 		return;
+ 	}
+-	/* pool layout: TX descriptors +0x0000, RX descriptors +0x1000 (ring r at +r*0x100),
+-	 * command buffer +0x2000, RX buffers +0x4000 (ring r, slot i at +(r*WF_RXN+i)*WF_RXBUF) */
+-	for (uint32_t o = 0; o < 0x4000; o += 4) {
++	for (uint32_t o = 0; o < WF_BUFS; o += 4) {
+ 		wr32(pool, o, 0);
+ 	}
+-	/* asicConnac2xHifRst: WPDMA_HIF_RST (+0x100) 0, then 0x30: dmashdl and wpdma out of reset */
+-	uint32_t hif0 = rd32(dma, 0x100);
+-	wr32(dma, 0x100, 0);
+-	wr32(dma, 0x100, 0x30);
+-	printf("RODIN WIFI: FW start: HIF_RST 0x%08x -> 0x%08x\n", hif0, rd32(dma, 0x100));
+-	/* soc7_0DmashdlInit (hal_dmashdl_soc7_0.c, BSD-2-Clause; values hal_dmashdl_soc7_0.h): the HIF DMA
+-	 * scheduler at 0x18026000 (chip 0x7c026000): packet max size PLE 1 / PSE 0x18 pages, refill on for
+-	 * groups 0..3, quotas (max/min) 0x200/0x10 x 3, 0x1ff/0x10, 0x30/0x30 for group 15, queue -> group
+-	 * map, priority -> group identity, slot arbiter off, HIF ack count threshold 4, active groups 0x8007 */
+-	vm_offset_t shdl = ml_io_map(0x18026000, 0x1000);
+-	if (shdl) {
+-		static const uint8_t q2g[32] = { 0, 0, 0, 2, 1, 1, 1, 2, 0, 0, 0, 2, 1, 1, 1, 2,
+-			                         0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1 };
+-		uint32_t st0 = rd32(shdl, 0x100);
+-		rodin_mask32(shdl, 0x1c, (1u << 0) | (0x18u << 16), 0x0fff0fffu);
+-		uint32_t refill = rd32(shdl, 0x10);
+-		for (uint32_t g = 0; g < 16; g++) {
+-			refill = g < 4 ? (refill & ~(1u << (16 + g))) : (refill | (1u << (16 + g)));
+-		}
+-		wr32(shdl, 0x10, refill);
+-		for (uint32_t g = 0; g < 16; g++) {
+-			uint32_t mx = g < 3 ? 0x200 : (g == 3 ? 0x1ff : (g == 15 ? 0x30 : 0));
+-			uint32_t mn = g < 4 ? 0x10 : (g == 15 ? 0x30 : 0);
+-			rodin_mask32(shdl, 0x20 + 4 * g, (mx << 16) | mn, 0x0fff0fffu);
+-		}
+-		for (uint32_t q = 0; q < 32; q++) {
+-			rodin_mask32(shdl, 0x60 + (q >> 3) * 4, (uint32_t)q2g[q] << ((q % 8) * 4), 0xfu << ((q % 8) * 4));
+-		}
+-		for (uint32_t pr = 0; pr < 16; pr++) {
+-			rodin_mask32(shdl, 0x70 + (pr >> 3) * 4, pr << ((pr % 8) * 4), 0xfu << ((pr % 8) * 4));
+-		}
+-		wr32(shdl, 0x0c, rd32(shdl, 0x0c) & ~(1u << 16));
+-		rodin_mask32(shdl, 0x08, (4u << 16) | 0x8007u, 0x00ffffffu);
+-		printf("RODIN WIFI: DMASHDL: status 0x%08x -> 0x%08x, packet max 0x%08x, refill 0x%08x, group0 0x%08x, "
+-		    "group15 0x%08x, optional 0x%08x\n", st0, rd32(shdl, 0x100), rd32(shdl, 0x1c), rd32(shdl, 0x10),
+-		    rd32(shdl, 0x20), rd32(shdl, 0x5c), rd32(shdl, 0x08));
+-	}
+-	/* hal_pdma.c halWpdmaInitRing order (xnu27/28 did it differently and the TX DMA never moved):
+-	 * 1. pdmaSetup(FALSE): WfdmaControl(disable) - DMA off, chain/omit bits off, wait idle */
+-	uint32_t glo = rd32(dma, 0x208);
+-	glo &= ~((1u << 0) | (1u << 2) | (1u << 15) | (1u << 21) | (1u << 27) | (1u << 28));
+-	wr32(dma, 0x208, glo);
++	/* soc7_0DmashdlInit (hal_dmashdl_soc7_0.c, BSD-2-Clause): the HIF DMA scheduler at 0x18026000: packet max size PLE 1 /
++	 * PSE 0x18 pages, refill on for groups 0..3, quotas (max/min) 0x200/0x10 x 3, 0x1ff/0x10, 0x30/0x30 for group 15,
++	 * queue -> group map, priority -> group identity, slot arbiter off, HIF ack count threshold 4, active groups 0x8007 */
++	static const uint32_t q2g[4] = { 0x21112000, 0x21112000, 0x11111000, 0x11111000 };
++	rodin_mask32(shdl, 0x1c, (1u << 0) | (0x18u << 16), 0x0fff0fffu);
++	wr32(shdl, 0x10, 0xfff00000u);
++	for (uint32_t g = 0; g < 16; g++) {
++		uint32_t mx = g < 3 ? 0x200 : (g == 3 ? 0x1ff : (g == 15 ? 0x30 : 0));
++		uint32_t mn = g < 4 ? 0x10 : (g == 15 ? 0x30 : 0);
++		rodin_mask32(shdl, 0x20 + 4 * g, (mx << 16) | mn, 0x0fff0fffu);
++	}
++	for (uint32_t q = 0; q < 4; q++) {
++		wr32(shdl, 0x60 + 4 * q, q2g[q]);
++	}
++	wr32(shdl, 0x70, 0x76543210);
++	wr32(shdl, 0x74, 0xfedcba98);
++	wr32(shdl, 0x0c, rd32(shdl, 0x0c) & ~(1u << 16));
++	rodin_mask32(shdl, 0x08, (4u << 16) | 0x8007u, 0x00ffffffu);
++	/* halWpdmaInitRing: the DMA off and idle, the rings, the prefetch slots, the pointers, the DMA on */
++	wr32(dma, 0x208, rd32(dma, 0x208) & ~((1u << 0) | (1u << 2) | (1u << 15) | (1u << 21) | (1u << 27) | (1u << 28)));
+ 	for (int i = 0; i < 100 && (rd32(dma, 0x208) & ((1u << 1) | (1u << 3))); i++) {
+ 		delay(1000);
+ 	}
+-	/* 2. TX rings 15 and 16 (16 gets its own descriptors at +0x800) */
+-	wr32(dma, 0x300 + WF_TXR * 0x10, WIFI_POOL_PA);
+-	wr32(dma, 0x308 + WF_TXR * 0x10, 0);
+-	wr32(dma, 0x304 + WF_TXR * 0x10, WF_TXN);
+-	wr32(dma, 0x300 + 16 * 0x10, WIFI_POOL_PA + 0x800);
+-	wr32(dma, 0x308 + 16 * 0x10, 0);
+-	wr32(dma, 0x304 + 16 * 0x10, WF_TXN);
+-	/* 3. RX rings 0..3: every descriptor owns a 2 KiB buffer; CPU index = count - 1 */
++	wr32(dma, 0x22c, 0x2c00000f);                           /* its interrupts off: we look ourselves */
++	static const uint8_t out[5] = { 0, 1, 2, 15, 16 };
++	for (uint32_t i = 0; i < 5; i++) {
++		rodin_wifi_ring(0x300 + out[i] * 16, 0x600 + out[i] * 4, w->pa + i * 0x100, 0);
++	}
+ 	for (uint32_t r = 0; r < 4; r++) {
+-		for (uint32_t i = 0; i < WF_RXN; i++) {
+-			uint32_t d = 0x1000 + r * 0x100 + i * 16;
+-			wr32(pool, d + 0, WIFI_POOL_PA + 0x4000 + (r * WF_RXN + i) * WF_RXBUF);
+-			wr32(pool, d + 4, WF_RXBUF << 16);              /* SDLen0 */
+-			wr32(pool, d + 8, 0);
+-			wr32(pool, d + 12, 0);
++		for (uint32_t i = 0; i < WF_RINGN; i++) {
++			uint32_t d = 0x500 + r * 0x100 + i * 16;
++			wr32(pool, d + 0, w->pa + WF_BUFS + (r * WF_RINGN + i) * WF_BUF);
++			wr32(pool, d + 4, WF_RXBUF << 16);
+ 		}
+-		wr32(dma, 0x500 + r * 0x10, WIFI_POOL_PA + 0x1000 + r * 0x100);
+-		wr32(dma, 0x508 + r * 0x10, WF_RXN - 1);
+-		wr32(dma, 0x504 + r * 0x10, WF_RXN);
++		rodin_wifi_ring(0x500 + r * 16, 0x680 + r * 4, w->pa + 0x500 + r * 0x100, WF_RINGN - 1);
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	/* 4. soc7_0 WfdmaManualPrefetch: chain mode off, prefetch slots, then reset the DMA pointers */
+-	wr32(dma, 0x208, rd32(dma, 0x208) & ~(1u << 15));
+-	uint32_t pf = 0x4;
+-	for (uint32_t a = 0x680; a <= 0x69c; a += 4, pf += 0x400000) {       /* RX rings 0..7 */
+-		wr32(dma, a, pf);
+-	}
+-	for (uint32_t a = 0x600; a <= 0x608; a += 4, pf += 0x400000) {       /* TX rings 0..2 */
+-		wr32(dma, a, pf);
+-	}
+-	for (uint32_t a = 0x63c; a <= 0x640; a += 4, pf += 0x400000) {       /* TX rings 15, 16 */
+-		wr32(dma, a, pf);
+-	}
+-	for (uint32_t a = 0x620; a <= 0x628; a += 4, pf += 0x400000) {       /* TX rings 8..10 */
+-		wr32(dma, a, pf);
+-	}
+-	wr32(dma, 0x638, pf);                                                  /* TX ring 14 */
+-	wr32(dma, 0x20c, 0xffffffffu);          /* reset DMA TX pointers */
+-	wr32(dma, 0x280, 0xffffffffu);          /* reset DMA RX pointers */
+-	/* 5. pdmaSetup(TRUE): WfdmaControl(enable) (bt size 3, tx wb ddone, little endian, clk gate dis,
+-	 *    omit tx info, chain mode ON, omit rx info pfet2), then TX/RX DMA on, dummy, addr ext */
+-	glo = rd32(dma, 0x208);
+-	glo |= (3u << 4) | (1u << 6) | (1u << 12) | (1u << 30) | (1u << 28) | (1u << 15) | (1u << 21);
+-	wr32(dma, 0x208, glo);
++	static const uint16_t slots[17] = { 0x680, 0x684, 0x688, 0x68c, 0x690, 0x694, 0x698, 0x69c, 0x600, 0x604, 0x608, 0x63c,
++		                            0x640, 0x620, 0x624, 0x628, 0x638 };
++	for (uint32_t i = 0; i < 17; i++) {
++		wr32(dma, slots[i], 4 + i * 0x400000);
++	}
++	wr32(dma, 0x298, rd32(dma, 0x298) | 0xf0);
++	wr32(dma, 0x20c, 0xffffffffu);
++	wr32(dma, 0x280, 0xffffffffu);
++	wr32(dma, 0x208, rd32(dma, 0x208) | (3u << 4) | (1u << 6) | (1u << 12) | (1u << 15) | (1u << 21) | (1u << 28) | (1u << 30));
+ 	wr32(dma, 0x208, rd32(dma, 0x208) | (1u << 0) | (1u << 2) | (1u << 10) | (1u << 26));
+-	printf("RODIN WIFI: FW start: WFDMA on, GLO_CFG 0x%08x, TX15 base 0x%08x cnt %u, RX2 base 0x%08x cidx %u\n",
+-	    rd32(dma, 0x208), rd32(dma, 0x300 + WF_TXR * 0x10), rd32(dma, 0x304 + WF_TXR * 0x10), rd32(dma, 0x520),
+-	    rd32(dma, 0x528));
+-	/* the command: HW TXD (32) + INIT_HIF_TX_HEADER (4 + INIT_WIFI_CMD 32) + INIT_CMD_WIFI_START (8) */
+-	const uint32_t len = 32 + 4 + 32 + 8;
+-	vm_offset_t cmd = pool + 0x2000;
+-	for (uint32_t o = 0; o < 128; o += 4) {
+-		wr32(cmd, o, 0);
+-	}
+-	wr32(cmd, 0, len | (2u << 23));                          /* DW0: TX byte count, PKT_FT = CMD */
+-	wr32(cmd, 4, 1u << 16);                                  /* DW1: header format = command */
+-	wr32(cmd, 32, (len - 32) & 0xffffu);                     /* u2TxByteCount, u2PQ_ID 0 */
+-	wr32(cmd, 36, 0x42u | (0xa0u << 8) | (1u << 24));         /* CID 0x42, packet type 0xa0, seq 1 */
+-	/* +40.. reserved, +68 u4Override 0, +72 u4Address 0 */
+-	vm_offset_t mcu = ml_io_map(0x18402000, 0x1000);       /* WFDMA MCU DMA0 (chip 0x54000000) */
+-	if (mcu) {
+-		printf("RODIN WIFI: MCU DMA0: GLO_CFG 0x%08x, RX0 %08x/%u/%u/%u, RX1 %08x/%u/%u/%u, RX2 %08x/%u, RX3 %08x/%u\n",
+-		    rd32(mcu, 0x208), rd32(mcu, 0x500), rd32(mcu, 0x504), rd32(mcu, 0x508), rd32(mcu, 0x50c),
+-		    rd32(mcu, 0x510), rd32(mcu, 0x514), rd32(mcu, 0x518), rd32(mcu, 0x51c), rd32(mcu, 0x520),
+-		    rd32(mcu, 0x524), rd32(mcu, 0x530), rd32(mcu, 0x534));
+-	}
+-	uint32_t didx = 0;
+-	for (int k = 0; k < 3 && didx == 0; k++) {
+-		uint32_t ring = k < 2 ? WF_TXR : 16, dsc = k < 2 ? 0 : 0x800, slot = k == 1 ? 1 : 0;
+-		if (k == 1) {
+-			wr32(dma, 0x208, rd32(dma, 0x208) | (1u << 9));         /* bypass_dmashdl_txring */
+-		}
+-		wr32(pool, dsc + slot * 16 + 0, WIFI_POOL_PA + 0x2000);     /* SDPtr0 */
+-		wr32(pool, dsc + slot * 16 + 4, (len << 16) | (1u << 30));  /* SDLen0, LastSec0 */
+-		wr32(pool, dsc + slot * 16 + 8, 0);
+-		wr32(pool, dsc + slot * 16 + 12, 0);
+-		__asm__ volatile ("dsb sy" ::: "memory");
+-		uint32_t before = rd32(dma, 0x30c + ring * 0x10);
+-		wr32(dma, 0x308 + ring * 0x10, slot + 1);              /* CPU index: one more descriptor */
+-		didx = before;
+-		for (int i = 0; i < 200 && didx == before; i++) {
+-			didx = rd32(dma, 0x30c + ring * 0x10);
+-			if (didx == before) {
+-				delay(1000);
+-			}
+-		}
+-		didx = didx != before ? didx : 0;
+-		printf("RODIN WIFI: FW start try %d (TX ring %u%s): DMA index %u -> %u, descriptor 0x%08x; GLO_CFG 0x%08x, "
+-		    "HIF_RST 0x%08x, INT_STA 0x%08x, DBG 0x%08x, LPCTL 0x%08x\n", k + 1, ring,
+-		    k == 1 ? ", DMASHDL bypass" : "", before, rd32(dma, 0x30c + ring * 0x10), rd32(pool, dsc + slot * 16 + 4),
+-		    rd32(dma, 0x208), rd32(dma, 0x100), rd32(dma, 0x200), rd32(dma, 0x128), rodin_conn_rd(0x18060010));
++	rodin_conn_wr(0x18402120, rodin_conn_rd(0x18402120) | 2u);
++	printf("RODIN WIFI: FW start: WFDMA on, GLO_CFG 0x%08x (HyperOS 0x5430bc75), ring 15 0x%08x/%u, ring 2 0x%08x/%u\n",
++	    rd32(dma, 0x208), rd32(dma, 0x3f0), rd32(dma, 0x3f4), rd32(dma, 0x520), rd32(dma, 0x528));
++
++	uint32_t reg[3] = { 0, 0x88000000u, 0 };
++	a = rodin_wifi_cmd(3, 0, reg, 3, 1000, &eid, &len);
++	if (!a) {
++		rodin_wifi_dbg_flags("host", dma);
++		rodin_wifi_snapshot("no answer");
++		return;
+ 	}
+-	/* the answer: any RX descriptor with DMADONE */
+-	bool got = false;
+-	for (int t = 0; t < 2000 && !got; t++) {
+-		for (uint32_t r = 0; r < 4 && !got; r++) {
+-			for (uint32_t i = 0; i < WF_RXN && !got; i++) {
+-				uint32_t w1 = rd32(pool, 0x1000 + r * 0x100 + i * 16 + 4);
+-				if (!(w1 & (1u << 31))) {
+-					continue;
+-				}
+-				got = true;
+-				uint32_t n = (w1 >> 16) & 0x3fff;
+-				vm_offset_t b = pool + 0x4000 + (r * WF_RXN + i) * WF_RXBUF;
+-				printf("RODIN WIFI: FW start: RX ring %u slot %u: %u bytes after %d ms\n", r, i, n, t);
+-				for (uint32_t o = 0; o < n && o < 96; o += 16) {
+-					printf("RODIN WIFI: RX %03x: %08x %08x %08x %08x\n", o, rd32(b, o), rd32(b, o + 4),
+-					    rd32(b, o + 8), rd32(b, o + 12));
+-				}
+-				/* INIT_WIFI_EVENT after the RXD: look for EID 1 and status 0 at RXD sizes 16..32 */
+-				for (uint32_t rxd = 16; rxd <= 32; rxd += 4) {
+-					uint32_t h = rd32(b, rxd), e = rd32(b, rxd + 4), st = rd32(b, rxd + 8);
+-					if ((h >> 16) == 0xe000 && (e & 0xff) == 1) {
+-						printf("RODIN WIFI: init event at RXD size %u: EID 1 seq %u, status %u, CID 0x%02x: %s\n",
+-						    rxd, (e >> 8) & 0xff, st & 0xff, (st >> 8) & 0xff,
+-						    (st & 0xff) == 0 ? "WIFI FIRMWARE STARTED" : "firmware refused");
+-					}
+-				}
+-			}
+-		}
+-		if (!got) {
+-			delay(1000);
+-		}
++	printf("RODIN WIFI: THE WI-FI PROCESSOR ANSWERS: chip 0x%08x (HyperOS 0x02040400)\n", rd32(a, 4));
++	reg[1] = 0x88000004u;
++	(void)rodin_wifi_cmd(3, 0, reg, 3, 1000, &eid, &len);
++	/* PHY_ACTION: {magic, tag | length, ...}; tag 3 the front-end module, tag 4 calibrate; the numbers are this model's */
++	static uint32_t phy[113];
++	for (uint32_t cal = 0; cal < 2; cal++) {
++		static const struct { uint16_t i; uint32_t v; } fem[] = {
++			{ 2, 0x01180000 }, { 3, 0x3207 }, { 5, 0x00ec3c11 }, { 16, 0x00400800 }, { 18, 0x3c000000 }, { 19, 0xec },
++			{ 33, 0x5809 }, { 52, 0x8100 }, { 53, 0x83ffbe81 }, { 54, 0x8700ffff }, { 55, 0x15000083 }, { 56, 0x40 },
++			{ 73, 0x00680002 }, { 100, 0x00280003 },
++		};
++		bzero(phy, sizeof(phy));
++		phy[0] = 0x556789aa;
++		phy[1] = cal ? 0x01bc0104 : 0x01b40103;
++		if (cal) {
++			phy[2] = 0x00040001;
++			phy[3] = 0x102;
++		}
++		for (uint32_t i = 0; i < sizeof(fem) / sizeof(fem[0]); i++) {
++			phy[fem[i].i + 2 * cal] = fem[i].v;
++		}
++		(void)rodin_wifi_cmd(8, 0, phy, cal ? 113 : 111, 5000, &eid, &len);
++	}
++	static const uint32_t start[2] = { 0, 0 };
++	a = rodin_wifi_cmd(0x42, 0, start, 2, 5000, &eid, &len);
++	if (!a || eid != 1 || (rd32(a, 0) & 0xff) != 0) {
++		printf("RODIN WIFI: FW start: %s\n", a ? "the ROM refused" : "no answer");
++		rodin_wifi_snapshot("after FW start");
++		return;
+ 	}
+-	if (!got) {
+-		printf("RODIN WIFI: FW start: no answer in 2 s (RX DMA indexes %u %u %u %u, INT_STA 0x%08x)\n",
+-		    rd32(dma, 0x50c), rd32(dma, 0x51c), rd32(dma, 0x52c), rd32(dma, 0x53c), rd32(dma, 0x200));
+-		/* WPDMA debug flags as dbg_connac2x.c connac2x_dump_wfdma_dbg_value: select 0x100..0x131 at +0x124,
+-		 * read +0x128; host side here, the MCU side below through the AP2WF remap window */
+-		rodin_wifi_dbg_flags("host", dma);
+-		/* soc7_0_DumpAXIMasterDebugCr: HW AXI bus debug CRs 0x1802750c + 4 * 0..9 */
+-		printf("RODIN WIFI: AXI master dbg: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+-		    rodin_conn_rd(0x1802750c), rodin_conn_rd(0x18027510), rodin_conn_rd(0x18027514), rodin_conn_rd(0x18027518),
+-		    rodin_conn_rd(0x1802751c), rodin_conn_rd(0x18027520), rodin_conn_rd(0x18027524), rodin_conn_rd(0x18027528),
+-		    rodin_conn_rd(0x1802752c), rodin_conn_rd(0x18027530));
+-		/* the MCU-side WFDMA (chip 0x54000000) through WF_MCU_BUS_CR_AP2WF_REMAP_1 (0x18400120) and the
+-		 * SOC7_REMAP0 window 0x18500000 (soc7_0.c does the same for its debug CRs) */
+-		uint32_t remap0 = rodin_conn_rd(0x18400120);
+-		rodin_conn_wr(0x18400120, 0x54000000);
+-		vm_offset_t mdma = ml_io_map(0x18500000, 0x1000);
+-		if (mdma) {
+-			printf("RODIN WIFI: MCU WFDMA (remap 0x%08x -> 0x%08x): GLO_CFG 0x%08x INT_STA 0x%08x HIF_RST 0x%08x\n",
+-			    remap0, rodin_conn_rd(0x18400120), rd32(mdma, 0x208), rd32(mdma, 0x200), rd32(mdma, 0x100));
+-			for (uint32_t r = 0; r < 4; r++) {
+-				printf("RODIN WIFI: MCU WFDMA RX%u %08x/%u/%u/%u, TX%u %08x/%u/%u/%u\n", r, rd32(mdma, 0x500 + r * 16),
+-				    rd32(mdma, 0x504 + r * 16), rd32(mdma, 0x508 + r * 16), rd32(mdma, 0x50c + r * 16), r,
+-				    rd32(mdma, 0x300 + r * 16), rd32(mdma, 0x304 + r * 16), rd32(mdma, 0x308 + r * 16),
+-				    rd32(mdma, 0x30c + r * 16));
+-			}
+-			rodin_wifi_dbg_flags("MCU", mdma);
+-		}
+-		rodin_conn_wr(0x18400120, remap0);
+-		vm_offset_t shdl2 = ml_io_map(0x18026000, 0x1000);
+-		if (shdl2) {
+-			printf("RODIN WIFI: DMASHDL status 0x%08x, gp0 0x%08x, error flags 0x%08x\n", rd32(shdl2, 0x100),
+-			    rd32(shdl2, 0x140), rd32(shdl2, 0xdc));
++	printf("RODIN WIFI: WIFI FIRMWARE STARTED (ready 0x%08x, HyperOS 3)\n", rodin_conn_rd(0x180600f0));
++	a = rodin_wifi_cmd(0x8a, 0, NULL, 0, 3000, &eid, &len);
++	if (a) {
++		printf("RODIN WIFI: THE FIRMWARE TALKS: its capabilities, %u bytes in %u parts\n", len, rd32(a, 0) & 0xffff);
++		for (uint32_t o = 0; o + 8 < len && o < 608; o += 32) {
++			printf("RODIN WIFI: cap %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", o, rd32(a, o), rd32(a, o + 4),
++			    rd32(a, o + 8), rd32(a, o + 12), rd32(a, o + 16), rd32(a, o + 20), rd32(a, o + 24), rd32(a, o + 28));
+ 		}
+-		rodin_wifi_snapshot("after the tries");
+ 	}
++	rodin_wifi_snapshot("firmware running");
+ }
+ 
+ static void
+@@ -2926,13 +2928,17 @@ rodin_wifi_adie(void)
+ 		printf("RODIN WIFI: A-die: no mapping\n");
+ 		return;
+ 	}
+-	/* D-die: conn_von_top_host_ck_req to HW mode, conn_infra sysram cleared, conn2ap EMI window */
++	/* D-die: conn_von_top_host_ck_req to HW mode, conn_infra sysram cleared.
++	 * 0377: 0x1804b070/074, the window of addresses that go to the memory, stay as they are (0 and 0x7fffffff: all).
++	 * The vendor's source writes 0x04000000 and 0x43ffffff there by its comments, but its CONN_BUS_CR_BASE is by
++	 * mistake the address of CONN_BUS_CR_ON_BASE, so the driver HyperOS ships writes 0x1800e070/074, which hold nothing.
++	 * We believed the comments, and the Wi-Fi DMA never read its first descriptor. */
+ 	rodin_mask32(bcron, 0x120, 0x3, 0x3);
+ 	for (uint32_t o = 0; o < 0x5000; o += 4) {
+ 		wr32(sram, o, 0);
+ 	}
+-	wr32(bcr, 0x70, 0x04000000);
+-	wr32(bcr, 0x74, 0x43ffffff);
++	printf("RODIN WIFI: memory window of the connectivity bus 0x%08x-0x%08x, protector 0x%08x\n", rd32(bcr, 0x70),
++	    rd32(bcr, 0x74), rd32(bcr, 0x374));
+ 	uint32_t efuse = rd32(cfg, 0x20);
+ 	wr32(sram, 0x3800 + 0x20, efuse);                      /* SW_CR_D_DIE_EFUSE */
+ 	wr32(rgu, 0x50, 0x0);                                   /* sysram: no HW power down */
+@@ -3089,7 +3095,7 @@ rodin_wifi_thread(void *arg, wait_result_t result)
+ 	uintptr_t what = (uintptr_t)arg;     /* 1: power on, 2: RAM scan */
+ 	(void)result;
+ 	rodin_wait_ms(15000);
+-	if (what & 1) {
++	if ((what & 1) && rodin_wifi_places()) {
+ 		rodin_pmif_hold = true;
+ 		rodin_wait_ms(60);              /* a keys read in flight ends */
+ 		rodin_wifi_power_on();
+@@ -4639,7 +4645,7 @@ rodin_input_init(void)
+ 	rodin_touch_diag();
+ 	int wifidiag = 0;
+ 	PE_parse_boot_argn("rodinwifidiag", &wifidiag, sizeof(wifidiag));
+-	int wifion = 0;
++	int wifion = 1;
+ 	PE_parse_boot_argn("rodinwifion", &wifion, sizeof(wifion));
+ 	if (wifidiag) {
+ 		rodin_wifi_diag();     /* the state before; before the keys thread (shared PMIF channel) */

@@ -235,7 +235,6 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0321 (rodin): Wi-Fi step 4b: HIF reset release, 36-bit addressing, three kick tries with WFDMA state dumps.
 # 0322 changed 0321's rodin_input.c.
 git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c "$GITHUB_WORKSPACE/xnu/patches/0321-rodin-wifi-fw-start-tries.patch"
-strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN WIFI: FW start try %d (TX ring %u%s)' > /dev/null
 # 0322 (rodin): Wi-Fi WFDMA init in hal_pdma.c halWpdmaInitRing order (rings, prefetch, pointer reset, enable with chain mode).
 # 0323 changed 0322's rodin_input.c.
 git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c "$GITHUB_WORKSPACE/xnu/patches/0322-rodin-wifi-wfdma-linux-order.patch"
@@ -246,7 +245,6 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0324 (rodin): Wi-Fi HIF DMA scheduler (DMASHDL) init before the rings, WPDMA debug probe dump.
 # 0325 changed 0324's rodin_input.c.
 git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c "$GITHUB_WORKSPACE/xnu/patches/0324-rodin-wifi-dmashdl.patch"
-strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN WIFI: DMASHDL: status 0x%08x' > /dev/null
 # 0325 (rodin): Wi-Fi snapshot: WF MCU PC/LR log, ROM flag, PLE/PSE buffers, after ROM done and after the tries.
 # 0326 changed 0325's rodin_input.c.
 git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/rodin_input.c "$GITHUB_WORKSPACE/xnu/patches/0325-rodin-wifi-snapshot.patch"
@@ -455,3 +453,6 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0375-rodin
 # 0376 (rodin): the GPU's clock follows its load; the heat takes no more than needed.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0376-rodin-gpu-clock-by-load.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'the heat allows row %u, the load asks for %u' > /dev/null
+# 0377 (rodin): Wi-Fi's start as HyperOS's own driver does it; the memory where LK put it.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0377-rodin-wifi-as-hyperos.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'THE WI-FI PROCESSOR ANSWERS' > /dev/null

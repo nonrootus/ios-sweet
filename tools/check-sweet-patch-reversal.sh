@@ -464,3 +464,6 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0379-rodin
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN TORCH: level %d: %s' > /dev/null
 # 0380 (rodin): the sign of a touch is known, not learned (no new string).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0380-rodin-touch-sign.patch"
+# 0381 (sweet): SpringBoard's renderer loader by default, at the end of ElleKit's DYLD_INSERT_LIBRARIES.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0381-sweet-springboard-loader-after-ellekit.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F "SpringBoard's DYLD_INSERT_LIBRARIES gets the renderer loader at its end" > /dev/null

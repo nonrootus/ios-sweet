@@ -1,0 +1,80 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index cb3cc66..b45b085 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5576,9 +5576,13 @@ sweet_exec_wants_loader(struct image_params *imgp)
+ 	static int requested = -1;
+ 
+ 	if (requested < 0) {
+-		int value = 0;
+-		/* Off unless sweetsbloader=1: a jailbroken root injects SpringBoard's tweaks itself. */
+-		requested = PE_parse_boot_argn("sweetsbloader", &value, sizeof(value)) && value == 1;
++		int value = 1;
++		/*
++		 * On unless sweetsbloader=0. It was off: a jailbroken root injects SpringBoard's tweaks itself (ElleKit sets
++		 * DYLD_INSERT_LIBRARIES), and a second entry of ours, after it, would win. 0381: ours goes at the end of that list.
++		 */
++		(void)PE_parse_boot_argn("sweetsbloader", &value, sizeof(value));
++		requested = value == 1;
+ 	}
+ 	return requested && imgp->ip_strings != NULL &&
+ 	       strcmp(imgp->ip_strings + strlen(EXECUTABLE_KEY),
+@@ -5730,6 +5734,11 @@ exec_extract_strings(struct image_params *imgp)
+ 	/* Note where the args ends and env begins. */
+ 	imgp->ip_endargv = imgp->ip_strendp;
+ 	imgp->ip_envc = 0;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	bool sweet_loader = sweet_exec_wants_loader(imgp);
++	static const char sweet_insert[] = "DYLD_INSERT_LIBRARIES=";
++	static const char sweet_lib[] = "/sweet/lib/libSweetRendererLoader.dylib";
++#endif
+ 
+ 	/* Now, get the environment */
+ 	while (envv != 0LL) {
+@@ -5747,10 +5756,37 @@ exec_extract_strings(struct image_params *imgp)
+ 		/*
+ 		 * av[n...] = env[n]
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		char *sweet_start = imgp->ip_strendp;
++#endif
+ 		error = exec_add_user_string(imgp, env, imgp->ip_seg, TRUE);
+ 		if (error) {
+ 			goto bad;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		/* ElleKit's list (or anyone's): ours at its end, ":" between; the terminating NUL is overwritten */
++		if (sweet_loader && strncmp(sweet_start, sweet_insert, sizeof(sweet_insert) - 1) == 0) {
++			bool empty = sweet_start[sizeof(sweet_insert) - 1] == '\0';
++			imgp->ip_strendp--;
++			imgp->ip_strspace++;
++			imgp->ip_argspace++;
++			if (!empty) {
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(":"), UIO_SYSSPACE, TRUE);
++				if (error) {
++					goto bad;
++				}
++				imgp->ip_strendp--;
++				imgp->ip_strspace++;
++				imgp->ip_argspace++;
++			}
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(sweet_lib), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			sweet_loader = false;
++			printf("SWEET CI: SpringBoard's DYLD_INSERT_LIBRARIES gets the renderer loader at its end\n");
++		}
++#endif
+ 		if (imgp->ip_argspace < new_ptr_size) {
+ 			error = E2BIG;
+ 			goto bad;
+@@ -5765,7 +5801,7 @@ exec_extract_strings(struct image_params *imgp)
+ 	 * without Metal they take Apple's OpenGL ES, which has no driver here, and SpringBoard
+ 	 * crashed at every start. The "AMFI" policy (sweet_amfi.c) lets dyld honour the variable.
+ 	 */
+-	if (sweet_exec_wants_loader(imgp)) {
++	if (sweet_loader) {   /* no DYLD_INSERT_LIBRARIES of its own */
+ 		static const char loader[] = "DYLD_INSERT_LIBRARIES=/sweet/lib/libSweetRendererLoader.dylib";
+ 
+ 		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(loader), UIO_SYSSPACE, TRUE);

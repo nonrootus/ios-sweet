@@ -3,6 +3,9 @@
 # Kept out of xnu.yml: a workflow step is limited to 21000 characters.
 set -e
 : "${GITHUB_WORKSPACE:?}"
+# 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
+# 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0384-rodin-wifi-station.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0122-sweet-gmu-tcm-power-recheck.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0124-sweet-smmu-snapshot-probe.patch"
 # 0139 supersedes 0125 HFI bytes and 0126 table helpers; exact cmp below.
@@ -478,3 +481,7 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0382-rodin
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN WIFI: SCAN %s: %u networks heard' > /dev/null
 # 0383 (rodin): the flashlight's off leaves an unpowered chip alone (no new string).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0383-rodin-torch-off-quiet.patch"
+# 0384 (rodin): Wi-Fi in iOS: the station (scan, WPA2 join, data) behind the Nord 2 iOS Wi-Fi layer.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0384-rodin-wifi-station.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0384-rodin-wifi-station.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN WIFI STA: CONNECTED; the interface is up (%d)' > /dev/null

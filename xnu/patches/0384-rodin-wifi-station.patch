@@ -226,10 +226,10 @@ index 5a99bce..02d2123 100644
  		printf("RODIN WIFI: FW start: no mapping\n");
 diff --git a/bsd/dev/rodin_wifi_station.c b/bsd/dev/rodin_wifi_station.c
 new file mode 100644
-index 0000000..f244291
+index 0000000..e7ef9b4
 --- /dev/null
 +++ b/bsd/dev/rodin_wifi_station.c
-@@ -0,0 +1,1483 @@
+@@ -0,0 +1,1485 @@
 +/*
 + * 0384 rodin (Poco X7 Pro, MT6899 Wi-Fi, gen4m soc7_0, connac2x): the station behind iOS's Wi-Fi.
 + *
@@ -494,7 +494,9 @@ index 0000000..f244291
 +	if (bytes > n || bytes < 24 || bytes > sizeof(rws_rxbuf)) {
 +		return;
 +	}
-+	if ((d1 & 0x0f800000u) || (d2 & 0x0b800000u) || (d4 & 3)) {
++	/* errors: DW1 bits 24..27 (Nord 2 also counts DW1 bit 23 and DW2 bit 25, which MT6899 sets on good beacons and on
++	 * the AP's authentication answer: HyperOS's capture) */
++	if ((d1 & 0x0f000000u) || (d2 & 0x09800000u) || (d4 & 3)) {
 +		pr.rx_drop++;
 +		return;
 +	}
@@ -4504,10 +4506,10 @@ index 0000000..b5ee7a6
 +#endif
 diff --git a/bsd/dev/wifi_scan_bss.c b/bsd/dev/wifi_scan_bss.c
 new file mode 100644
-index 0000000..91f1711
+index 0000000..a69546a
 --- /dev/null
 +++ b/bsd/dev/wifi_scan_bss.c
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,113 @@
 +/* From ios-denniz (OnePlus Nord 2 iOS port), xnu/stage-q10jfinal44ts, APSL-2.0; taken for rodin (Poco X7 Pro) 2026-12-15. */
 +#include <arm64/sweet_early.h>
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
@@ -4525,7 +4527,9 @@ index 0000000..91f1711
 + bytes=le16(p);d1=le32(p+4);d2=le32(p+8);groups=(d1>>11)&31;
 + /* Restrictive unprotected, unfragmented management subset. No reorder,
 +  * decrypt, translated Ethernet or offloaded packet interpretation. */
-+ if((d1&0x0fff0000u)||
++ /* rodin 0384: MT6899 sets DW1 bit 23 on about half of the beacons and probe responses HyperOS's own driver
++  * took into its scan (work/android-wifi/cap2.txt): not an error there. */
++ if((d1&0x0f7f0000u)||
 +    (d2&((1u<<13)|(1u<<23)|(1u<<24)|(1u<<25)|(1u<<27)))||
 +    (le32(p+16)&(3u<<11)))return -1;
 + if(groups&8)off+=16;

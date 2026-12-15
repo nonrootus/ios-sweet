@@ -130,7 +130,8 @@ git -C dxb/xnu apply --reverse --check --exclude=bsd/dev/sweet_usb.c "$GITHUB_WO
 # 0212: the GPU bring-up accepts wfi=1 too (jtag=1 still keeps CPU idle off until bsd_init).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0212-sweet-gpu-bringup-accepts-wfi.patch"
 # 0213: no kernel loader in SpringBoard; DYLD variables for every launchd child (tweaks).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0213-sweet-jailbreak-tweak-injection.patch"
+# kern_exec.c left out: 0381 rewrote 0213's sweetsbloader lines (its own check is below).
+git -C dxb/xnu apply --reverse --check --exclude=bsd/kern/kern_exec.c "$GITHUB_WORKSPACE/xnu/patches/0213-sweet-jailbreak-tweak-injection.patch"
 # 0214: the GPU runtime health check no longer requires CPU idle off.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0214-sweet-gpu-runtime-allows-cpu-idle.patch"
 # 0215: asynchronous GPU submission with fences and deferred buffer release.

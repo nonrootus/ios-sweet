@@ -1,5 +1,14 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Rodin branch, IOKit 0386
+
+On rodin, the iOS system can leave the service root busy while configd enumerates
+network interfaces. One boot took 240 s from stack open to the Wi-Fi event pipe.
+The next boot took 6 ms despite the same busy count. Patch 0386 (tree 1ef6f62)
+omits the paired daemon hold and release on SWEET, retaining driver matching,
+other busy counts and resource publication. Local ARM64 syntax checks passed.
+Pending CI and device test. Compare root_busy and the stack-to-pipe interval.
+
 ## Rodin branch, display test 0365
 
 The target is a steady 110-120 FPS. With sweetfb_hz=120 on the known rodin framebuffer

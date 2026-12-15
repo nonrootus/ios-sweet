@@ -1,0 +1,33 @@
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 59c834e..dcc90c7 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -1200,7 +1200,10 @@ IOService::iokitDaemonLaunched(void)
+ 	}
+ 	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
+ 	startDeferredMatches();
++#if !defined(ARM64_BOARD_CONFIG_SWEET)
++	/* Paired with the daemon hold in StartIOKitMatching(). */
+ 	getServiceRoot()->adjustBusy(-1);
++#endif
+ 	IOService::publishUserResource(gIOResourceIOKitKey);
+ #endif /* !NO_KEXTD */
+ }
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index d74c063..1d77000 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -194,7 +194,13 @@ StartIOKitMatching(void)
+ 		 * messages the kernel after the in-kernel linker has been
+ 		 * removed and personalities have been sent.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		/* The rodin iOS root has no matching daemon completion. Leave real
++		 * driver activity visible to configd during interface enumeration. */
++		IOLog("RODIN IOKIT: no daemon hold on the service root\n");
++#else
+ 		IOService::getServiceRoot()->adjustBusy(1);
++#endif
+ 	}
+ #endif
+ }

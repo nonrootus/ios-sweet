@@ -1,0 +1,14 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 6c89c0e..5a99bce 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -1824,6 +1824,9 @@ rodin_torch_set(int level)
+ 		return ENODEV;
+ 	}
+ 	if (level == 0) {
++		if (!(rd32(gpio, 0x110) & (1u << 30))) {
++			return 0;               /* off already: the chip has no power, it would not answer (0383) */
++		}
+ 		e = i2c_wr_reg(&i2c_torch, 0x63, 1, 0x80);
+ 		wr32(gpio, 0x110, rd32(gpio, 0x110) & ~(1u << 30));
+ 		return e;

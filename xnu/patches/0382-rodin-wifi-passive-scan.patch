@@ -1,0 +1,216 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index c3cb223..6c89c0e 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -2853,6 +2853,7 @@ struct rodin_wf {
+ 	vm_offset_t dma, pool;
+ 	uint32_t pa;                    /* of the pool */
+ 	uint32_t tx, rx, seq;
++	uint32_t rxo[4];                /* rings 0, 1 and 3 (ring 2 is rx) */
+ };
+ static struct rodin_wf rodin_wf;
+ 
+@@ -2930,6 +2931,193 @@ rodin_wifi_cmd(uint32_t cid, uint32_t flags, const uint32_t *body, uint32_t word
+ 	return 0;
+ }
+ 
++/* A command the firmware does not answer (a "set"): on ring 15, then wait until the DMA has taken it. */
++static void
++rodin_wifi_send(uint32_t cid, const uint32_t *body, uint32_t words)
++{
++	struct rodin_wf *w = &rodin_wf;
++	uint32_t slot = w->tx % WF_RINGN, n = 64 + words * 4, seq = ++w->seq;
++	uint32_t b = WF_BUFS + (4 * WF_RINGN + slot) * WF_BUF, d = 3 * 0x100 + slot * 16;
++	for (uint32_t o = 0; o < 64; o += 4) {
++		wr32(w->pool, b + o, 0);
++	}
++	wr32(w->pool, b + 0, n | (2u << 23));
++	wr32(w->pool, b + 4, 1u << 16);
++	wr32(w->pool, b + 32, n - 32);
++	wr32(w->pool, b + 36, cid | (0xa0u << 8) | (1u << 16) | (seq << 24));
++	for (uint32_t i = 0; i < words; i++) {
++		wr32(w->pool, b + 64 + i * 4, body[i]);
++	}
++	wr32(w->pool, d + 0, w->pa + b);
++	wr32(w->pool, d + 8, 0);
++	wr32(w->pool, d + 12, 0);
++	wr32(w->pool, d + 4, (n << 16) | (1u << 30));
++	__asm__ volatile ("dsb sy" ::: "memory");
++	w->tx++;
++	wr32(w->dma, 0x3f8, w->tx % WF_RINGN);
++	uint32_t i = 0;
++	for (; i < 100 && rd32(w->dma, 0x3fc) != w->tx % WF_RINGN; i++) {
++		delay(500);
++	}
++	printf("RODIN WIFI: set 0x%02x #%u, %u bytes%s\n", cid, seq, n, i < 100 ? "" : ": NOT TAKEN by the DMA");
++}
++
++/*
++ * 0382: the networks around, by a passive scan (the radio only listens; no probe request goes out). HyperOS's way to it,
++ * from its capture (work/android-wifi/cap2.txt): BASIC_CONFIG (0x02), SET_DOMAIN_INFO (0x0f) twice as it sent them (country
++ * CN), SET_DBDC_PARMS (0x28), BSS 0 activated (0x11: network type AIS, a locally administered address of our own), the RX
++ * filter (0x0a), then SCAN_REQ_V2 (0x03, 1192 bytes, version 1, wildcard, every channel, the firmware's dwell times; the
++ * scan type passive where HyperOS asked an active one). Left out: the NVRAM (0x48) and the power limits (0x49): they are for
++ * sending. Beacons and probe responses come up as frames (RXD 0x3801, connac2x RXD v2: 24 bytes, then groups 4, 1, 2, 3 of
++ * 16, 16, 8, 8 bytes) on any RX ring; the end is EVENT_ID_SCAN_DONE (0x0d).
++ */
++struct rodin_bss {
++	uint8_t bssid[6], ch;
++	int8_t rssi;
++	char ssid[33];
++};
++static struct rodin_bss rodin_bss[64];
++static uint32_t rodin_nbss;
++
++static void
++rodin_wifi_frame(vm_offset_t a, uint32_t ring)
++{
++	uint32_t dw0 = rd32(a, 0), dw1 = rd32(a, 4), dw2 = rd32(a, 8), dw3 = rd32(a, 12);
++	uint32_t n = dw0 & 0xffff, g = (dw1 >> 11) & 0x1f;
++	if (g & 0x10) {
++		return;                                 /* group 5: its size is the chip's, not known here */
++	}
++	uint32_t g3 = 24 + ((g & 8) ? 16 : 0) + ((g & 1) ? 16 : 0) + ((g & 2) ? 8 : 0);
++	uint32_t off = g3 + ((g & 4) ? 8 : 0) + ((dw2 >> 14) & 3);
++	if (n > WF_RXBUF || off + 36 > n) {
++		return;
++	}
++	volatile const uint8_t *p = (volatile const uint8_t *)a;
++	uint32_t fc = p[off] | (p[off + 1] << 8);
++	if ((fc & 0xfc) != 0x80 && (fc & 0xfc) != 0x50) {
++		return;                                 /* not a beacon, not a probe response */
++	}
++	struct rodin_bss b;
++	bzero(&b, sizeof(b));
++	for (uint32_t i = 0; i < 6; i++) {
++		b.bssid[i] = p[off + 16 + i];
++	}
++	b.ch = (dw3 >> 8) & 0xff;
++	b.rssi = (g & 4) ? (int8_t)(((int)p[g3 + 4] - 220) / 2) : 0;
++	bool named = false;
++	for (uint32_t ie = off + 36; ie + 2 <= n;) {
++		uint32_t id = p[ie], len = p[ie + 1];
++		if (ie + 2 + len > n) {
++			break;
++		}
++		if (id == 0 && !named && len <= 32) {
++			named = true;
++			for (uint32_t i = 0; i < len; i++) {
++				uint8_t c = p[ie + 2 + i];
++				b.ssid[i] = (c >= 0x20 && c < 0x7f) ? (char)c : '?';
++			}
++		} else if (id == 3 && len == 1) {
++			b.ch = p[ie + 2];
++		}
++		ie += 2 + len;
++	}
++	for (uint32_t i = 0; i < rodin_nbss; i++) {
++		if (memcmp(rodin_bss[i].bssid, b.bssid, 6) == 0) {
++			if (b.rssi > rodin_bss[i].rssi) {
++				rodin_bss[i].rssi = b.rssi;
++			}
++			return;
++		}
++	}
++	if (rodin_nbss < sizeof(rodin_bss) / sizeof(rodin_bss[0])) {
++		rodin_bss[rodin_nbss++] = b;
++	}
++	printf("RODIN WIFI: NETWORK %u: \"%s\" %02x:%02x:%02x:%02x:%02x:%02x channel %u, %d dBm (%s, ring %u)\n", rodin_nbss,
++	    b.ssid[0] ? b.ssid : "(hidden)", b.bssid[0], b.bssid[1], b.bssid[2], b.bssid[3], b.bssid[4], b.bssid[5], b.ch,
++	    b.rssi, (fc & 0xfc) == 0x80 ? "beacon" : "probe response", ring);
++}
++
++/* Everything on the four RX rings, for ms; true once the scan's end came. */
++static bool
++rodin_wifi_rx_all(uint32_t ms, uint32_t *events)
++{
++	struct rodin_wf *w = &rodin_wf;
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	for (;;) {
++		bool any = false;
++		for (uint32_t r = 0; r < 4; r++) {
++			uint32_t *ix = r == 2 ? &w->rx : &w->rxo[r];
++			for (uint32_t k = 0; k < WF_RINGN; k++) {
++				uint32_t slot = *ix % WF_RINGN, dsc = 0x500 + r * 0x100 + slot * 16;
++				if (!(rd32(w->pool, dsc + 4) & (1u << 31))) {
++					break;
++				}
++				vm_offset_t a = w->pool + WF_BUFS + (r * WF_RINGN + slot) * WF_BUF;
++				uint32_t dw0 = rd32(a, 0);
++				bool done = false;
++				if ((dw0 >> 16) == 0x3800) {
++					uint32_t e = rd32(a, 28) & 0xff;
++					if (e != 0x27 && (*events)++ < 40) {
++						printf("RODIN WIFI: event 0x%02x, %u bytes, ring %u: %08x %08x %08x %08x\n", e,
++						    rd32(a, 24) & 0xffff, r, rd32(a, 32), rd32(a, 36), rd32(a, 40), rd32(a, 44));
++					}
++					done = e == 0x0d;
++				} else {
++					rodin_wifi_frame(a, r);
++				}
++				(*ix)++;
++				wr32(w->pool, dsc + 4, WF_RXBUF << 16);
++				__asm__ volatile ("dsb sy" ::: "memory");
++				wr32(w->dma, 0x508 + r * 16, slot);
++				any = true;
++				if (done) {
++					return true;
++				}
++			}
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		if (ns > ms * 1000000ull) {
++			return false;
++		}
++		if (!any) {
++			rodin_wait_ms(2);
++		}
++	}
++}
++
++static void
++rodin_wifi_scan(void)
++{
++	static const uint32_t basic[3] = { 0, 0x00070007, 0 };
++	static const uint32_t domain[2][14] = {
++		{ 0x0001434e, 0x01010151, 0, 0x0e010152, 0, 0x24040273, 0, 0x34040276, 4, 0x64040279, 0xc, 0x9504027d, 0, 0 },
++		{ 0x0000434e, 0x01010151, 0xd, 0x24040273, 4, 0x34040276, 0x104, 0x79, 0, 0x9504027d, 5, 0, 0, 0 },
++	};
++	static const uint32_t dbdc[9] = { 0, 0x00240001 };
++	/* BSS 0, active, AIS, own address 0: 02:52:4f:44:49:4e ("RODIN", locally administered), broadcast entry 5 */
++	static const uint32_t bss[3] = { 0x00000100, 0x444f5202, 0x00054e49 };
++	static const uint32_t filter[17] = { 0xc };
++	static uint32_t req[298];
++	uint32_t events = 0;
++	rodin_wifi_send(0x02, basic, 3);
++	rodin_wifi_send(0x0f, domain[0], 14);
++	rodin_wifi_send(0x0f, domain[1], 14);
++	rodin_wifi_send(0x28, dbdc, 9);
++	rodin_wifi_send(0x11, bss, 3);
++	rodin_wifi_send(0x0a, filter, 17);
++	(void)rodin_wifi_rx_all(500, &events);
++	bzero(req, sizeof(req));
++	req[0] = 0x01000001u;          /* bytes: seq 1, BSS 0, passive (0), wildcard SSID (1) (HyperOS: 01 00 01 01, active) */
++	req[1] = 0x01000000u;          /* 0 SSIDs, 0 probe requests, no options, version 1 */
++	rodin_nbss = 0;
++	rodin_wifi_send(0x03, req, 298);
++	bool done = rodin_wifi_rx_all(20000, &events);
++	printf("RODIN WIFI: SCAN %s: %u networks heard\n", done ? "DONE" : "NOT DONE in 20 s", rodin_nbss);
++	if (!done) {
++		rodin_wifi_snapshot("scan");
++	}
++}
++
+ static void
+ rodin_wifi_fw_start(void)
+ {
+@@ -3055,6 +3243,9 @@ rodin_wifi_fw_start(void)
+ 		}
+ 	}
+ 	rodin_wifi_snapshot("firmware running");
++	if (a) {
++		rodin_wifi_scan();
++	}
+ }
+ 
+ static void

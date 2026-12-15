@@ -455,16 +455,26 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0375-rodin
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0376-rodin-gpu-clock-by-load.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'the heat allows row %u, the load asks for %u' > /dev/null
 # 0377 (rodin): Wi-Fi's start as HyperOS's own driver does it; the memory where LK put it.
+# 0382 and 0383 rewrite some of 0377's and 0379's lines: those two are checked with 0383 and 0382 taken back, then put again.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0383-rodin-torch-off-quiet.patch"
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0382-rodin-wifi-passive-scan.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0377-rodin-wifi-as-hyperos.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0379-rodin-torch.patch"
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0382-rodin-wifi-passive-scan.patch"
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0383-rodin-torch-off-quiet.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'THE WI-FI PROCESSOR ANSWERS' > /dev/null
 # 0378 (rodin): the brightness slider (AppleARMBacklight, DCS 0x51 in the vertical blank).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0378-rodin-brightness.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN BL: AppleARMBacklight %s' > /dev/null
-# 0379 (rodin): the flashlight (kern.rodin_torch).
-git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0379-rodin-torch.patch"
+# 0379 (rodin): the flashlight (kern.rodin_torch). Its reversal is checked with 0377's.
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN TORCH: level %d: %s' > /dev/null
 # 0380 (rodin): the sign of a touch is known, not learned (no new string).
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0380-rodin-touch-sign.patch"
 # 0381 (sweet): SpringBoard's renderer loader by default, at the end of ElleKit's DYLD_INSERT_LIBRARIES.
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0381-sweet-springboard-loader-after-ellekit.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F "SpringBoard's DYLD_INSERT_LIBRARIES gets the renderer loader at its end" > /dev/null
+# 0382 (rodin): a passive Wi-Fi scan, the networks to the log.
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0382-rodin-wifi-passive-scan.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN WIFI: SCAN %s: %u networks heard' > /dev/null
+# 0383 (rodin): the flashlight's off leaves an unpowered chip alone (no new string).
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0383-rodin-torch-off-quiet.patch"

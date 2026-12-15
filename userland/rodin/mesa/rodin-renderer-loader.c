@@ -153,6 +153,7 @@ ci_on_cpu(void)
 static float torch_level;
 static int torch_hooks = -1;            /* methods replaced; -1: no flashlight in the kernel */
 static IMP torch_original_needs;
+static IMP torch_original_enabled;
 
 static bool
 torch_set(float level)
@@ -237,6 +238,28 @@ torch_needs(id self, SEL cmd, id info)
 	return ((id (*)(id, SEL))objc_msgSend)(fewer, sel_registerName("autorelease"));
 }
 
+/*
+ * Control Center's list of the user's modules was made on the first boot, when the flashlight's module was not
+ * allowed (no "camera-flash"), so it is not on it, and Settings cannot add it (its own process has no hook).
+ * SpringBoard's settings provider gives the list with the flashlight at its end when it is missing.
+ */
+static id
+torch_enabled(id self, SEL cmd)
+{
+	id ids = ((id (*)(id, SEL))torch_original_enabled)(self, cmd);
+	CFStringRef light = CFSTR("com.apple.control-center.FlashlightModule");
+	if (!ids || !class_respondsToSelector(object_getClass(ids), sel_registerName("arrayByAddingObject:")) ||
+	    ((BOOL (*)(id, SEL, CFStringRef))objc_msgSend)(ids, sel_registerName("containsObject:"), light)) {
+		return ids;
+	}
+	static bool told;
+	if (!told) {
+		told = true;
+		fputs("RODIN TORCH: the flashlight's module is put on Control Center's list\n", stderr);
+	}
+	return ((id (*)(id, SEL, CFStringRef))objc_msgSend)(ids, sel_registerName("arrayByAddingObject:"), light);
+}
+
 static IMP
 torch_replace(Class cls, const char *name, IMP imp)
 {
@@ -255,7 +278,7 @@ torch_replace(Class cls, const char *name, IMP imp)
 static void
 torch_hook(void)
 {
-	static bool light, center;
+	static bool light, center, settings;
 	if (torch_hooks < 0) {
 		return;
 	}
@@ -279,6 +302,12 @@ torch_hook(void)
 		center = true;
 		torch_original_needs = torch_replace(object_getClass((id)cls), "_requiredCapabilitiesForInfoDictionary:", (IMP)torch_needs);
 		fprintf(stderr, "RODIN TORCH: Control Center's list of needs %s\n", torch_original_needs ? "found" : "NOT FOUND");
+	}
+	cls = settings ? Nil : objc_getClass("CCSModuleSettingsProvider");
+	if (cls) {
+		settings = true;
+		torch_original_enabled = torch_replace(cls, "orderedUserEnabledModuleIdentifiers", (IMP)torch_enabled);
+		fprintf(stderr, "RODIN TORCH: Control Center's list of modules %s\n", torch_original_enabled ? "found" : "NOT FOUND");
 	}
 }
 

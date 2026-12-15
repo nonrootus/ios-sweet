@@ -6,6 +6,7 @@ set -e
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0386-rodin-iokit-daemon-hold.patch"
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0387-rodin-gpu-load-and-dispatch.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0385-rodin-wifi-stays-connected.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0384-rodin-wifi-station.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0122-sweet-gmu-tcm-power-recheck.patch"
@@ -495,3 +496,8 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0386-rodin-iokit-daemon-hold.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0386-rodin-iokit-daemon-hold.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN IOKIT: no daemon hold on the service root' > /dev/null
+
+# 0387 (rodin) measures GPU load and dispatches command groups.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0387-rodin-gpu-load-and-dispatch.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0387-rodin-gpu-load-and-dispatch.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: group scheduling %d, load tracking always on' > /dev/null

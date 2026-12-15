@@ -1,0 +1,291 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 7324f40..1d18adb 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -203,6 +203,7 @@ struct RMVm {
+ struct RMSync;
+ struct RMJob {
+ 	uint64_t seqno;
++	uint64_t ring_end;              /* end of this job in the command ring */
+ 	uint64_t stream;                /* the program's stream (the stall report shows it) */
+ 	uint32_t stream_size;
+ 	uint32_t nsig;
+@@ -215,7 +216,7 @@ struct RMQueue {
+ 	RMBo ring;
+ 	uint64_t ring_va;
+ 	uint32_t ring_size;
+-	uint64_t insert, submitted, completed;
++	uint64_t insert, submitted, published, completed;
+ 	uint32_t prio;
+ 	volatile uint32_t *uin;         /* the user I/O pages in the slot's MCU zone */
+ 	const volatile uint32_t *uout;
+@@ -232,7 +233,8 @@ struct RMQueue {
+ };
+ 
+ struct RMGroup {
+-	bool used;
++	bool used, display;
++	uint64_t generation;
+ 	RodinMaliUserClient *owner;
+ 	uint32_t slot, vm_id, nq, state, fatal;
+ 	int pid;                        /* 0363: the process that made it */
+@@ -1353,7 +1355,12 @@ RodinMaliUserClient::groupCreate(group_create *r)
+ 	g->slot = slot;
+ 	g->vm_id = r->vm_id;
+ 	g->nq = r->queues.count;
++	static uint64_t group_generation;
++	g->generation = ++group_generation;
+ 	g->pid = proc_selfpid();
++	char process[32] = {};
++	proc_selfname(process, (int)sizeof(process));
++	g->display = !strncmp(process, "backboardd", sizeof(process));
+ 	vm->groups++;
+ 	uint32_t zmcu = 0;
+ 	uint64_t zpa = 0;
+@@ -1451,6 +1458,102 @@ RodinMaliUserClient::groupCreate(group_create *r)
+ 	return started ? kIOReturnSuccess : kIOReturnTimeout;
+ }
+ 
++/* 0387: software dispatch under dev_lock. A queue may have accepted work
++ * beyond its visible CS_INSERT. Never let two groups request the shared
++ * tiler and fragment endpoints at once (xnu100). A group runs a snapshot
++ * of its queues. Once another group waits the snapshot stops growing.
++ * Alternate display and round-robin app batches under contention. */
++static int serial_groups = 1;
++static int running_group = -1;
++static uint32_t ready_groups, next_app, next_display, switches;
++static bool prefer_display = true;
++static bool completion_asleep;
++
++static int
++pick_group(void)
++{
++	for (unsigned pass = 0; pass < 2; pass++) {
++		const bool screen = pass ? !prefer_display : prefer_display;
++		uint32_t &cursor = screen ? next_display : next_app;
++		for (uint32_t n = 0; n < kMaxGroups; n++) {
++			const uint32_t s = (cursor + n) % kMaxGroups;
++			if ((ready_groups & (1u << s)) && groups[s].used && groups[s].display == screen) {
++				cursor = (s + 1) % kMaxGroups;
++				prefer_display = !screen;
++				return (int)s;
++			}
++		}
++	}
++	return -1;
++}
++
++static void
++publish_group(RMGroup *g)
++{
++	const uint32_t bit = 1u << g->slot;
++	bool waiting = false, published = false;
++	for (uint32_t i = 0; i < g->nq; i++) {
++		RMQueue *q = &g->q[i];
++		/* Cap an app batch to two jobs per queue to bound competition
++		 * with the display. Keep the compositor's existing fast path. */
++		const uint64_t limit = q->completed + 2;
++		const uint64_t end = serial_groups && !g->display && q->submitted > limit ? limit : q->submitted;
++		waiting |= end < q->submitted;
++		if (end > q->published) {
++			const uint32_t at = (q->job_head + (uint32_t)(end - q->completed - 1)) % kMaxJobs;
++			q->published = end;
++			*(volatile uint64_t *)q->uin = q->jobs[at].ring_end;
++			rodin_mali_cpu_to_gpu(q->uin_pa, 64);
++			published = true;
++		}
++	}
++	ready_groups = waiting ? ready_groups | bit : ready_groups & ~bit;
++	if (published) {
++		wr(kDoorbells + (g->slot + 1) * 0x10000, 1);
++	}
++}
++
++static void
++dispatch_group(void)
++{
++	if (running_group >= 0) {
++		RMGroup *g = &groups[running_group];
++		for (uint32_t i = 0; i < g->nq; i++) {
++			if (g->q[i].completed != g->q[i].published) {
++				return;
++			}
++		}
++	}
++	running_group = ready_groups ? pick_group() : -1;
++	if (running_group >= 0) {
++		if (++switches <= 8 || switches % 4096 == 0) {
++			IOLog("RODIN MALI GPU: dispatch %u group %u queued mask %x\n", switches, running_group + 1, ready_groups);
++		}
++		publish_group(&groups[running_group]);
++	}
++}
++
++static void
++schedule_group(RMGroup *g)
++{
++	if (!serial_groups || (running_group == (int)g->slot && !ready_groups)) {
++		publish_group(g);
++	} else {
++		ready_groups |= 1u << g->slot;
++		dispatch_group();
++	}
++}
++
++static void
++forget_group(uint32_t slot)
++{
++	ready_groups &= ~(1u << slot);
++	if (running_group == (int)slot) {
++		running_group = -1;
++		dispatch_group();
++	}
++}
++
+ IOReturn
+ RodinMaliUserClient::groupDestroy(uint32_t handle)
+ {
+@@ -1475,6 +1578,7 @@ RodinMaliUserClient::groupDestroy(uint32_t handle)
+ 	bo_release(&g->syncs);
+ 	vms[g->vm_id].groups--;
+ 	g->used = false;
++	forget_group(g->slot);
+ 	pend_settle();                                  /* its jobs' fences signal (as DRM's do, with an error) */
+ 	IOLockUnlock(dev_lock);
+ 	return kIOReturnSuccess;
+@@ -1786,7 +1890,7 @@ static struct {
+ 	RMPassTimes passes[kPassBuckets];
+ } job_times;
+ 
+-/* 0372: the GPU's working time so far, in ticks of 13 MHz (rodingpustats=1; else 0), for the clock's governor */
++/* 0387: keep queue 0 timestamps for DVFS even when detailed job statistics are disabled. */
+ static volatile uint64_t gpu_worked;
+ extern "C" uint64_t rodin_mali_worked(void);
+ extern "C" uint64_t
+@@ -1810,7 +1914,7 @@ job_timed(RMGroup *g, RMQueue *q, const RMJob *j)
+ 	const volatile uint64_t *m = (const volatile uint64_t *)((const uint8_t *)g->syncs.mem->getBytesNoCopy() + at);
+ 	const uint64_t t[4] = { m[0], m[1], m[2], m[3] };
+ 	static uint32_t told = 4;
+-	if (told) {
++	if (call_stats && told) {
+ 		told--;
+ 		IOLog("RODIN MALI GPU: job %llu's times: submitted at %llu, started +%lld, program from +%lld to +%lld, done +%lld\n",
+ 		    j->seqno, j->given, (int64_t)(t[0] - j->given), (int64_t)(t[1] - j->given), (int64_t)(t[2] - j->given),
+@@ -1822,10 +1926,14 @@ job_timed(RMGroup *g, RMQueue *q, const RMJob *j)
+ 		return;
+ 	}
+ 	const uint64_t run = t[2] - t[1];
++	gpu_worked += run;
++	if (!call_stats) {
++		q->last_end = t[3];
++		return;
++	}
+ 	job_times.jobs++;
+ 	job_times.before += t[1] - t[0];
+ 	job_times.run += run;
+-	gpu_worked += run;
+ 	pass_time(job_times.passes, j->pass, run);
+ 	job_times.after += t[3] - t[2];
+ 	if (q->last_end) {
+@@ -1991,12 +2099,17 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		if (submit_depth && room > submit_depth) {
+ 			room = submit_depth;
+ 		}
++		const uint64_t generation = g->generation;
+ 		const uint64_t full_at = mach_absolute_time();
+ 		uint64_t full_ns = 0;
+ 		while (q->job_count >= room && full_ns < 5000000000ULL) {
+ 			IOLockUnlock(dev_lock);
+ 			wait_a_bit(full_at);
+ 			IOLockLock(dev_lock);
++			if (!g->used || g->owner != this || qs.queue_index >= g->nq || g->generation != generation) {
++				IOLockUnlock(dev_lock);
++				return kIOReturnBadArgument;
++			}
+ 			absolutetime_to_nanoseconds(mach_absolute_time() - full_at, &full_ns);
+ 		}
+ 		if (q->job_count >= room) {
+@@ -2025,8 +2138,8 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		j->stream_size = qs.stream_size;
+ 		j->pass = entry.pass;
+ 		j->nsig = 0;
+-		j->given = call_stats ? gpu_clock() : 0;
+-		const uint64_t times_va = call_stats && qs.queue_index == 0 ?
++		j->given = qs.queue_index == 0 ? gpu_clock() : 0;
++		const uint64_t times_va = qs.queue_index == 0 ?
+ 		    g->syncs_va + kTimesAt + (j->seqno % kMaxJobs) * kTimesSize : 0;
+ 		for (uint32_t k = 0; k < nops; k++) {
+ 			if (!(ops[k].flags & 0x80000000u)) {
+@@ -2094,9 +2207,11 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		} else if (!(ring_flush & 8)) {                 /* bit 3 (0349): the ring's own flushes only */
+ 			gpu_flush_caches();
+ 		}
+-		*(volatile uint64_t *)q->uin = q->insert;       /* CS_INSERT */
+-		rodin_mali_cpu_to_gpu(q->uin_pa, 64);
+-		wr(kDoorbells + (g->slot + 1) * 0x10000, 1);
++		j->ring_end = q->insert;
++		schedule_group(g);
++		if (completion_asleep) {
++			IOLockWakeup(dev_lock, &completion_asleep, false);
++		}
+ 		IOLockUnlock(dev_lock);
+ 	}
+ 	return kIOReturnSuccess;
+@@ -2364,7 +2479,7 @@ rodin_mali_complete(void)
+ 				}
+ 				q->completed = j->seqno;
+ 				retired = true;
+-				if (call_stats && i == 0 && j->given) {
++				if (i == 0 && j->given) {
+ 					job_timed(g, q, j);
+ 				}
+ 				g->owner->cpu_stale = true;
+@@ -2396,7 +2511,7 @@ rodin_mali_complete(void)
+ 				q->job_count--;
+ 			}
+ 			uint64_t now = mach_absolute_time();
+-			if (!q->job_count) {
++			if (q->completed == q->published) {
+ 				q->progress_at = 0;
+ 				q->stalled = 0;
+ 			} else if (!q->progress_at || done != q->seen_done) {
+@@ -2443,6 +2558,9 @@ rodin_mali_complete(void)
+ 			}
+ 		}
+ 	}
++	if (serial_groups && retired) {
++		dispatch_group();
++	}
+ 	pend_settle();
+ 	if (retired) {
+ 		IOLockWakeup(dev_lock, &wait_event, false);
+@@ -2508,7 +2626,19 @@ completion_thread(void *, wait_result_t)
+ {
+ 	for (;;) {
+ 		rodin_mali_complete();
+-		IOSleep(1);
++		IOLockLock(dev_lock);
++		if (serial_groups && running_group < 0 && !ready_groups) {
++			/* No work. The next submit wakes us under the same lock. */
++			AbsoluteTime until;
++			clock_interval_to_deadline(50, kMillisecondScale, &until);
++			completion_asleep = true;
++			(void)IOLockSleepDeadline(dev_lock, &completion_asleep, until, THREAD_UNINT);
++			completion_asleep = false;
++			IOLockUnlock(dev_lock);
++		} else {
++			IOLockUnlock(dev_lock);
++			IOSleep(1);
++		}
+ 	}
+ }
+ 
+@@ -3106,6 +3236,8 @@ RodinMaliStart(void)
+ 	glb_out = shp(gl[3]);
+ 	glb_timers();
+ 	dump_setup();
++	(void)PE_parse_boot_argn("rodinserial", &serial_groups, sizeof(serial_groups));
++	IOLog("RODIN MALI GPU: group scheduling %d, load tracking always on\n", serial_groups);
+ 	(void)PE_parse_boot_argn("rodingpuattr", &user_attr_index, sizeof(user_attr_index));
+ 	(void)PE_parse_boot_argn("rodingpuwc", &user_wc, sizeof(user_wc));
+ 	(void)PE_parse_boot_argn("rodingpusync", &cpu_sync, sizeof(cpu_sync));

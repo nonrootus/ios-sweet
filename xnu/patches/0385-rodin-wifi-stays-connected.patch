@@ -1,0 +1,67 @@
+diff --git a/bsd/dev/rodin_wifi_station.c b/bsd/dev/rodin_wifi_station.c
+index e7ef9b4..8021ccb 100644
+--- a/bsd/dev/rodin_wifi_station.c
++++ b/bsd/dev/rodin_wifi_station.c
+@@ -101,6 +101,8 @@ static struct {
+ 	uint16_t eapol_n[RWS_EAPOLQ];
+ 	unsigned eapol_h, eapol_c;
+ 	unsigned rx_data, rx_drop, rx_raw_logs, ev_logs, tx_data, tx_fail;
++	uint8_t dtim;
++	uint16_t beacon_interval;
+ } pr;
+ 
+ static uint16_t
+@@ -724,7 +726,20 @@ rws_eapol_step(uint64_t gen)
+ 	struct nwp_result r;
+ 	uint8_t gtk_index = pr.wpa.gtk_index, old[16];
+ 	memcpy(old, pr.wpa.gtk, 16);
++	/* 0385: a refused frame cancels the engine (wifi_wpa2.c fail()); once authorized that would lose the keys' state for
++	 * the next group rekey. An AP's M3 retry after our M4 differs in its RSC (xnu146s: failure 10): keep what we had. */
++	static struct nwp kept;
++	unsigned was_authorized = pr.wpa.state == NWP_AUTHORIZED;
++	if (was_authorized) {
++		kept = pr.wpa;
++	}
+ 	int a = nwp_receive(&pr.wpa, pr.eapol[k], pr.eapol_n[k], &r);
++	if (a == NWP_FAIL && was_authorized) {
++		pr.wpa = kept;
++	}
++	if (was_authorized) {
++		bzero(&kept, sizeof(kept));
++	}
+ 	bzero(pr.eapol[k], sizeof(pr.eapol[k]));
+ 	int result = 0;
+ 	if (a == NWP_TX) {
+@@ -968,6 +983,18 @@ rws_join(void)
+ 	bool active = rws_until(&pr.sta_active, NULL, 1000);
+ 	printf("RODIN WIFI STA: station record %s\n", active ? "active" : "NOT reported active (going on)");
+ 	rws_release_channel();
++	/* 0385: the firmware is told the BSS is connected (INDICATE_PM_BSS_CONNECTED, 0x16: BSS, DTIM, AID, beacon interval;
++	 * HyperOS's capture: 00 02 07 00 64 00 00 00 01 00 00 00) and to stay awake (POWER_SAVE_MODE 0x05, BSS 0 mode 0 =
++	 * CAM). Without 0x16 it drops the link after 30..60 s: event 0x13, BEACON_TIMEOUT_DUE_2_CONNECTION_FAIL (6). */
++	uint8_t dtim = 1;
++	for (size_t o = 0; o + 2 <= t->record.ie_bytes && o + 2 + t->record.ies[o + 1] <= t->record.ie_bytes;
++	    o += 2 + t->record.ies[o + 1]) {
++		if (t->record.ies[o] == 5 && t->record.ies[o + 1] >= 4 && t->record.ies[o + 3]) {
++			dtim = t->record.ies[o + 3];
++		}
++	}
++	pr.dtim = dtim;
++	pr.beacon_interval = t->record.interval ? t->record.interval : 100;
+ 
+ 	if (pr.security == SW_SECURITY_OPEN) {
+ 		return 0;
+@@ -1104,6 +1131,13 @@ rws_worker(void *arg, wait_result_t wr)
+ 				rws.snap.ptk_ready = rws.snap.gtk_ready = pr.security != SW_SECURITY_OPEN;
+ 				rws.snap.data_ready = 1;
+ 				lck_mtx_unlock(&rws_mtx);
++				uint8_t pm[12] = { RWS_BSS, pr.dtim, (uint8_t)pr.aid, (uint8_t)(pr.aid >> 8),
++					           (uint8_t)pr.beacon_interval, (uint8_t)(pr.beacon_interval >> 8), 0, 0, 1, 0, 0, 0 };
++				(void)rws_cmd(0x16, pm, sizeof(pm), "BSS connected");
++				uint8_t cam[4] = { RWS_BSS, 0, 0, 0 };
++				(void)rws_cmd(0x05, cam, sizeof(cam), "power save mode");
++				printf("RODIN WIFI STA: firmware told: connected (DTIM %u, AID %u, beacon %u TU), awake\n", pr.dtim, pr.aid,
++				    pr.beacon_interval);
+ 				rws.linked = 1;
+ 				int e = nord2_wifi_ifnet_link(rws.generation, 1);
+ 				printf("RODIN WIFI STA: CONNECTED; the interface is up (%d)\n", e);

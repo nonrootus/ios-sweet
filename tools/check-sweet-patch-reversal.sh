@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0385-rodin-wifi-stays-connected.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0384-rodin-wifi-station.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0122-sweet-gmu-tcm-power-recheck.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0124-sweet-smmu-snapshot-probe.patch"
@@ -485,3 +486,7 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0383-rodin
 git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0384-rodin-wifi-station.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0384-rodin-wifi-station.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN WIFI STA: CONNECTED; the interface is up (%d)' > /dev/null
+# 0385 (rodin): Wi-Fi stays connected (0x16 BSS connected, 0x05 awake); WPA2 state kept after authorization.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0385-rodin-wifi-stays-connected.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0385-rodin-wifi-stays-connected.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN WIFI STA: firmware told: connected (DTIM %u, AID %u, beacon %u TU), awake' > /dev/null

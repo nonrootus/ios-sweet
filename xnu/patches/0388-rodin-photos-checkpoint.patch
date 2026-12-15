@@ -1,0 +1,96 @@
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index 407a18b..c93325f 100644
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3575,6 +3575,18 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		break;
+ 	}
+ out:
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* Trace the result of signing queries only, never the returned data. */
++	if ((ops == CS_OPS_ENTITLEMENTS_BLOB || ops == CS_OPS_DER_ENTITLEMENTS_BLOB ||
++	    ops == CS_OPS_IDENTITY || ops == CS_OPS_STATUS || ops == CS_OPS_VALIDATION_CATEGORY) &&
++	    strcmp(pt->p_comm, "assetsd") == 0 &&
++	    (forself || strcmp(current_proc()->p_comm, "tccd") == 0)) {
++		static unsigned int reports;
++		if (os_atomic_inc_orig(&reports, relaxed) < 48) {
++			printf("RODIN PHOTOS: assetsd csops %d self %d errno %d\n", ops, forself, error);
++		}
++	}
++#endif
+ 	proc_rele(pt);
+ 	return error;
+ }
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index 9771464..b0b33fd 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -551,13 +551,13 @@ mach_msg_copyin_data_vectors(
+ 	return MACH_MSG_SUCCESS;
+ }
+ 
++extern char *proc_name_address(struct proc *p);
++
+ #if XNU_TARGET_OS_OSX || XNU_TARGET_OS_IOS
+ #if DEVELOPMENT || DEBUG
+ static TUNABLE(bool, allow_legacy_mach_msg, "allow_legacy_mach_msg", false);
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+-extern char *proc_name_address(struct proc *p);
+-
+ CA_EVENT(mach_msg_trap_event,
+     CA_INT, msgh_id,
+     CA_INT, sw_platform,
+@@ -1070,6 +1070,31 @@ mach_msg2_cfi_option_valid(
+ 	return (option64 != 0) && ((option64 & (option64 - 1)) == 0);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * On rodin, two Photos watchdog reports show checkpointd blocked in
++ * a synchronous send to a port in transit. The 20H392 request has no
++ * body and a 60-byte reply buffer. Keep real replies and normal Mach
++ * error handling. Bound each wait only for this untimed transaction.
++ */
++static inline bool
++rodin_checkpoint_request(const mach_msg_user_header_t *h, mach_msg_option64_t options,
++    mach_msg_size_t reply_size, mach_port_name_t reply_name)
++{
++	const mach_msg_option64_t required = MACH64_SEND_MSG | MACH64_RCV_MSG | MACH64_SEND_MQ_CALL;
++	if (h->msgh_id != 1203 || h->msgh_size != 24 || reply_size != 60 ||
++	    (options & required) != required || (options & (MACH64_SEND_TIMEOUT | MACH64_RCV_TIMEOUT)) ||
++	    (h->msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
++	    MACH_MSGH_BITS_REMOTE(h->msgh_bits) != MACH_MSG_TYPE_COPY_SEND ||
++	    MACH_MSGH_BITS_LOCAL(h->msgh_bits) != MACH_MSG_TYPE_MAKE_SEND_ONCE ||
++	    h->msgh_local_port != reply_name || !MACH_PORT_VALID(reply_name)) {
++		return false;
++	}
++	const char *name = proc_name_address(current_proc());
++	return name && strcmp(name, "checkpointd") == 0;
++}
++#endif
++
+ /*
+  *  Routine:    mach_msg2_trap [mach trap]
+  *  Purpose:
+@@ -1187,6 +1212,20 @@ mach_msg2_trap(
+ 			return MACH_SEND_INVALID_OPTIONS;
+ 		}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (__improbable(user_header.msgh_id == 1203) &&
++		    rodin_checkpoint_request(&user_header, option64,
++		    vector_msg ? msg_vec.msgv_rcv_size : (mach_msg_size_t)rs_pr,
++		    (mach_port_name_t)(dc_rn >> 32))) {
++			static unsigned int reports;
++			option64 |= MACH64_SEND_TIMEOUT | MACH64_RCV_TIMEOUT;
++			msg_timeout = 750;
++			if (os_atomic_inc_orig(&reports, relaxed) < 4) {
++				printf("RODIN PHOTOS: checkpointd request 1203, 750 ms per wait\n");
++			}
++		}
++#endif
++
+ 		/* for scalar send: msg_send_size (from mb_ss) has not been bound checked */
+ 		mr = mach_msg_trap_send(msg_addr, aux_addr, option64,
+ 		    msg_timeout, priority, filter_nonfatal,

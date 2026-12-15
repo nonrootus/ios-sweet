@@ -1,5 +1,14 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Rodin branch, Photos startup 0388
+
+On 20H392, Photos waits in PLImageFormat while checkpointd is blocked on
+an untimed synchronous Mach send. Limit send and receive to 750 ms each
+for that one request in checkpointd. Keep the standard Mach reply and error
+paths. Log a bounded count of signing query results for the separate assetsd
+startup error. Access policy is unchanged. ARM64 syntax checks passed on
+both files. Device test pending.
+
 ## Rodin branch, IOKit 0386
 
 On rodin, the iOS system can leave the service root busy while configd enumerates

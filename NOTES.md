@@ -1,5 +1,14 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Rodin branch, screenshot editor blending
+
+0391 booted and screenshot saving works. A second run aborted in the
+screenshot editor when CoreAnimation used destination colour as the alpha
+factor of attachment one. Convert each colour factor to its corresponding
+scalar alpha factor before passing the descriptor to AIR. Keep RGB and
+unsupported factors unchanged. Tested all byte values against the backend
+and 65,536 source and destination alpha pairs. Await hardware verification.
+
 ## Rodin branch, screenshots and Settings 0391
 
 Keep screenshot additions independent of Photos read requests and support

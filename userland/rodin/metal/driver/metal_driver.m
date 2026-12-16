@@ -1086,6 +1086,22 @@ mesa_available(void)
 		}							\
 	} while (0)
 
+/* CoreAnimation's multiply pipeline on 20H392 asks for DestinationColor
+ * in both lanes. When blending the alpha component, the fourth component
+ * of the colour factor is its alpha. Canonicalise only the scalar factor
+ * sent to AIR. Preserve the RGB equation and Metal's original descriptor. */
+static unsigned
+rw_scalar_alpha_factor(unsigned factor)
+{
+	switch (factor) {
+	case MTLBlendFactorSourceColor: return MTLBlendFactorSourceAlpha;
+	case MTLBlendFactorOneMinusSourceColor: return MTLBlendFactorOneMinusSourceAlpha;
+	case MTLBlendFactorDestinationColor: return MTLBlendFactorDestinationAlpha;
+	case MTLBlendFactorOneMinusDestinationColor: return MTLBlendFactorOneMinusDestinationAlpha;
+	default: return factor;
+	}
+}
+
 /*
  * A BLEND LINE, deduplicated the way a repeated refusal is -- but on the CONTENT and not on
  * the call site, which is the difference between this and RW_AGAIN above.
@@ -2259,9 +2275,9 @@ static NSMutableDictionary *rw_pipeline_cache;
 		shape.color_blend[i].destination_rgb_blend_factor =
 		    (unsigned)[attachment destinationRGBBlendFactor];
 		shape.color_blend[i].source_alpha_blend_factor =
-		    (unsigned)[attachment sourceAlphaBlendFactor];
+		    rw_scalar_alpha_factor((unsigned)[attachment sourceAlphaBlendFactor]);
 		shape.color_blend[i].destination_alpha_blend_factor =
-		    (unsigned)[attachment destinationAlphaBlendFactor];
+		    rw_scalar_alpha_factor((unsigned)[attachment destinationAlphaBlendFactor]);
 		shape.color_blend[i].write_mask = (unsigned)[attachment writeMask];
 	}
 	shape.color_blend_count = 8;

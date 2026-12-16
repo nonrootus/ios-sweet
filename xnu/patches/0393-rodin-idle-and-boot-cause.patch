@@ -1,0 +1,162 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index e809e38..b701185 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -81,6 +81,21 @@ static vm_offset_t pmif, gpio, topck, perao;
+ static bool rodin_started;
+ static int rodin_sleep_chan;
+ 
++/* The DVFS thread owns all frequency requests. A touch or a new display
++ * frame only needs to wake it once when leaving the quiet state. */
++static uint32_t rodin_ui_recent, rodin_ui_idle;
++static int rodin_cpu_chan;
++void rodin_ui_activity(void);
++
++void
++rodin_ui_activity(void)
++{
++	if (!__atomic_exchange_n(&rodin_ui_recent, 1, __ATOMIC_SEQ_CST) &&
++	    __atomic_load_n(&rodin_ui_idle, __ATOMIC_SEQ_CST)) {
++		thread_wakeup((event_t)&rodin_cpu_chan);
++	}
++}
++
+ static uint32_t
+ rd32(vm_offset_t base, uint32_t off)
+ {
+@@ -1330,6 +1345,7 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 		uint32_t np = thp_track(R, C, sign, thr, flip, report != 0);
+ 		if (np) {
+ 			last_touch = frames;
++			rodin_ui_activity();
+ 		}
+ 		/* The baseline follows: untouched nodes at 1/64 per frame, touched ones at 1/1024 (a stuck
+ 		 * phantom fades in seconds), a finger's at 1/4096 (0368: a finger held still lost half in 5 s). Noise: the frame's largest residual while nothing is touched. */
+@@ -2772,6 +2788,26 @@ rodin_wifi_wf_on(void)
+ #define RODIN_RECORD_MAGIC      0x314345524e444f52ull   /* "RODNREC1" */
+ static uint64_t rodin_wifi_pool, rodin_wifi_pool_size;
+ 
++/* An optional extension after the Wi-Fi record. Both strings describe
++ * entry into THIS boot. A trip through fastboot replaces the evidence. */
++static void
++rodin_log_boot_cause(void)
++{
++	const boot_args *ba = (const boot_args *)PE_state.bootArgs;
++	const volatile uint64_t *rec = (const volatile uint64_t *)ml_static_ptovirt(ba->topOfKernelData - 0x4000 + 0x400);
++	if (!rec || rec[0] != RODIN_RECORD_MAGIC || rec[8] != 0x315257504e444f52ull) {
++		return;
++	}
++	const volatile char *why = (const volatile char *)&rec[9];
++	char up[32], off[32];
++	for (unsigned i = 0; i < sizeof(up) - 1; i++) {
++		up[i] = why[i];
++		off[i] = why[sizeof(up) + i];
++	}
++	up[31] = off[31] = 0;
++	printf("RODIN POWER: LK boot up %s off %s\n", up[0] ? up : "unknown", off[0] ? off : "unknown");
++}
++
+ static bool
+ rodin_wifi_places(void)
+ {
+@@ -4906,6 +4942,42 @@ rodin_cpufreq_set(uint32_t pct, const char *why)
+ 	printf("RODIN CPUFREQ: %u %% (%s): %u / %u / %u MHz\n", pct, why, mhz[0], mhz[1], mhz[2]);
+ }
+ 
++/* Wait for actual display activity before enabling the idle cap. Three
++ * consecutive quiet polls avoid reducing frequency between animations. */
++static bool
++rodin_ui_quiet(bool active, unsigned *quiet, bool *seen)
++{
++	if (active) {
++		*seen = true;
++		*quiet = 0;
++	} else if (*seen && *quiet < 3) {
++		(*quiet)++;
++	}
++	return *quiet == 3;
++}
++
++static uint32_t
++rodin_cpu_request(uint32_t pct, bool hot, bool low, bool idle)
++{
++	uint32_t limit = hot ? 60u : (low ? 70u : 100u);
++	return MIN(pct, idle ? MIN(limit, 55u) : limit);
++}
++
++static void
++rodin_cpu_wait(bool idle)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
++	__atomic_store_n(&rodin_ui_idle, idle, __ATOMIC_SEQ_CST);
++	(void)assert_wait_deadline((event_t)&rodin_cpu_chan, THREAD_UNINT, deadline);
++	/* A frame may have arrived just before registration. */
++	if (idle && __atomic_load_n(&rodin_ui_recent, __ATOMIC_SEQ_CST)) {
++		thread_wakeup((event_t)&rodin_cpu_chan);
++	}
++	thread_block(THREAD_CONTINUE_NULL);
++	__atomic_store_n(&rodin_ui_idle, 0, __ATOMIC_SEQ_CST);
++}
++
+ static void
+ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ {
+@@ -4964,9 +5036,12 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 	    rd32(cf_dom(0), 0x88), rd32(cf_dom(1), 0x88), rd32(cf_dom(2), 0x88), rd32(cf_dom(0), 0x8c),
+ 	    rd32(cf_dom(1), 0x8c), rd32(cf_dom(2), 0x8c), rd32(cf_hi, 0x6d0), rd32(cf_hi, 0x6d4), rd32(cf_hi, 0x6d8),
+ 	    rd32(cf_hi, 0x6dc), rd32(cf_hi, 0x6e0), rd32(cf_hi, 0x6e4), rd32(cf_hi, 0x6e8), rd32(cf_hi, 0x6ec));
+-	bool hot = false;
++	bool hot = false, idle = false, seen = false;
++	unsigned quiet = 0;
+ 	for (;;) {
+-		rodin_wait_ms(1000);
++		rodin_cpu_wait(idle);
++		bool active = __atomic_exchange_n(&rodin_ui_recent, 0, __ATOMIC_SEQ_CST) != 0;
++		idle = rodin_ui_quiet(active, &quiet, &seen);
+ 		if (rgu) {
+ 			uint32_t mode = rd32(rgu, 0), status = rd32(rgu, 0x0c);
+ 			observations++;
+@@ -4983,10 +5058,11 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 		} else if (dk && dk < 3121) {
+ 			hot = false;
+ 		}
+-		uint32_t wanted = hot ? MIN(pct, 60u) : (rodin_supply_low ? MIN(pct, 70u) : pct);
++		bool low = rodin_supply_low != 0;
++		uint32_t wanted = rodin_cpu_request(pct, hot, low, idle);
+ 		if (active_pct != wanted) {
+-			rodin_cpufreq_set(wanted, hot ? "battery above 43 C" :
+-			    (rodin_supply_low ? "low battery voltage" : "supply and temperature recovered"));
++			rodin_cpufreq_set(wanted, idle ? "quiet display" : (hot ? "battery above 43 C" :
++			    (low ? "low battery voltage" : "active display")));
+ 			active_pct = wanted;
+ 		}
+ 	}
+@@ -5167,6 +5243,7 @@ rodin_input_init(void)
+ 	if (!enabled) {
+ 		return;
+ 	}
++	rodin_log_boot_cause();
+ 	int cpufreq = 0;
+ 	PE_parse_boot_argn("rodincpufreq", &cpufreq, sizeof(cpufreq));
+ 	if (cpufreq > 0 && cpufreq <= 100 &&
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9496045..d008c73 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -242,6 +242,7 @@ OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
+ class IOMobileFramebufferUserClient;
+ 
+ /* rodin 0363 (RodinMali.cpp) */
++extern "C" void rodin_ui_activity(void);
+ extern "C" void rodin_mali_marks(uint64_t marks[64]);
+ extern "C" bool rodin_mali_passed(const uint64_t marks[64]);
+ extern "C" void rodin_mali_look(void);
+@@ -922,6 +923,7 @@ AppleCLCD::takeLocked(uint32_t k)
+ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
++	rodin_ui_activity();
+ 	uint64_t marks[64];
+ 	rodin_mali_marks(marks);
+ 	IOLockLock(fLock);

@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0393-rodin-idle-and-boot-cause.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0392-rodin-supply-and-gpu-recovery.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0391-rodin-screenshots-and-settings.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0390-rodin-apps-and-power.patch"
@@ -537,3 +538,10 @@ git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0392-rodin-supply-and-gpu-re
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0392-rodin-supply-and-gpu-recovery.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN POWER: reset controller poll' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: stopping faulted app group' > /dev/null
+
+
+# 0393 records the boot cause and wakes the CPU governor on activity.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0393-rodin-idle-and-boot-cause.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0393-rodin-idle-and-boot-cause.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN POWER: LK boot up' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'quiet display' > /dev/null

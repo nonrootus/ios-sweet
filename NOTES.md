@@ -1,5 +1,16 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Rodin branch, quiet display and boot causes 0393
+
+Mesa build 49764218409 (df5463c) passed on Intel. Only HakiosMetal changed
+in the renderer. Preserve the configured CPU limit while drawing or tracking
+touch, cap it at 55 percent after three quiet polls, and wake the frequency
+thread on the first touch or swap. Keep the temperature and supply limits.
+Report LK power-up and power-off reasons from the optional RODNPWR1 record
+left by the rodin shim. The previous boot ended during active use above
+3700 mV. Its cause remains unresolved. Local Clang checks, 65536 event
+traces, four wake-up orderings and 800 limit cases passed.
+
 ## Rodin branch, Astronomy SDR fallback
 
 0392 and Mesa154 ran. Astronomy now reached CAMetalLayer and threw an

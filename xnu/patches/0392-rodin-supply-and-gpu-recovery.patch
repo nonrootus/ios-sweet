@@ -1,0 +1,197 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 96ecfd2..e809e38 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -1885,11 +1885,13 @@ static volatile uint32_t rodin_batt_dk;         /* last battery temperature (0.1
+ static uint32_t
+ rodin_supply_state(uint32_t low, unsigned mv, unsigned soc, unsigned *recovered)
+ {
+-	if (mv < 3450 || (soc <= 15 && mv < 3570)) {
++	/* On the two short boots we saw 3591 and 3575 mV at 11-14%.
++	 * Leave headroom before the next foreground load transient. */
++	if (mv < 3450 || (soc <= 15 && mv < 3650)) {
+ 		*recovered = 0;
+ 		return 1;
+ 	}
+-	if (low && mv >= 3680) {
++	if (low && mv >= 3720) {
+ 		if (++*recovered >= 3) {
+ 			*recovered = 0;
+ 			return 0;
+@@ -1945,8 +1947,11 @@ rodin_battery_read(unsigned *percent, unsigned *mv, int *ma, unsigned *decikelvi
+ 	}
+ 	{
+ 		int c10 = (int)temp - 2731, a10 = c10 < 0 ? -c10 : c10;
+-		printf("RODIN BATTERY: %u%%, %u mV, %d mA, %s%d.%d C\n", soc, volt, (int)(int16_t)curr,
+-		    c10 < 0 ? "-" : "", a10 / 10, a10 % 10);
++		uint64_t uptime_ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &uptime_ns);
++		printf("RODIN BATTERY: %u%%, %u mV, %d mA, %s%d.%d C, sample %u at %llu ms\n",
++		    soc, volt, (int)(int16_t)curr, c10 < 0 ? "-" : "", a10 / 10, a10 % 10,
++		    batt_reads, uptime_ns / 1000000ULL);
+ 	}
+ 	return 0;
+ }
+@@ -4947,6 +4952,11 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 		bool on = rodin_poll_bit(cf_dom(d), 0x8c, 0, 1, 300, 1000);
+ 		printf("RODIN CPUFREQ: domain %u enabled: %d (hw state 0x%x)\n", d, on, rd32(cf_dom(d), 0x8c));
+ 	}
++	/* Read only the reset controller registers already sampled by the
++	 * rodin shim. Check for a mode change during the first few minutes. */
++	vm_offset_t rgu = ml_io_map(0x1c00b000u, 0x1000);
++	uint32_t last_mode = ~0u, last_status = ~0u;
++	unsigned observations = 0;
+ 	uint32_t active_pct = rodin_supply_low ? MIN(pct, 70u) : pct;
+ 	rodin_cpufreq_set(active_pct, "boot-arg");
+ 	rodin_wait_ms(200);
+@@ -4957,6 +4967,16 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 	bool hot = false;
+ 	for (;;) {
+ 		rodin_wait_ms(1000);
++		if (rgu) {
++			uint32_t mode = rd32(rgu, 0), status = rd32(rgu, 0x0c);
++			observations++;
++			if (mode != last_mode || status != last_status || observations % 30 == 0) {
++				printf("RODIN POWER: reset controller poll %u mode %08x status %08x retained %08x %08x\n",
++				    observations, mode, status, rd32(rgu, 0x20), rd32(rgu, 0x24));
++				last_mode = mode;
++				last_status = status;
++			}
++		}
+ 		uint32_t dk = rodin_batt_dk;
+ 		if (dk > 3162) {
+ 			hot = true;
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 1d18adb..1f7ace5 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -234,6 +234,7 @@ struct RMQueue {
+ 
+ struct RMGroup {
+ 	bool used, display;
++	bool stop_requested, stopped;   /* failed application group, awaiting firmware or drained */
+ 	uint64_t generation;
+ 	RodinMaliUserClient *owner;
+ 	uint32_t slot, vm_id, nq, state, fatal;
+@@ -1518,6 +1519,9 @@ dispatch_group(void)
+ {
+ 	if (running_group >= 0) {
+ 		RMGroup *g = &groups[running_group];
++		if (g->stop_requested) {
++			return; /* finish_app_stop releases this slot on firmware acknowledgement */
++		}
+ 		for (uint32_t i = 0; i < g->nq; i++) {
+ 			if (g->q[i].completed != g->q[i].published) {
+ 				return;
+@@ -1554,6 +1558,61 @@ forget_group(uint32_t slot)
+ 	}
+ }
+ 
++/*
++ * A fault in a serialized app can block the window server indefinitely.
++ * Only isolate a translation fault belonging to the active app's VM after
++ * the normal stall diagnostic has fired. MMU bus bits alone are also seen
++ * during healthy bring-up. Do not reset the device or free any resources.
++ * The completion thread polls for TERMINATE acknowledgement under dev_lock.
++ */
++static bool
++app_fault_blocks_display(RMGroup *g, uint32_t mmu, uint32_t as, uint32_t status)
++{
++	if (!serial_groups || !g->used || g->display || g->stop_requested ||
++	    running_group != (int)g->slot || !as || as > kMaxVms ||
++	    !(mmu & (1u << as)) || (status & 0xf8u) != 0xc0u) {
++		return false;
++	}
++	bool stalled = false;
++	for (uint32_t i = 0; i < g->nq; i++) {
++		stalled |= g->q[i].stalled && g->q[i].completed < g->q[i].published;
++	}
++	if (stalled) {
++		for (uint32_t s = 0; s < kMaxGroups; s++) {
++			if ((ready_groups & (1u << s)) && groups[s].used && groups[s].display) {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++static void
++request_app_stop(RMGroup *g)
++{
++	g->stop_requested = true;
++	ready_groups &= ~(1u << g->slot);
++	g->csg_in[0] &= ~7u; /* same TERMINATE request as groupDestroy */
++	glb_db_ring(g->slot);
++	IOLog("RODIN MALI GPU: stopping faulted app group %u for display\n", g->slot + 1);
++}
++
++/* Keep the running slot reserved until firmware has stopped all its queues.
++ * Leave rings and sync pages with the owner until normal groupDestroy. */
++static bool
++finish_app_stop(RMGroup *g)
++{
++	if (!g->stop_requested || g->stopped || (g->csg_out[0] & 7u) != 0) {
++		return false;
++	}
++	g->stopped = true;
++	g->state |= 2; /* FATAL_FAULT */
++	g->fatal = (1u << g->nq) - 1;
++	forget_group(g->slot);
++	IOLog("RODIN MALI GPU: app group %u stopped, display dispatch resumed\n", g->slot + 1);
++	return true;
++}
++
+ IOReturn
+ RodinMaliUserClient::groupDestroy(uint32_t handle)
+ {
+@@ -2091,6 +2150,10 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 			IOLockUnlock(dev_lock);
+ 			return kIOReturnBadArgument;
+ 		}
++		if (g->stop_requested) {
++			IOLockUnlock(dev_lock);
++			return kIOReturnAborted;
++		}
+ 		RMQueue *q = &g->q[qs.queue_index];
+ 		uint32_t room = q->ring_size / kRingJob - 1;    /* a job is at most 64 instructions */
+ 		if (room > kMaxJobs) {
+@@ -2110,6 +2173,10 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 				IOLockUnlock(dev_lock);
+ 				return kIOReturnBadArgument;
+ 			}
++			if (g->stop_requested) {
++				IOLockUnlock(dev_lock);
++				return kIOReturnAborted;
++			}
+ 			absolutetime_to_nanoseconds(mach_absolute_time() - full_at, &full_ns);
+ 		}
+ 		if (q->job_count >= room) {
+@@ -2456,6 +2523,13 @@ rodin_mali_complete(void)
+ 		if (!g->used) {
+ 			continue;
+ 		}
++		if (g->stop_requested) {
++			if (!g->stopped) {
++				sh_from_gpu();
++				retired |= finish_app_stop(g);
++			}
++			continue;
++		}
+ 		bool pending = false;
+ 		for (uint32_t i = 0; i < g->nq; i++) {
+ 			pending |= g->q[i].job_count != 0;
+@@ -2557,6 +2631,13 @@ rodin_mali_complete(void)
+ 				    q->cs_out[0x80 / 4]);
+ 			}
+ 		}
++		if (serial_groups && !g->display && (int)s == running_group && ready_groups) {
++			uint32_t as = vms[g->vm_id].as;
++			if (as && as <= kMaxVms && (mmu & (1u << as)) &&
++			    app_fault_blocks_display(g, mmu, as, rd(kAs0 + as * kAsStride + 0x1c))) {
++				request_app_stop(g);
++			}
++		}
+ 	}
+ 	if (serial_groups && retired) {
+ 		dispatch_group();

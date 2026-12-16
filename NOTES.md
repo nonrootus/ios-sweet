@@ -1,5 +1,17 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Rodin branch, power and GPU 0392
+
+The first boot of 0391 rebooted after about three minutes and the second
+ran longer on a lower charge. No panic and no shutdown request were seen.
+Log sample times and observe the same reset controller registers as the
+shim. Keep the thermal limits and start reducing demand under 3650 mV
+at 15% or lower. This remains a test of the power hypothesis.
+The GPU can stop a stalled app with a matching MMU translation fault
+while a display group waits. Wait for firmware acknowledgement before
+resuming dispatch. Local driver tests passed including delayed replies.
+Metal build 49753562263 (1c32bd0) passed. Hardware checks pending.
+
 ## Rodin branch, screenshot editor blending
 
 0391 booted and screenshot saving works. A second run aborted in the

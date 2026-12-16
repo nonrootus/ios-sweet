@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0397-rodin-noexec-reason.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0396-rodin-noexec.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0395-rodin-top.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0394-rodin-battery-heat-by-degrees.patch"
@@ -560,3 +561,6 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0396-rodin-noexec.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0396-rodin-noexec.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'refused (rodinnoexec)' > /dev/null
+# 0397 gives the refused exec an exit reason (xnu157 panicked without one).
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0397-rodin-noexec-reason.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0397-rodin-noexec-reason.patch"

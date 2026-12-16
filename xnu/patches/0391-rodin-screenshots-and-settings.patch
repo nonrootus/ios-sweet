@@ -1,0 +1,75 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 34566a8..aaec0d7 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -301,11 +301,12 @@ static uint64_t sweet_sandbox_seen;
+  * does not implement a general sandbox. No extension data goes to logs.
+  */
+ #define RODIN_PHOTO_CLASS "com.apple.tcc.kTCCServicePhotos"
++#define RODIN_ADD_CLASS "com.apple.tcc.kTCCServicePhotosAdd"
+ #define RODIN_MUSIC_CLASS "com.apple.tcc.kTCCServiceMediaLibrary"
+ /* A single launch can preflight hundreds of services without redeeming
+  * them. Keep the pools independent and recycle expired entries. */
+ #define RODIN_PHOTO_SLOTS 512
+-enum rodin_service { RODIN_PHOTOS, RODIN_MUSIC, RODIN_SERVICES };
++enum rodin_service { RODIN_PHOTOS, RODIN_MUSIC, RODIN_ADD, RODIN_SERVICES };
+ static LCK_GRP_DECLARE(rodin_photo_grp, "rodin_photos");
+ static LCK_MTX_DECLARE(rodin_photo_lock, &rodin_photo_grp);
+ 
+@@ -327,11 +328,21 @@ rodin_photo_role(proc_t p, bool broker, unsigned service)
+ 	if (broker) {
+ 		return strcmp(id, "com.apple.tccd") == 0;
+ 	}
+-	if (service == RODIN_MUSIC) {
+-		return strcmp(id, "com.apple.Music") == 0 || strcmp(id, "com.apple.iBooks.BooksWidget") == 0;
++	/* Keep screenshot creation independent of read access to Photos.
++	 * Only redeem the broker's own decision for the service in question. */
++	switch (service) {
++	case RODIN_ADD:
++		return strcmp(id, "com.apple.springboard") == 0;
++	case RODIN_MUSIC:
++		return strcmp(id, "com.apple.Music") == 0 ||
++		       strcmp(id, "com.apple.iBooks.BooksWidget") == 0 ||
++		       strcmp(id, "com.apple.Preferences") == 0;
++	case RODIN_PHOTOS:
++		return strcmp(id, "com.apple.assetsd") == 0 ||
++		       strcmp(id, "com.apple.mobileslideshow") == 0;
++	default:
++		return false;
+ 	}
+-	return strcmp(id, "com.apple.assetsd") == 0 ||
+-	       strcmp(id, "com.apple.mobileslideshow") == 0;
+ }
+ 
+ static int
+@@ -354,6 +365,8 @@ rodin_photo_issue(proc_t p, user_addr_t arg)
+ 		service = RODIN_PHOTOS;
+ 	} else if (!strcmp(cls, RODIN_MUSIC_CLASS)) {
+ 		service = RODIN_MUSIC;
++	} else if (!strcmp(cls, RODIN_ADD_CLASS)) {
++		service = RODIN_ADD;
+ 	} else {
+ 		return ENOENT;
+ 	}
+@@ -405,13 +418,18 @@ rodin_photo_consume(proc_t p, user_addr_t arg)
+ {
+ 	uint64_t args[3], handle;
+ 	char name[sizeof(rodin_pending[0][0].name)];
+-	unsigned service = rodin_photo_role(p, false, RODIN_PHOTOS) ? RODIN_PHOTOS : RODIN_MUSIC;
+-	struct rodin_photo_pending *pool = rodin_pending[service];
+-	if (!proc_is64bit(p) || !rodin_photo_role(p, false, service) ||
++	unsigned service;
++	for (service = 0; service < RODIN_SERVICES; service++) {
++		if (rodin_photo_role(p, false, service)) {
++			break;
++		}
++	}
++	if (service == RODIN_SERVICES || !proc_is64bit(p) ||
+ 	    copyin(arg, args, sizeof(args)) || args[1] != sizeof(name) ||
+ 	    !args[0] || !args[2] || copyin(args[0], name, sizeof(name)) || name[sizeof(name) - 1]) {
+ 		return ENOENT;
+ 	}
++	struct rodin_photo_pending *pool = rodin_pending[service];
+ 	uint64_t now = mach_absolute_time();
+ 	lck_mtx_lock(&rodin_photo_lock);
+ 	unsigned i;

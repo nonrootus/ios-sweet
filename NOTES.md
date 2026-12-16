@@ -1,5 +1,12 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Rodin branch, screenshots and Settings 0391
+
+Keep screenshot additions independent of Photos read requests and support
+the Settings media library request. Both require their own live one-time
+decision from the system broker. The Settings trap precedes the volume
+capacity check and follows a missing media database path. Device test pending.
+
 ## Rodin branch, apps and battery 0390
 
 A Photos relaunch could fail during a burst of service requests. Separate

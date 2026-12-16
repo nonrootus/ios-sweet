@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0391-rodin-screenshots-and-settings.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0390-rodin-apps-and-power.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0389-rodin-photos-service.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0388-rodin-photos-checkpoint.patch"
@@ -523,3 +524,9 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN APPS: plugin container result %d' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN POWER: low supply %u at %u mV' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN POWER: shutdown requested' > /dev/null
+
+# 0391 keeps the screenshot service separate and supports Settings media queries.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0391-rodin-screenshots-and-settings.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0391-rodin-screenshots-and-settings.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'com.apple.tcc.kTCCServicePhotosAdd' > /dev/null
+grep -F 'strcmp(id, "com.apple.Preferences")' dxb/xnu/bsd/kern/sweet_amfi.c > /dev/null

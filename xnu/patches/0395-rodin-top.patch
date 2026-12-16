@@ -1,0 +1,282 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 3545af3..64b6b12 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -4932,9 +4932,12 @@ rodin_cpufreq_pick(uint32_t d, uint32_t pct, uint32_t *index)
+ 	return best;
+ }
+ 
++uint32_t rodin_cpu_pct_now;	/* 0395: the last frequency asked for, for RODIN TOP */
++
+ static void
+ rodin_cpufreq_set(uint32_t pct, const char *why)
+ {
++	rodin_cpu_pct_now = pct;
+ 	uint32_t mhz[3];
+ 	for (uint32_t d = 0; d < 3; d++) {
+ 		uint32_t idx = 0;
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 53731ee..a378aac 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -668,6 +668,10 @@ sweet_ufs_init(void)
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
+ 	sweet_log_start();
+ 	sweet_sample_start();
++	{
++		extern void rodin_top_start(void);
++		rodin_top_start();	/* 0395: who uses the CPU, every 10 s */
++	}
+ 	rodin_input_init();	/* Poco X7 Pro, boot-arg rodininput=1 */
+ 	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+ 	sweet_keys_init();
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 9d98c50..5e90839 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -153,6 +153,7 @@ osfmk/kern/printf.c			standard
+ osfmk/kern/priority.c			standard
+ osfmk/kern/processor.c		standard
+ osfmk/kern/recount.c		standard
++osfmk/kern/rodin_top.c		standard
+ osfmk/kern/restartable.c		standard
+ osfmk/kern/sched_average.c		standard
+ #ifdef __AMP__
+diff --git a/osfmk/kern/rodin_top.c b/osfmk/kern/rodin_top.c
+new file mode 100644
+index 0000000..1e8c495
+--- /dev/null
++++ b/osfmk/kern/rodin_top.c
+@@ -0,0 +1,232 @@
++/*
++ * rodin 0395: where does the power go? Every rodintop= seconds (default 10, 0 = off) one report:
++ *   RODIN TOP: N ms, busy % per CPU, the CPU frequency asked for
++ *   RODIN TOP PROC: the 8 processes that ran the most in the interval (ms of CPU, user + system)
++ *   RODIN TOP KTHR: the 6 kernel threads that ran the most, each with up to 4 unslid return addresses of its saved
++ *                   kernel stack (symbolise against kernel.development.sweet: address - 0xfffffe0007004000 + its base)
++ * Times come from XNU's own accounting (recount), updated at each context switch: a thread that has run without a switch
++ * for the whole interval shows up in the next one. Reads only; nothing is changed.
++ */
++#include <kern/kern_types.h>
++#include <kern/task.h>
++#include <kern/thread.h>
++#include <kern/processor.h>
++#include <kern/recount.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/misc_protos.h>
++#include <mach/vm_param.h>
++#include <pexpert/pexpert.h>
++#include <arm/thread.h>
++#include <kern/sched_prim.h>
++
++extern char *proc_name_address(void *p);
++extern int proc_pid(void *p);
++extern uint32_t rodin_cpu_pct_now;      /* bsd/dev/rodin_input.c: the CPU frequency asked for last, per cent */
++
++void rodin_top_start(void);
++
++#define RT_TASKS   384
++#define RT_THREADS 256
++#define RT_TOPP    8
++#define RT_TOPK    6
++
++struct rt_prev {
++	uint64_t id;
++	uint64_t t;
++};
++static struct rt_prev rt_task[RT_TASKS], rt_thr[RT_THREADS];
++static uint64_t rt_idle[MAX_SCHED_CPUS];
++static uint32_t rt_seconds = 10;
++
++struct rt_top {
++	uint64_t dt;
++	int pid;
++	char name[20];
++	uint64_t tid;
++	uintptr_t ret[4];
++};
++
++/* the delta since the last report for key id; the table forgets when full (the first report of a newcomer then counts its
++ * whole life, marked by a "+") */
++static uint64_t
++rt_delta(struct rt_prev *tab, unsigned n, uint64_t id, uint64_t now_t, bool *fresh)
++{
++	unsigned h = (unsigned)(id * 2654435761u) % n;
++	for (unsigned i = 0; i < n; i++) {
++		struct rt_prev *e = &tab[(h + i) % n];
++		if (e->id == id) {
++			uint64_t d = now_t >= e->t ? now_t - e->t : 0;
++			e->t = now_t;
++			*fresh = false;
++			return d;
++		}
++		if (e->id == 0) {
++			e->id = id;
++			e->t = now_t;
++			*fresh = true;
++			return now_t;
++		}
++	}
++	*fresh = true;
++	return 0;
++}
++
++static void
++rt_insert(struct rt_top *top, unsigned n, const struct rt_top *x)
++{
++	if (x->dt <= top[n - 1].dt) {
++		return;
++	}
++	unsigned i = n - 1;
++	while (i > 0 && top[i - 1].dt < x->dt) {
++		top[i] = top[i - 1];
++		i--;
++	}
++	top[i] = *x;
++}
++
++static void
++rt_frames(thread_t th, uintptr_t ret[4])
++{
++	vm_offset_t lo = th->kernel_stack, hi = lo + kernel_stack_size;
++	if (!lo || !th->machine.kstackptr || th == current_thread()) {
++		return;
++	}
++	const arm_kernel_saved_state_t *ss = &((thread_kernel_state_t)th->machine.kstackptr)->machine.ss;
++	uintptr_t fp = (uintptr_t)ss->fp;
++	ret[0] = VM_KERNEL_UNSLIDE(ss->lr);
++	for (unsigned k = 1; k < 4; k++) {
++		if (fp < lo || fp + 16 > hi || (fp & 7)) {
++			return;
++		}
++		const uintptr_t *f = (const uintptr_t *)fp;
++		uintptr_t lr = f[1], next = f[0];
++		ret[k] = VM_KERNEL_UNSLIDE(lr);
++		if (next <= fp) {
++			return;
++		}
++		fp = next;
++	}
++}
++
++static void
++rt_report(uint64_t span_mach)
++{
++	struct rt_top topp[RT_TOPP], topk[RT_TOPK];
++	bzero(topp, sizeof(topp));
++	bzero(topk, sizeof(topk));
++	uint64_t all = 0, kall = 0;
++	unsigned ntasks = 0;
++
++	lck_mtx_lock(&tasks_threads_lock);
++	task_t task;
++	queue_iterate(&tasks, task, task_t, tasks) {
++		struct recount_times_mach tm = recount_task_times(task);
++		uint64_t t = tm.rtm_user + tm.rtm_system;
++		bool fresh;
++		uint64_t d = rt_delta(rt_task, RT_TASKS, task->task_uniqueid + 1, t, &fresh);
++		all += d;
++		ntasks++;
++		void *p = get_bsdtask_info(task);
++		struct rt_top x = { .dt = d, .pid = p ? proc_pid(p) : -1, .tid = fresh };
++		if (task == kernel_task) {
++			strlcpy(x.name, "kernel_task", sizeof(x.name));
++			kall = d;
++		} else {
++			const char *nm = p ? proc_name_address(p) : NULL;
++			strlcpy(x.name, nm ? nm : "?", sizeof(x.name));
++		}
++		rt_insert(topp, RT_TOPP, &x);
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++
++	task_lock(kernel_task);
++	thread_t th;
++	queue_iterate(&kernel_task->threads, th, thread_t, task_threads) {
++		bool fresh;
++		uint64_t d = rt_delta(rt_thr, RT_THREADS, th->thread_id, recount_thread_time_mach(th), &fresh);
++		if (d > topk[RT_TOPK - 1].dt) {
++			struct rt_top x = { .dt = d, .pid = fresh, .tid = th->thread_id };
++			/* only a waiting thread, locked: its stack and saved state stay put while we read them */
++			spl_t spl = splsched();
++			thread_lock(th);
++			if ((th->state & (TH_RUN | TH_WAIT)) == TH_WAIT) {
++				rt_frames(th, x.ret);
++			}
++			thread_unlock(th);
++			splx(spl);
++			rt_insert(topk, RT_TOPK, &x);
++		}
++	}
++	task_unlock(kernel_task);
++
++	uint64_t span_ms, ms;
++	absolutetime_to_nanoseconds(span_mach, &span_ms);
++	span_ms /= NSEC_PER_MSEC;
++	char busy[8 * 5 + 1] = "";
++	size_t at = 0;
++	for (unsigned c = 0; c < MAX_SCHED_CPUS && c < 8; c++) {
++		processor_t pr = processor_array[c];
++		if (pr == PROCESSOR_NULL) {
++			continue;
++		}
++		struct recount_usage u;
++		uint64_t idle = 0;
++		recount_processor_usage(&pr->pr_recount, &u, &idle);
++		uint64_t di = idle >= rt_idle[c] ? idle - rt_idle[c] : 0;
++		rt_idle[c] = idle;
++		uint64_t pct = span_mach ? 100 - MIN(100, di * 100 / span_mach) : 0;
++		at += (size_t)snprintf(busy + at, sizeof(busy) - at, " %llu", pct);
++	}
++	absolutetime_to_nanoseconds(all, &ms);
++	printf("RODIN TOP: %llu ms, CPU busy %%:%s, all processes %llu ms (kernel_task %llu), %u tasks, CPU at %u %%\n",
++	    span_ms, busy, ms / NSEC_PER_MSEC, (absolutetime_to_nanoseconds(kall, &ms), ms / NSEC_PER_MSEC), ntasks,
++	    rodin_cpu_pct_now);
++	char line[RT_TOPP * 32 + 1];
++	at = 0;
++	for (unsigned i = 0; i < RT_TOPP && topp[i].dt; i++) {
++		absolutetime_to_nanoseconds(topp[i].dt, &ms);
++		at += (size_t)snprintf(line + at, sizeof(line) - at, " %s[%d]%s %llu", topp[i].name, topp[i].pid,
++		    topp[i].tid ? "+" : "", ms / NSEC_PER_MSEC);
++		if (at >= sizeof(line)) {
++			break;
++		}
++	}
++	printf("RODIN TOP PROC ms:%s\n", line);
++	for (unsigned i = 0; i < RT_TOPK && topk[i].dt; i++) {
++		absolutetime_to_nanoseconds(topk[i].dt, &ms);
++		printf("RODIN TOP KTHR: %llu ms%s tid %llu at 0x%lx 0x%lx 0x%lx 0x%lx\n", ms / NSEC_PER_MSEC, topk[i].pid ? "+" : "",
++		    topk[i].tid, topk[i].ret[0], topk[i].ret[1], topk[i].ret[2], topk[i].ret[3]);
++	}
++}
++
++static void
++rodin_top_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	uint64_t last = mach_absolute_time();
++	for (;;) {
++		(void)assert_wait_timeout((event_t)&chan, THREAD_UNINT, rt_seconds * 1000, NSEC_PER_MSEC);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++		uint64_t now = mach_absolute_time();
++		rt_report(now - last);
++		last = now;
++	}
++}
++
++void
++rodin_top_start(void)
++{
++	thread_t thread;
++	if (PE_parse_boot_argn("rodintop", &rt_seconds, sizeof(rt_seconds)) && rt_seconds == 0) {
++		return;
++	}
++	if (rt_seconds < 2) {
++		rt_seconds = 2;
++	}
++	printf("RODIN TOP: a report every %u s (kernel slide 0x%lx)\n", rt_seconds, vm_kernel_slide);
++	if (kernel_thread_start(rodin_top_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}

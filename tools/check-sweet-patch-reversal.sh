@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0395-rodin-top.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0394-rodin-battery-heat-by-degrees.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0393-rodin-idle-and-boot-cause.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0392-rodin-supply-and-gpu-recovery.patch"
@@ -550,3 +551,7 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0394-rodin-battery-heat-by-degrees.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0394-rodin-battery-heat-by-degrees.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'battery above 46 C' > /dev/null
+# 0395 reports per-CPU busy time and the processes and kernel threads that use the CPU.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0395-rodin-top.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0395-rodin-top.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN TOP PROC ms:' > /dev/null

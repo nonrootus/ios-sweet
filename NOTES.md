@@ -1,5 +1,15 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Rodin branch, Astronomy SDR fallback
+
+0392 and Mesa154 ran. Astronomy now reached CAMetalLayer and threw an
+unsupported extended range format exception. Use a matching BGRA8 layer,
+pipeline and private render target for its XR requests. Keep external
+surfaces, capabilities and other clients unchanged. Verified the adapter
+with an ARM64 ObjC syntax check, 131072 format cases and the blend tests.
+Another unexpected reset with no logged shutdown, low voltage or panic.
+Collect the boot cause at entry and test an idle CPU policy next.
+
 ## Rodin branch, power and GPU 0392
 
 The first boot of 0391 rebooted after about three minutes and the second

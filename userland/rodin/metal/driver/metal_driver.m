@@ -1952,6 +1952,75 @@ rw_register_linked(id linked, NSData *stage_air, NSString *label)
 	return count > 0 ? registered : nil;
 }
 
+/* Astronomy on 20H392 requests an XR drawable without checking the device.
+ * Negotiate an SDR layer before CoreAnimation creates the IOSurface, paired
+ * with the matching attachment and private render-target formats. Never
+ * reinterpret the bytes of an existing XR surface as BGRA or advertise XR. */
+static unsigned
+rw_sdr_target(unsigned format)
+{
+	switch (format) {
+	case 552: case 554: return MTLPixelFormatBGRA8Unorm;
+	case 553: case 555: return MTLPixelFormatBGRA8Unorm_sRGB;
+	default: return format;
+	}
+}
+
+static int rw_aegir_sdr;
+static void (*rw_original_layer_format)(id, SEL, NSUInteger);
+
+static unsigned
+rw_render_target_format(unsigned format)
+{
+	if (format >= 552 && format <= 555 && __atomic_load_n(&rw_aegir_sdr, __ATOMIC_ACQUIRE)) {
+		return rw_sdr_target(format);
+	}
+	return format;
+}
+
+static void
+rw_layer_format(id layer, SEL sel, NSUInteger format)
+{
+	if (format >= 552 && format <= 555 &&
+	    [[layer device] isKindOfClass:[HakiosMetalDevice class]]) {
+		unsigned sdr = rw_sdr_target((unsigned)format);
+		RW_ONCE("Astronomy: XR layer %lu using SDR %u\n", (unsigned long)format, sdr);
+		format = sdr;
+	}
+	rw_original_layer_format(layer, sel, format);
+}
+
+static void
+rw_prepare_astronomy(void)
+{
+	const char *name = getprogname();
+	if (!name || strcmp(name, "AegirPoster") != 0) {
+		return;
+	}
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		Class cls = objc_lookUpClass("CAMetalLayer");
+		SEL sel = sel_getUid("setPixelFormat:");
+		Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
+		char result[8] = { 0 }, arg[8] = { 0 };
+		if (!m || method_getNumberOfArguments(m) != 3) {
+			rw_print("Astronomy: no layer format setter\n");
+			return;
+		}
+		method_getReturnType(m, result, sizeof(result));
+		method_getArgumentType(m, 2, arg, sizeof(arg));
+		if (strcmp(result, @encode(void)) || strcmp(arg, @encode(NSUInteger))) {
+			rw_print("Astronomy: unexpected layer setter signature\n");
+			return;
+		}
+		rw_original_layer_format = (void (*)(id, SEL, NSUInteger))method_getImplementation(m);
+		if (rw_original_layer_format && rw_original_layer_format != rw_layer_format) {
+			class_replaceMethod(cls, sel, (IMP)rw_layer_format, method_getTypeEncoding(m));
+			__atomic_store_n(&rw_aegir_sdr, 1, __ATOMIC_RELEASE);
+		}
+	});
+}
+
 @implementation HakiosMetalDevice
 
 + (void)load
@@ -2012,6 +2081,7 @@ rw_metal_wanted_here(void)
 	if (self == nil) {
 		return nil;
 	}
+	rw_prepare_astronomy();
 	_acceleratorService = port;
 	if (port != IO_OBJECT_NULL) {
 		IOObjectRetain(port);
@@ -2253,7 +2323,7 @@ static NSMutableDictionary *rw_pipeline_cache;
 		    [[descriptor colorAttachments] objectAtIndexedSubscript:i];
 		unsigned format = attachment != nil ? (unsigned)[attachment pixelFormat] : 0;
 
-		shape.color_format[i] = format;
+		shape.color_format[i] = rw_render_target_format(format);
 		if (format != 0) {
 			shape.color_count = i + 1;
 		}
@@ -2733,6 +2803,9 @@ rw_apply_descriptor_swizzle(id texture, MTLTextureDescriptor *d)
 		.sample_count = (unsigned)[descriptor sampleCount],
 		.usage = (unsigned)[descriptor usage],
 	};
+	if ((shape.usage & MTLTextureUsageRenderTarget) && [descriptor storageMode] == MTLStorageModePrivate) {
+		shape.pixel_format = rw_render_target_format(shape.pixel_format);
+	}
 	struct rwa_texture *texture = MESA(texture_create, _mesa, &shape, why, sizeof(why));
 
 	if (texture == NULL) {

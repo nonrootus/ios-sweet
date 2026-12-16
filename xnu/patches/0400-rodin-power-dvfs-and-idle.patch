@@ -1,0 +1,743 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index bd9bad2..7071bda 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -89,7 +89,10 @@ static LCK_MTX_DECLARE(rodin_conn_mtx, &rodin_hw_grp);
+  * frame only needs to wake it once when leaving the quiet state. */
+ static uint32_t rodin_ui_recent, rodin_ui_idle;
+ static int rodin_cpu_chan;
++volatile bool rodin_display_off;
+ void rodin_ui_activity(void);
++void rodin_gpu_wake(void);
++extern void rodin_cpu_idle_times(uint64_t out[8]);
+ 
+ void
+ rodin_ui_activity(void)
+@@ -297,6 +300,17 @@ rodin_wait_ms(uint32_t ms)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++static void
++rodin_debug_pause(void)
++{
++	static int slow = -1;
++	if (slow < 0) {
++		slow = 0;
++		PE_parse_boot_argn("rodinslowboot", &slow, sizeof(slow));
++	}
++	rodin_wait_ms(slow ? 2500 : 50);
++}
++
+ /* GPIO n: mode (4 bits), direction, output and input levels. */
+ static void
+ rodin_log_pin(const char *name, unsigned pin)
+@@ -1212,6 +1226,11 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 		return;
+ 	}
+ 	for (;;) {
++		if (__atomic_load_n(&rodin_display_off, __ATOMIC_RELAXED)) {
++			rodin_wait_ms(50);
++			got = false;
++			continue;
++		}
+ 		/* 0368: the chip makes a frame every 7.4 ms (135 Hz). In use: 3 ms after the last one, then every ms;
+ 		 * untouched for about 2 s: every 8 ms. */
+ 		rodin_wait_ms(frames - last_touch > 250 ? 8 : (got ? 3 : 1));
+@@ -2703,7 +2722,7 @@ rodin_wifi_conninfra_rest(vm_offset_t spi, vm_offset_t sema, vm_offset_t sram, v
+ 	printf("RODIN WIFI: conninfra power-on done (RC mode %d), %u failures: %s\n", rcmode, bad,
+ 	    bad ? "SEE ABOVE" : "CONNINFRA UP");
+ 	if (bad == 0) {
+-		rodin_wait_ms(2500);            /* that line on disk first */
++		rodin_debug_pause();            /* that line on disk first */
+ 		rodin_wifi_wf_on();
+ 	}
+ }
+@@ -2788,7 +2807,7 @@ rodin_wifi_wf_on(void)
+ 	if (!slp) {
+ 		return;
+ 	}
+-	rodin_wait_ms(2500);
++	rodin_debug_pause();
+ 	bool p1 = rodin_conn_poll(0x184c300c, 0x00800000u, 0, 100, 500, &v);
+ 	bool p2 = rodin_conn_poll(0x184c300c, 0x00200000u, 0, 100, 500, &v);
+ 	uint32_t ip = 0;
+@@ -2818,7 +2837,7 @@ rodin_wifi_wf_on(void)
+ 	printf("RODIN WIFI: WF on: monitor flag 0x%08x, ROM code index 0x%08x: %s\n", flag, rodin_conn_rd(0x184c1604),
+ 	    rom ? "WIFI MCU ROM DONE" : "no ROM done");
+ 	if (rom) {
+-		rodin_wait_ms(2500);            /* that line on disk first */
++		rodin_debug_pause();            /* that line on disk first */
+ 		rodin_wifi_snapshot("after ROM done");  /* while the block surely is awake */
+ 	}
+ 	rodin_conn_wr(0x180601a4, rodin_conn_rd(0x180601a4) & ~1u);    /* conn_infra may sleep: from here the driver's own keeps it up */
+@@ -3577,7 +3596,7 @@ rodin_wifi_adie(void)
+ 	wr32(cfgon, 0x10, rd32(cfgon, 0x10) | 1u);
+ 	printf("RODIN WIFI: A-die top clock %s (0x%08x), reset released; reading its id in 2.5 s\n",
+ 	    ck ? "on" : "NOT confirmed", rd32(wt, 0x120));
+-	rodin_wait_ms(2500);
++	rodin_debug_pause();
+ 	/* RF SPI semaphore (index 12): reading the M2 own status takes it */
+ 	bool got = false;
+ 	for (int i = 0; i < 1000 && !got; i++) {
+@@ -3599,7 +3618,7 @@ rodin_wifi_adie(void)
+ 		wr32(sram, 0x3800 + 0x00, id);                  /* SW_CR_A_DIE_CHIP_ID */
+ 	}
+ 	if (e == 0 && (id & 0xffff0000u) == 0x66370000u) {
+-		rodin_wait_ms(2500);                    /* that line on disk first */
++		rodin_debug_pause();                    /* that line on disk first */
+ 		rodin_wifi_conninfra_rest(spi, sema, sram, wt);
+ 	}
+ }
+@@ -3659,7 +3678,7 @@ rodin_wifi_power_on(void)
+ 		}
+ 	}
+ 	printf("RODIN WIFI: power on: releasing the bus protection in 2.5 s\n");
+-	rodin_wait_ms(2500);
++	rodin_debug_pause();
+ 	/* bus sleep protection off: AP2CONN AHB RX, AP2CONN AHB TX, CONN2AP AXI RX, CONN2AP AXI TX.
+ 	 * The _CLR registers take a 1 for the bit to clear; nothing else is written to them. */
+ 	wr32(ifr, 0xc98, 1u << 0);
+@@ -3676,7 +3695,7 @@ rodin_wifi_power_on(void)
+ 		return;
+ 	}
+ 	printf("RODIN WIFI: power on: reading the chip id in 2.5 s\n");
+-	rodin_wait_ms(2500);
++	rodin_debug_pause();
+ 	vm_offset_t cfg = ml_io_map(CONN_INFRA_CFG_PA, 0x1000);
+ 	if (!cfg) {
+ 		return;
+@@ -3692,7 +3711,7 @@ rodin_wifi_power_on(void)
+ 	printf("RODIN WIFI: CONN_INFRA IP version 0x%08x (expected 0x%08x): %s\n", id, CONN_HW_VER,
+ 	    id == CONN_HW_VER ? "THE CONNECTIVITY BLOCK ANSWERS" : "no answer");
+ 	if (id == CONN_HW_VER) {
+-		rodin_wait_ms(2500);            /* that line on disk first */
++		rodin_debug_pause();            /* that line on disk first */
+ 		rodin_wifi_adie();
+ 	}
+ }
+@@ -3843,6 +3862,7 @@ struct rodin_gpu_gov {
+ 	uint32_t goal, last, calm;      /* rows: the fastest allowed, the slowest, the one for a still screen */
+ 	uint32_t cap;                   /* the fastest the heat allows now */
+ 	uint32_t tcap;                  /* the fastest the GPU's own temperature allows */
++	uint32_t b_dk;                  /* hysteretic battery temperature in 0.1 K */
+ 	uint32_t quiet;                 /* half seconds with little to draw */
+ 	uint32_t row;                   /* what the load asks for */
+ 	int temp;                       /* half a second ago */
+@@ -3853,9 +3873,13 @@ struct rodin_gpu_gov {
+ static void
+ rodin_gpu_gov_heat(struct rodin_gpu_gov *g, int temp, uint32_t dk)
+ {
+-	if (temp >= 82 || dk >= 3192) {
++	if (dk >= g->b_dk || dk + 5u <= g->b_dk) {
++		g->b_dk = dk;
++	}
++	uint32_t hdk = g->b_dk;
++	if (temp >= 82 || hdk >= 3192) {
+ 		g->hot = true;
+-	} else if (g->hot && temp < 65 && dk < 3152) {
++	} else if (g->hot && temp < 65 && hdk < 3152) {
+ 		g->hot = false;
+ 	}
+ 	if (g->hot) {
+@@ -3868,9 +3892,9 @@ rodin_gpu_gov_heat(struct rodin_gpu_gov *g, int temp, uint32_t dk)
+ 		g->tcap--;
+ 	}
+ 	uint32_t bcap = g->goal;
+-	if (dk > 3162 && dk < 3192) {
+-		bcap = g->goal + (dk - 3162) * (g->last - g->goal) / 30;
+-	} else if (dk >= 3192) {
++	if (hdk > 3162 && hdk < 3192) {
++		bcap = g->goal + (hdk - 3162) * (g->last - g->goal) / 30;
++	} else if (hdk >= 3192) {
+ 		bcap = g->last;
+ 	}
+ 	g->cap = MIN(MAX(g->tcap, bcap), g->last);
+@@ -3985,6 +4009,37 @@ rodin_gpu_opp_commit(uint32_t row)
+ 	return rodin_gpu_word(1) == row && rodin_gpu_word(2) == row && rodin_gpu_word(17) == want;
+ }
+ 
++static int rodin_gpu_chan;
++static uint32_t rodin_gpu_asleep, rodin_gpu_kick;
++
++void
++rodin_gpu_wake(void)
++{
++	if (!__atomic_exchange_n(&rodin_gpu_kick, 1u, __ATOMIC_SEQ_CST) &&
++	    __atomic_load_n(&rodin_gpu_asleep, __ATOMIC_SEQ_CST)) {
++		thread_wakeup((event_t)&rodin_gpu_chan);
++	}
++}
++
++static bool
++rodin_gpu_wait_ms(uint32_t ms, bool wakeable)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	if (wakeable) {
++		__atomic_store_n(&rodin_gpu_asleep, 1u, __ATOMIC_SEQ_CST);
++	}
++	(void)assert_wait_deadline((event_t)&rodin_gpu_chan, THREAD_UNINT, deadline);
++	if (wakeable && __atomic_load_n(&rodin_gpu_kick, __ATOMIC_SEQ_CST)) {
++		thread_wakeup((event_t)&rodin_gpu_chan);
++	}
++	thread_block(THREAD_CONTINUE_NULL);
++	if (wakeable) {
++		__atomic_store_n(&rodin_gpu_asleep, 0u, __ATOMIC_SEQ_CST);
++	}
++	return __atomic_exchange_n(&rodin_gpu_kick, 0u, __ATOMIC_SEQ_CST) != 0;
++}
++
+ static void
+ rodin_gpu_opp_run(void)
+ {
+@@ -4010,21 +4065,31 @@ rodin_gpu_opp_run(void)
+ 	}
+ 	rodin_gpu_opp_show("raised");
+ 	rodin_gpu_ipi_quiet = true;
+-	struct rodin_gpu_gov g = { .goal = goal, .last = last, .calm = MIN(MAX(goal, 30), last), .cap = goal,
++	struct rodin_gpu_gov g = { .goal = goal, .last = last, .calm = last, .cap = goal,
+ 		.tcap = goal, .row = goal };
+ 	bool was_ok = true;
+-	uint32_t row = goal, told = 0, ms = 0, n = 0, changes = 0, idles = 0;
++	uint32_t row = goal, told = 0, ms = 0, temp_ms = 0, n = 0, changes = 0, idles = 0;
+ 	uint64_t worked = rodin_mali_worked(), at = mach_absolute_time(), worked5 = worked, at5 = at;
+ 	for (;;) {
+-		const uint32_t step = g.idle ? 16 : 100;
+-		rodin_wait_ms(step);
+-		ms += step;
++		const uint32_t step = g.idle ? 250 : 100;
++		bool woke = rodin_gpu_wait_ms(step, g.idle);
++		uint64_t w = rodin_mali_worked(), now = mach_absolute_time(), dt_ns = 0;
++		absolutetime_to_nanoseconds(now - at, &dt_ns);
++		uint32_t dt_ms = (uint32_t)(dt_ns / NSEC_PER_MSEC);
++		if (!dt_ms) {
++			dt_ms = 1;
++		}
++		ms += dt_ms;
++		temp_ms += dt_ms;
+ 		const bool half = ms >= 500;
+-		uint64_t w = rodin_mali_worked(), now = mach_absolute_time();
+ 		/* the counter and mach time both tick at 13 MHz here */
+ 		int busy = w && now > at ? (int)MIN((w - worked) * 100 / (now - at), 100) : -1;
+ 		worked = w;
+ 		at = now;
++		if (woke && g.idle) {
++			g.idle = false;
++			g.quiet = 0;
++		}
+ 		if (half) {
+ 			ms = 0;
+ 			busy = w && now > at5 ? (int)MIN((w - worked5) * 100 / (now - at5), 100) : -1;
+@@ -4041,11 +4106,20 @@ rodin_gpu_opp_run(void)
+ 		if (g.idle != was_idle) {
+ 			rodin_dram_ceiling(g.idle ? DRAM_GEAR_REST : DRAM_GEAR_MAX);
+ 		}
+-		if (want == row && !half) {
++		const bool refresh_temp = temp_ms >= 4000;
++		if (want == row && !refresh_temp) {
++			if (half && ++n % 60 == 0) {
++				rodin_gpu_opp_show(was_ok ? (g.hot ? "hot" : "guard") : "not as asked");
++				printf("RODIN GPU: clock: %u changes so far, %u rests, the heat allows row %u, the load asks for %u\n", changes,
++				    idles, g.cap, g.row);
++			}
+ 			continue;
+ 		}
++		if (refresh_temp) {
++			temp_ms = 0;
++		}
+ 		changes += want != row;
+-		/* asked again each half second: GPUEB reads its temperature when it is asked for a row */
++		/* refresh GPUEB temperature every 4 s when steady, or immediately on row change */
+ 		bool ok = rodin_gpu_opp_commit(want);
+ 		if (ok != was_ok || (half && ++n % 60 == 0)) {
+ 			rodin_gpu_opp_show(ok ? (g.hot ? "hot" : "guard") : "not as asked");
+@@ -4636,7 +4710,7 @@ rodin_mali_try(uint32_t steps, bool active_sleep)
+ 		return EIO;
+ 	}
+ 	/* step 6: the MCU */
+-	rodin_wait_ms(2500);                            /* the lines above reach the disk first */
++	rodin_debug_pause();                            /* the lines above reach the disk first */
+ 	mali_wr(M_JOB_IRQ_CLEAR, 0xffffffffu);
+ 	mali_wr(M_MMU_IRQ_CLEAR, 0xffffffffu);
+ 	mali_wr(M_GPU_IRQ_CLEAR, 0xffffffffu);
+@@ -4708,7 +4782,7 @@ rodin_mali_try(uint32_t steps, bool active_sleep)
+ 	if (steps < 8 || ((ack ^ req) & mask)) {
+ 		return 0;
+ 	}
+-	rodin_wait_ms(2500);                            /* the lines above reach the disk first */
++	rodin_debug_pause();                            /* the lines above reach the disk first */
+ 	return rodin_mali_job(sh, shlen, in, out);
+ }
+ 
+@@ -4817,7 +4891,7 @@ rodin_mali_bringup(uint32_t steps)
+ 	int e = rodin_mali_try(steps, false);
+ 	if (e == ETIMEDOUT) {
+ 		rodin_mali_stop();
+-		rodin_wait_ms(2500);
++		rodin_debug_pause();
+ 		e = rodin_mali_try(steps, true);
+ 	}
+ 	int keep = 0, serve = 0;
+@@ -4879,7 +4953,7 @@ rodin_gpu_thread(void *arg, wait_result_t result)
+ 		return;
+ 	}
+ 	/* step 2: shared memory to GPUEB */
+-	rodin_wait_ms(2500);                    /* the lines above reach the disk first */
++	rodin_debug_pause();                    /* the lines above reach the disk first */
+ 	for (uint32_t i = 0; i < GPUEB_SHARED_SIZE; i += 4) {
+ 		rodin_conn_wr(GPUEB_SHARED_PA + i, 0);
+ 	}
+@@ -4896,7 +4970,7 @@ rodin_gpu_thread(void *arg, wait_result_t result)
+ 		return;
+ 	}
+ 	/* step 3: the GPU on, its identity, off */
+-	rodin_wait_ms(2500);
++	rodin_debug_pause();
+ 	uint32_t on = 1;
+ 	printf("RODIN GPU: step 3: CMD_POWER_CONTROL on\n");
+ 	int e = rodin_gpu_ipi(6, &on, 1, reply);
+@@ -4909,10 +4983,10 @@ rodin_gpu_thread(void *arg, wait_result_t result)
+ 		printf("RODIN GPU: MFG1 not on: the Mali is not read\n");
+ 		return;
+ 	}
+-	rodin_wait_ms(2500);                    /* if the Mali's bus faults, the log so far is on disk */
++	rodin_debug_pause();                    /* if the Mali's bus faults, the log so far is on disk */
+ 	rodin_gpu_mali_ids();
+ 	if (steps >= 4) {
+-		rodin_wait_ms(2500);
++		rodin_debug_pause();
+ 		rodin_mali_bringup(steps);
+ 		rodin_gpu_opp_run();
+ 		return;
+@@ -4982,25 +5056,32 @@ rodin_cpufreq_pick(uint32_t d, uint32_t pct, uint32_t *index)
+ 
+ uint32_t rodin_cpu_pct_now;	/* 0395: the last frequency asked for, for RODIN TOP */
+ 
++static uint32_t
++rodin_cpufreq_set_dom(uint32_t d, uint32_t pct)
++{
++	uint32_t idx = 0;
++	uint32_t mhz = rodin_cpufreq_pick(d, pct, &idx);
++	if (cf_mode == 2) {
++		for (uint32_t cpu = 0; cpu < 8; cpu++) {
++			if (rodin_cpu_domain[cpu] == d) {
++				wr32(cf_fdvfs, 4 * cpu, (mhz * 1000 + 25999) / 26000);
++			}
++		}
++	} else if (cf_mode == 1) {
++		wr32(cf_dom(d), 0x88, mhz * 1000);
++	} else {
++		wr32(cf_dom(d), 0x88, idx);
++	}
++	return mhz;
++}
++
+ static void
+ rodin_cpufreq_set(uint32_t pct, const char *why)
+ {
+ 	rodin_cpu_pct_now = pct;
+ 	uint32_t mhz[3];
+ 	for (uint32_t d = 0; d < 3; d++) {
+-		uint32_t idx = 0;
+-		mhz[d] = rodin_cpufreq_pick(d, pct, &idx);
+-		if (cf_mode == 2) {
+-			for (uint32_t cpu = 0; cpu < 8; cpu++) {
+-				if (rodin_cpu_domain[cpu] == d) {
+-					wr32(cf_fdvfs, 4 * cpu, (mhz[d] * 1000 + 25999) / 26000);
+-				}
+-			}
+-		} else if (cf_mode == 1) {
+-			wr32(cf_dom(d), 0x88, mhz[d] * 1000);
+-		} else {
+-			wr32(cf_dom(d), 0x88, idx);
+-		}
++		mhz[d] = rodin_cpufreq_set_dom(d, pct);
+ 	}
+ 	printf("RODIN CPUFREQ: %u %% (%s): %u / %u / %u MHz\n", pct, why, mhz[0], mhz[1], mhz[2]);
+ }
+@@ -5028,19 +5109,40 @@ rodin_cpu_request(uint32_t pct, unsigned hot, bool low, bool idle)
+ 	return MIN(pct, idle ? MIN(limit, 55u) : limit);
+ }
+ 
++static uint32_t
++rodin_cpu_load_pct(uint32_t busy, uint32_t cap)
++{
++	if (busy >= 75) {
++		return cap;
++	}
++	if (busy >= 55) {
++		return MIN(cap, 80u);
++	}
++	if (busy >= 35) {
++		return MIN(cap, 60u);
++	}
++	if (busy >= 20) {
++		return MIN(cap, 42u);
++	}
++	if (busy >= 10) {
++		return MIN(cap, 25u);
++	}
++	return 0u;
++}
++
+ static void
+-rodin_cpu_wait(bool idle)
++rodin_cpu_wait_ms(uint32_t ms, bool wakeable)
+ {
+ 	uint64_t deadline;
+-	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
+-	__atomic_store_n(&rodin_ui_idle, idle, __ATOMIC_SEQ_CST);
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	__atomic_store_n(&rodin_ui_idle, wakeable ? 1u : 0u, __ATOMIC_SEQ_CST);
+ 	(void)assert_wait_deadline((event_t)&rodin_cpu_chan, THREAD_UNINT, deadline);
+ 	/* A frame may have arrived just before registration. */
+-	if (idle && __atomic_load_n(&rodin_ui_recent, __ATOMIC_SEQ_CST)) {
++	if (wakeable && __atomic_load_n(&rodin_ui_recent, __ATOMIC_SEQ_CST)) {
+ 		thread_wakeup((event_t)&rodin_cpu_chan);
+ 	}
+ 	thread_block(THREAD_CONTINUE_NULL);
+-	__atomic_store_n(&rodin_ui_idle, 0, __ATOMIC_SEQ_CST);
++	__atomic_store_n(&rodin_ui_idle, 0u, __ATOMIC_SEQ_CST);
+ }
+ 
+ static void
+@@ -5089,6 +5191,9 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 		bool on = rodin_poll_bit(cf_dom(d), 0x8c, 0, 1, 300, 1000);
+ 		printf("RODIN CPUFREQ: domain %u enabled: %d (hw state 0x%x)\n", d, on, rd32(cf_dom(d), 0x8c));
+ 	}
++	int dvfs = 1;
++	PE_parse_boot_argn("rodincpudvfs", &dvfs, sizeof(dvfs));
++	printf("RODIN CPUFREQ: per-cluster DVFS %s (ceiling %u %%)\n", dvfs ? "on" : "off", pct);
+ 	/* Read only the reset controller registers already sampled by the
+ 	 * rodin shim. Check for a mode change during the first few minutes. */
+ 	vm_offset_t rgu = ml_io_map(0x1c00b000u, 0x1000);
+@@ -5103,11 +5208,37 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 	    rd32(cf_hi, 0x6dc), rd32(cf_hi, 0x6e0), rd32(cf_hi, 0x6e4), rd32(cf_hi, 0x6e8), rd32(cf_hi, 0x6ec));
+ 	bool idle = false, seen = false;
+ 	unsigned quiet = 0, hot = 0;
++	uint64_t prev_idle[8] = { 0 };
++	rodin_cpu_idle_times(prev_idle);
++	uint64_t prev_t = mach_absolute_time(), last_sec = prev_t;
++	uint32_t cur_pct[3] = { active_pct, active_pct, active_pct };
++	uint32_t cur_mhz[3] = { 0, 0, 0 };
++	uint32_t down_hold[3] = { 0, 0, 0 };
++	for (uint32_t d = 0; d < 3; d++) {
++		uint32_t idx = 0;
++		cur_mhz[d] = rodin_cpufreq_pick(d, active_pct, &idx);
++	}
++	uint32_t boost_ticks = 0, dvfs_logs = 0;
+ 	for (;;) {
+-		rodin_cpu_wait(idle);
++		uint32_t wait_ms = !dvfs ? 1000 : ((cur_pct[0] == 0 && cur_pct[1] == 0 && cur_pct[2] == 0) ? 250 : 100);
++		rodin_cpu_wait_ms(wait_ms, dvfs ? (boost_ticks == 0) : idle);
++		uint64_t now = mach_absolute_time(), span = now - prev_t, sec_ns = 0;
++		prev_t = now;
++		absolutetime_to_nanoseconds(now - last_sec, &sec_ns);
++		bool one_sec = sec_ns >= 1000000000ULL;
++		if (one_sec) {
++			last_sec = now;
++		}
+ 		bool active = __atomic_exchange_n(&rodin_ui_recent, 0, __ATOMIC_SEQ_CST) != 0;
+-		idle = rodin_ui_quiet(active, &quiet, &seen);
+-		if (rgu) {
++		if (active) {
++			boost_ticks = 3;
++		} else if (boost_ticks) {
++			boost_ticks--;
++		}
++		if (!dvfs || one_sec) {
++			idle = rodin_ui_quiet(active || boost_ticks > 0, &quiet, &seen);
++		}
++		if (rgu && (!dvfs || one_sec)) {
+ 			uint32_t mode = rd32(rgu, 0), status = rd32(rgu, 0x0c);
+ 			observations++;
+ 			if (mode != last_mode || status != last_status || observations % 30 == 0) {
+@@ -5128,11 +5259,73 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 			hot = 1;
+ 		}
+ 		bool low = rodin_supply_low != 0;
+-		uint32_t wanted = rodin_cpu_request(pct, hot, low, idle);
+-		if (active_pct != wanted) {
+-			rodin_cpufreq_set(wanted, idle ? "quiet display" : (hot >= 2 ? "battery above 46 C" : hot ? "battery above 43 C" :
+-			    (low ? "low battery voltage" : "active display")));
+-			active_pct = wanted;
++		if (!dvfs) {
++			uint32_t wanted = rodin_cpu_request(pct, hot, low, idle);
++			if (active_pct != wanted) {
++				rodin_cpufreq_set(wanted, idle ? "quiet display" : (hot >= 2 ? "battery above 46 C" : hot ? "battery above 43 C" :
++				    (low ? "low battery voltage" : "active display")));
++				active_pct = wanted;
++			}
++			continue;
++		}
++		uint64_t cur_idle[8];
++		rodin_cpu_idle_times(cur_idle);
++		uint32_t max_busy[3] = { 0, 0, 0 };
++		for (uint32_t c = 0; c < 8; c++) {
++			uint64_t di = cur_idle[c] >= prev_idle[c] ? cur_idle[c] - prev_idle[c] : 0;
++			prev_idle[c] = cur_idle[c];
++			uint32_t busy = span ? (uint32_t)(100 - MIN(100ULL, di * 100 / span)) : 0;
++			uint32_t d = rodin_cpu_domain[c];
++			if (busy > max_busy[d]) {
++				max_busy[d] = busy;
++			}
++		}
++		bool screen_off = __atomic_load_n(&rodin_display_off, __ATOMIC_RELAXED);
++		uint32_t cap = rodin_cpu_request(pct, hot, low, false);
++		if (screen_off) {
++			cap = MIN(cap, 40u);
++		}
++		if (cap != active_pct) {
++			const char *why = screen_off ? "quiet display" : (hot >= 2 ? "battery above 46 C" : hot ? "battery above 43 C" :
++			    (low ? "low battery voltage" : "active display"));
++			printf("RODIN CPUFREQ: ceiling %u %% -> %u %% (%s)\n", active_pct, cap, why);
++			active_pct = cap;
++		}
++		bool changed = false;
++		uint32_t max_pct = 0;
++		for (uint32_t d = 0; d < 3; d++) {
++			uint32_t want = rodin_cpu_load_pct(max_busy[d], cap);
++			if (!screen_off && boost_ticks > 0 && d >= 1) {
++				want = MAX(want, MIN(cap, 65u));
++			}
++			if (want > cur_pct[d]) {
++				cur_pct[d] = want;
++				down_hold[d] = 0;
++			} else if (want < cur_pct[d]) {
++				if (++down_hold[d] >= 2) {
++					cur_pct[d] = want;
++					down_hold[d] = 0;
++				}
++			} else {
++				down_hold[d] = 0;
++			}
++			uint32_t idx = 0;
++			uint32_t mhz = rodin_cpufreq_pick(d, cur_pct[d], &idx);
++			if (mhz != cur_mhz[d]) {
++				cur_mhz[d] = rodin_cpufreq_set_dom(d, cur_pct[d]);
++				changed = true;
++			}
++			if (cur_pct[d] > max_pct) {
++				max_pct = cur_pct[d];
++			}
++		}
++		rodin_cpu_pct_now = max_pct;
++		if (changed && (dvfs_logs < 12 || (one_sec && dvfs_logs % 60 == 0))) {
++			printf("RODIN CPUFREQ: dvfs %u/%u/%u MHz (busy %u/%u/%u %%, cap %u %%)\n",
++			    cur_mhz[0], cur_mhz[1], cur_mhz[2], max_busy[0], max_busy[1], max_busy[2], cap);
++		}
++		if (changed) {
++			dvfs_logs++;
+ 		}
+ 	}
+ }
+@@ -5228,7 +5421,7 @@ rodin_dram_thread(void *arg, wait_result_t result)
+ 		return;
+ 	}
+ 	printf("RODIN DRAM: asking the firmware for its tables in 2.5 s\n");
+-	rodin_wait_ms(2500);
++	rodin_debug_pause();
+ 	for (uint32_t i = 0; i < 10; i++) {
+ 		uint64_t v = 0, f = 0;
+ 		const uint64_t ev = i < 6 ? rodin_smc_vcorefs(VCOREFS_GET_VCORE_UV, i, &v) : 0;
+@@ -5242,7 +5435,7 @@ rodin_dram_thread(void *arg, wait_result_t result)
+ 	const uint32_t vlevel = rodin_vcore_level(uv), old = rd32(dv, 0x18);
+ 	const uint32_t want = (old & ~0xf070u) | level << 12 | vlevel << 4;
+ 	printf("RODIN DRAM: request %08x -> %08x (DRAM level %u, Vcore level %u for %u uV) in 2.5 s\n", old, want, level, vlevel, uv);
+-	rodin_wait_ms(2500);
++	rodin_debug_pause();
+ 	wr32(dv, 0x18, want);
+ 	if (rd32(dv, 0x18) != want) {
+ 		printf("RODIN DRAM: the request did not stay (%08x): not started\n", rd32(dv, 0x18));
+@@ -5255,7 +5448,7 @@ rodin_dram_thread(void *arg, wait_result_t result)
+ 	rodin_dram_ceiling(DRAM_GEAR_MAX);      /* before it runs, and again after: the start may clear it */
+ 	if (!(rd32(dv, 0x0) & 1)) {
+ 		printf("RODIN DRAM: ceiling %08x; starting DVFSRC in 2.5 s\n", rd32(dv, 0x6a8));
+-		rodin_wait_ms(2500);
++		rodin_debug_pause();
+ 		uint64_t type = 0;
+ 		const uint64_t e = rodin_smc_vcorefs(VCOREFS_INIT, 0, &type);
+ 		rodin_dram_ceiling(DRAM_GEAR_MAX);
+diff --git a/bsd/dev/rodin_wifi_station.c b/bsd/dev/rodin_wifi_station.c
+index 2d294ce..4a8f566 100644
+--- a/bsd/dev/rodin_wifi_station.c
++++ b/bsd/dev/rodin_wifi_station.c
+@@ -1063,28 +1063,31 @@ rws_leave(unsigned involuntary)
+ 	    involuntary ? "the network or the firmware" : "asked", pr.rx_data, pr.tx_data, pr.rx_drop, pr.tx_fail);
+ }
+ 
+-static void
++static unsigned
+ rws_send_queue(void)
+ {
++	unsigned sent = 0;
+ 	for (unsigned budget = 0; budget < RWS_TXQ; budget++) {
+ 		uint8_t f[NWIL_ETHERNET_MAX];
+ 		size_t n;
+ 		lck_mtx_lock(&rws_mtx);
+ 		if (!rws.txc) {
+ 			lck_mtx_unlock(&rws_mtx);
+-			return;
++			return sent;
+ 		}
+ 		n = rws.txn[rws.txh];
+ 		memcpy(f, rws.txq[rws.txh], n);
+ 		rws.txh = (rws.txh + 1) % RWS_TXQ;
+ 		rws.txc--;
+ 		lck_mtx_unlock(&rws_mtx);
++		sent++;
+ 		if (rws_send_ethernet(f, n, 0, pr.security != SW_SECURITY_OPEN, NULL)) {
+ 			pr.tx_fail++;
+ 		} else {
+ 			pr.tx_data++;
+ 		}
+ 	}
++	return sent;
+ }
+ 
+ static void
+@@ -1109,8 +1112,9 @@ rws_worker(void *arg, wait_result_t wr)
+ 		}
+ 		rws_nap(1000);
+ 	}
+-	uint64_t stats = now_us() + 10000000;
++	uint64_t stats = now_us() + 10000000, last_active = now_us();
+ 	for (;;) {
++		unsigned sent = 0;
+ 		rws_scans();
+ 		lck_mtx_lock(&rws_mtx);
+ 		bool start = rws.join_queued && !rws.join_active;
+@@ -1186,26 +1190,31 @@ rws_worker(void *arg, wait_result_t wr)
+ 				lck_mtx_unlock(&rws_mtx);
+ 			} else {
+ 				(void)rws_eapol_step(cur_gen);
+-				rws_send_queue();
++				sent = rws_send_queue();
+ 				if (retire_now) {
+ 					rws_notice(NJS_RETIRED);
+ 				}
+ 			}
+ 		}
+ 		unsigned got = rws_pump();
++		uint64_t now = now_us();
++		if (got || sent || start) {
++			last_active = now;
++		}
+ 		lck_mtx_lock(&rws_mtx);
+ 		bool joined_now = rws.joined != 0;
+ 		unsigned pending_tx = rws.txc;
+ 		lck_mtx_unlock(&rws_mtx);
+-		if (now_us() > stats) {
+-			stats = now_us() + 30000000;
++		if (now > stats) {
++			stats = now + 30000000;
+ 			if (joined_now) {
+ 				printf("RODIN WIFI STA: link: %u frames in, %u out, %u dropped, %u not sent\n", pr.rx_data,
+ 				    pr.tx_data, pr.rx_drop, pr.tx_fail);
+ 			}
+ 		}
+ 		if (!got && !pending_tx) {
+-			rws_nap(joined_now ? 2 : 20);
++			uint32_t nap_ms = !joined_now ? 20u : (now - last_active < 100000ull ? 2u : 15u);
++			rws_nap(nap_ms);
+ 		}
+ 	}
+ }
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index b40eccd..f2527ed 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -65,7 +65,7 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	static int chan;
+ 	if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names))) {
+-		strlcpy(sweet_sample_names, "SpringBoard,backboardd", sizeof(sweet_sample_names));
++		strlcpy(sweet_sample_names, "-", sizeof(sweet_sample_names));
+ 	}
+ 	if (sweet_sample_names[0] == '-') {
+ 		return;
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 95ef332..ad5c8eb 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -53,6 +53,7 @@ vm_offset_t rodin_mali_shared(uint32_t *len, uint64_t *pa);
+ vm_offset_t rodin_mali_zone(uint32_t slot, uint32_t *mcu_va, uint64_t *pa);
+ void rodin_mali_cpu_to_gpu(uint64_t pa, uint32_t len);
+ void rodin_mali_gpu_to_cpu(uint64_t pa, uint32_t len);
++void rodin_gpu_wake(void);
+ kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
+ void thread_deallocate(thread_t thread);
+ extern vm_map_address_t phystokv(uint64_t pa);
+@@ -1827,9 +1828,10 @@ RodinMaliUserClient::groupCreate(group_create *r)
+ 	int hw_slot = g->hw_slot;
+ 	uint32_t hw_as = vm->hw_as;
+ 	uint32_t csg_ack = (bound && g->csg_out) ? g->csg_out[0] : 0;
++	uint32_t log_prio = unique_prio && hw_slot >= 0 ? (g->display ? 15u : (14u - (uint32_t)hw_slot)) : g->csg_prio;
+ 	IOLockUnlock(dev_lock);
+-	IOLog("RODIN MALI GPU: group %u of %s (hw %d, VM %u, AS %u, %u queues) %s, CSG_ACK 0x%08x\n",
+-	    slot + 1, process, hw_slot, r->vm_id, hw_as, g->nq, bound ? "started" : "deferred", csg_ack);
++	IOLog("RODIN MALI GPU: group %u of %s (hw %d, VM %u, AS %u, %u queues, CSG priority %u) %s, CSG_ACK 0x%08x\n",
++	    slot + 1, process, hw_slot, r->vm_id, hw_as, g->nq, log_prio, bound ? "started" : "deferred", csg_ack);
+ 	r->group_handle = slot + 1;
+ 	return kIOReturnSuccess;
+ }
+@@ -1926,6 +1928,9 @@ dispatch_group(void)
+ static void
+ schedule_group(RMGroup *g)
+ {
++	if (running_group < 0) {
++		rodin_gpu_wake();
++	}
+ 	if (!serial_groups) {
+ 		if (group_bind_hw(g)) {
+ 			publish_group(g);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d008c73..d146857 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -58,6 +58,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <sys/proc.h>
+ 
+ extern "C" bool sweet_gpu_present_span(const void *, void *, size_t);
++extern "C" volatile bool rodin_display_off;
+ extern "C" void sweet_a618_note_display(uint32_t surface);
+ extern "C" bool sweet_a618_direct_take(uint32_t surface);
+ 
+@@ -509,6 +510,7 @@ public:
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
++	void wakeVsync(void) { if (fVsync) { fVsync->setTimeoutUS(1000); } }
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -759,7 +761,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 				}
+ 			}
+ 		}
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		sender->setTimeoutUS(step > 6 ? 250000 : SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
+ 	const bool due = (count % fb->fFlushTicks) == 0;
+@@ -1412,12 +1414,19 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 				break;
+ 			}
+ 			IOLockLock(fFB->fLock);
+-			if (off != fFB->fPowerOff) {
++			bool changed = (off != fFB->fPowerOff);
++			if (changed) {
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ 			}
+ 			IOLockUnlock(fFB->fLock);
++			if (changed) {
++				__atomic_store_n(&rodin_display_off, off, __ATOMIC_RELEASE);
++				if (!off) {
++					fFB->wakeVsync();
++				}
++			}
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+ 		}
+ 		break;

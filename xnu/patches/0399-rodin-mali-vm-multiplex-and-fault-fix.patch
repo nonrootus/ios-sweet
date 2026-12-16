@@ -1,0 +1,1600 @@
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 1f7ace5..95ef332 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -59,6 +59,8 @@ extern vm_map_address_t phystokv(uint64_t pa);
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ }
+ 
++static uint64_t ram_base, ram_end;
++
+ /*
+  * CPU cache maintenance by physical address (0343): DC CVAC / DC CIVAC to the point of coherency on each 64-byte
+  * line, by the physical aperture's address, 4 KiB at a time. 0343 said that XNU's flush_dcache64/clean_dcache64
+@@ -68,7 +70,10 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ static void
+ dc_range(uint64_t pa, uint64_t len, bool invalidate)
+ {
+-	if (!len) {
++	if (!pa || !len || pa + len < pa) {
++		return;
++	}
++	if (ram_end && (pa < ram_base || pa + len > ram_end)) {
+ 		return;
+ 	}
+ 	const uint64_t end = pa + len;
+@@ -170,7 +175,10 @@ static_assert(sizeof(vm_bind_op) == 0x30 && sizeof(tiler_heap_create) == 0x28 &&
+ /* ---- the hardware ---- */
+ enum : uint32_t {
+ 	kGpuIrqRaw = 0x020, kGpuIrqClear = 0x024, kGpuCommand = 0x030, kAs0 = 0x2400, kAsStride = 0x40,
+-	kDoorbells = 0x80000, kUserPage = 0x10000, kMaxVms = 7, kMaxGroups = 8, kMaxQueues = 8,
++	kMmuIrqRaw = 0x2000, kMmuIrqClear = 0x2004,
++	kDoorbells = 0x80000, kUserPage = 0x10000,
++	kHwAs = 7, kHwCsg = 8,
++	kMaxVms = 64, kMaxGroups = 32, kMaxQueues = 8,
+ 	kMaxHandles = 4096, kMaxSyncobjs = 1024, kMaxJobs = 64, kMaxSignals = 8,
+ 	kRegs = 128, kUnpreserved = 4,
+ };
+@@ -179,7 +187,8 @@ static constexpr uint64_t kTranscfg = 6ULL | 2ULL << 24 | 2ULL << 28 | 1ULL << 3
+ static constexpr uint64_t kPteAddr = 0x0000fffffffff000ULL;
+ static constexpr uint64_t kVaTop = 1ULL << 48;
+ static constexpr uint64_t kKernelVaSize = 4ULL << 30;   /* rings, sequence numbers, heaps: above the user range */
+-static constexpr uint32_t kTablePool = 4u << 20;        /* 1024 page-table pages */
++static constexpr uint32_t kTablePoolMax = 16u << 20;    /* up to 4096 page-table pages (16 MiB) */
++static constexpr uint32_t kMaliRegsSize = 0x110000u;
+ 
+ class RodinMaliUserClient;
+ 
+@@ -192,11 +201,13 @@ struct RMBo {
+ };
+ 
+ struct RMVm {
+-	bool used;
++	bool used, display;
+ 	RodinMaliUserClient *owner;
+-	uint32_t as;                    /* 1..7 */
++	uint32_t id;                    /* 1..kMaxVms */
++	uint32_t hw_as;                 /* 0 = evicted, 1..kHwAs = resident hardware AS */
+ 	uint64_t l0_pa;
+ 	uint64_t user_range, kva_next;
++	uint64_t lru;
+ 	uint32_t groups;
+ };
+ 
+@@ -206,6 +217,8 @@ struct RMJob {
+ 	uint64_t ring_end;              /* end of this job in the command ring */
+ 	uint64_t stream;                /* the program's stream (the stall report shows it) */
+ 	uint32_t stream_size;
++	uint32_t flush_id;
++	uint64_t probe_va, times_va;
+ 	uint32_t nsig;
+ 	struct { uint32_t handle; uint64_t value; } sig[kMaxSignals];
+ 	uint64_t given;                 /* 0362: the GPU's timestamp when it was submitted (rodingpustats=1) */
+@@ -234,10 +247,16 @@ struct RMQueue {
+ 
+ struct RMGroup {
+ 	bool used, display;
+-	bool stop_requested, stopped;   /* failed application group, awaiting firmware or drained */
++	bool stop_requested, stopped, stop_unmapped; /* failed application group, awaiting firmware or drained */
+ 	uint64_t generation;
++	uint64_t stop_at;               /* mach_absolute_time() when stop was requested */
++	uint64_t lru;
+ 	RodinMaliUserClient *owner;
+ 	uint32_t slot, vm_id, nq, state, fatal;
++	int hw_slot;                    /* -1 = evicted, 0..kHwCsg-1 = resident hardware CSG slot */
++	uint64_t cm, fm, tm;
++	uint8_t max_c, max_f, max_t;
++	uint32_t csg_prio;
+ 	int pid;                        /* 0363: the process that made it */
+ 	RMQueue q[kMaxQueues];
+ 	RMBo syncs;                     /* a 64-bit sequence number per queue (16 bytes each) */
+@@ -250,6 +269,7 @@ struct RMHeap {
+ 	bool used;
+ 	uint32_t vm_id;
+ 	RMBo ctx, chunks;
++	uint64_t ctx_va, chunks_va;
+ };
+ 
+ struct RMSync {
+@@ -273,15 +293,42 @@ static IOLock *dev_lock;
+ static IOBufferMemoryDescriptor *table_pool;
+ static uint64_t table_pa;
+ static uint8_t *table_va;
+-static uint32_t table_used[kTablePool / 4096 / 32];
+-static RMVm vms[kMaxVms + 1];       /* index = AS */
+-static RMGroup groups[kMaxGroups];  /* index = CSG slot */
++static uint32_t table_pages;
++static uint32_t table_used[kTablePoolMax / 4096 / 32];
++static RMVm vms[kMaxVms + 1];       /* index = VM id (1..kMaxVms) */
++static uint32_t hw_as_vm[kHwAs + 1]; /* hardware AS (1..kHwAs) -> VM id (0 = free) */
++static uint64_t mmu_lru_seq;
++static uint32_t mmu_seen;
++static RMGroup groups[kMaxGroups];  /* index = software group slot (0..kMaxGroups-1) */
++static int hw_csg_group[kHwCsg];    /* hardware CSG slot (0..kHwCsg-1) -> software slot (-1 = free) */
++static uint64_t csg_lru_seq;
++static vm_offset_t mali_regs;
+ static vm_offset_t sh_va;
+ static uint64_t sh_pa;
+ static uint32_t sh_len;
+ 
+-static inline uint32_t rd(uint32_t off) { return rodin_mali_rd32(off); }
+-static inline void wr(uint32_t off, uint32_t v) { rodin_mali_wr32(off, v); }
++static inline uint32_t
++rd(uint32_t off)
++{
++	if (mali_regs && off + 4u <= kMaliRegsSize) {
++		uint32_t v = *(const volatile uint32_t *)(mali_regs + off);
++		__asm__ volatile ("dmb oshld" ::: "memory");
++		return v;
++	}
++	return rodin_mali_rd32(off);
++}
++
++static inline void
++wr(uint32_t off, uint32_t v)
++{
++	if (mali_regs && off + 4u <= kMaliRegsSize) {
++		__asm__ volatile ("dmb oshst" ::: "memory");
++		*(volatile uint32_t *)(mali_regs + off) = v;
++		__asm__ volatile ("dsb osh" ::: "memory");
++		return;
++	}
++	rodin_mali_wr32(off, v);
++}
+ static inline void wr64(uint32_t off, uint64_t v) { wr(off, (uint32_t)v); wr(off + 4, (uint32_t)(v >> 32)); }
+ 
+ static bool
+@@ -341,7 +388,8 @@ dbg_op(const sync_op *ops, uint32_t n, uint32_t k)
+ static uint64_t
+ table_alloc(void)
+ {
+-	for (uint32_t w = 0; w < sizeof(table_used) / 4; w++) {
++	const uint32_t words = table_pages / 32u;
++	for (uint32_t w = 0; w < words; w++) {
+ 		if (table_used[w] == ~0u) {
+ 			continue;
+ 		}
+@@ -498,6 +546,9 @@ gpu_flush_caches(void)
+ static void
+ mmu_flush(uint32_t as, uint64_t va, uint64_t size)
+ {
++	if (!as || as > kHwAs) {
++		return;
++	}
+ 	uint32_t base = kAs0 + as * kAsStride;
+ 	uint32_t lg = 15;
+ 	while (lg < 48 && ((va >> lg) != ((va + size - 1) >> lg))) {
+@@ -513,6 +564,45 @@ mmu_flush(uint32_t as, uint64_t va, uint64_t size)
+ 	(void)poll(base + 0x28, 1, 0, 10000);
+ }
+ 
++static inline void
++mmu_flush_vm(const RMVm *vm, uint64_t va, uint64_t size)
++{
++	if (vm && vm->hw_as && size) {
++		mmu_flush(vm->hw_as, va, size);
++	}
++}
++
++static bool
++as_program(uint32_t as, uint64_t l0_pa)
++{
++	uint32_t base = kAs0 + as * kAsStride;
++	(void)poll(base + 0x28, 1, 0, 10000);
++	wr64(base + 0x30, kTranscfg);
++	wr64(base + 0x00, l0_pa);
++	wr64(base + 0x08, kMemattr);
++	wr(base + 0x18, 1);                             /* UPDATE */
++	bool ok = poll(base + 0x28, 1, 0, 10000);
++	gpu_flush_caches();
++	return ok;
++}
++
++static void
++as_unmap(uint32_t as)
++{
++	if (!as || as > kHwAs) {
++		return;
++	}
++	uint32_t base = kAs0 + as * kAsStride;
++	(void)poll(base + 0x28, 1, 0, 10000);
++	wr64(base + 0x30, 1);                           /* unmapped */
++	wr(base + 0x18, 1);                             /* UPDATE */
++	(void)poll(base + 0x28, 1, 0, 10000);
++	wr(kMmuIrqClear, 0x10001u << as);
++	mmu_seen &= ~(0x10001u << as);
++}
++
++static void vm_unmap(RMVm *vm, uint64_t va, uint64_t size);
++
+ /*
+  * The MEMATTR index of cached GPU mappings (0338). kbase on an ACE-Lite system maps memory that is to be
+  * coherent with the CPU at index 0 (or 3: both 0x88, write-back, outer implementation-defined) with the PTE's
+@@ -563,6 +653,12 @@ vm_map(RMVm *vm, uint64_t va, RMBo *bo, uint64_t off, uint64_t size, uint32_t fl
+ 		if (pa && !((pa | (va + p)) & (kBlock - 1)) && len >= kBlock && size - p >= kBlock && nold < 16) {
+ 			uint64_t *d = pde(vm, va + p, true);
+ 			if (!d) {
++				if (p) {
++					vm_unmap(vm, va, p);
++				}
++				while (nold) {
++					table_free(old[--nold]);
++				}
+ 				return ENOMEM;
+ 			}
+ 			if ((*d & 3) == 3) {
+@@ -575,6 +671,12 @@ vm_map(RMVm *vm, uint64_t va, RMBo *bo, uint64_t off, uint64_t size, uint32_t fl
+ 		}
+ 		uint64_t *e = pte(vm, va + p, true);
+ 		if (!pa || !e) {
++			if (p) {
++				vm_unmap(vm, va, p);
++			}
++			while (nold) {
++				table_free(old[--nold]);
++			}
+ 			return ENOMEM;
+ 		}
+ 		*e = (pa & kPteAddr) | attrs;
+@@ -582,7 +684,7 @@ vm_map(RMVm *vm, uint64_t va, RMBo *bo, uint64_t off, uint64_t size, uint32_t fl
+ 			rodin_mali_cpu_to_gpu(table_pa + ((uint8_t *)e - table_va), 8);
+ 		}
+ 	}
+-	mmu_flush(vm->as, va, size);
++	mmu_flush_vm(vm, va, size);
+ 	while (nold) {
+ 		table_free(old[--nold]);
+ 	}
+@@ -592,6 +694,9 @@ vm_map(RMVm *vm, uint64_t va, RMBo *bo, uint64_t off, uint64_t size, uint32_t fl
+ static void
+ vm_unmap(RMVm *vm, uint64_t va, uint64_t size)
+ {
++	if (!vm || !vm->used || !size) {
++		return;
++	}
+ 	for (uint64_t p = 0; p < size; p += 4096) {
+ 		uint64_t *d = pde(vm, va + p, false);
+ 		if (!d || !*d) {                /* nothing in these 2 MiB */
+@@ -615,7 +720,7 @@ vm_unmap(RMVm *vm, uint64_t va, uint64_t size)
+ 			rodin_mali_cpu_to_gpu(table_pa + ((uint8_t *)e - table_va), 8);
+ 		}
+ 	}
+-	mmu_flush(vm->as, va, size);
++	mmu_flush_vm(vm, va, size);
+ }
+ 
+ /*
+@@ -705,16 +810,17 @@ bo_pa(RMBo *bo, uint64_t off)
+  * GPU read what memory had there. xnu65's queue stopped at job 187: 186 jobs of 88 bytes end at 0x3ff0.
+  */
+ static void
+-bo_clean(RMBo *bo, uint64_t size)
++bo_clean_range(RMBo *bo, uint64_t start, uint64_t size)
+ {
+-	for (uint64_t off = 0; off < size;) {
++	const uint64_t end = start + size;
++	for (uint64_t off = start; off < end;) {
+ 		IOByteCount len = 0;
+ 		addr64_t pa = bo->mem->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
+ 		if (!pa || !len) {
+ 			break;
+ 		}
+-		if (len > size - off) {
+-			len = size - off;
++		if (len > end - off) {
++			len = end - off;
+ 		}
+ 		rodin_mali_cpu_to_gpu(pa, len);
+ 		off += len;
+@@ -926,9 +1032,14 @@ RodinMaliUserClient::clientClose()
+ 	}
+ 	for (uint32_t i = 0; i < 16; i++) {
+ 		if (heaps[i].used) {
+-			bo_release(&heaps[i].ctx);
+-			bo_release(&heaps[i].chunks);
+-			heaps[i].used = false;
++			RMHeap *hp = &heaps[i];
++			if (hp->vm_id && hp->vm_id <= kMaxVms && vms[hp->vm_id].used && vms[hp->vm_id].owner == this) {
++				vm_unmap(&vms[hp->vm_id], hp->ctx_va, hp->ctx.size);
++				vm_unmap(&vms[hp->vm_id], hp->chunks_va, hp->chunks.size);
++			}
++			bo_release(&hp->ctx);
++			bo_release(&hp->chunks);
++			hp->used = false;
+ 		}
+ 	}
+ 	for (uint32_t a = 1; a <= kMaxVms; a++) {
+@@ -1066,9 +1177,18 @@ RodinMaliUserClient::devQuery(dev_query *q)
+ 	return kIOReturnSuccess;
+ }
+ 
++static bool vm_bind_as(RMVm *vm);
++static bool group_bind_hw(RMGroup *g);
++static void group_unbind_hw(RMGroup *g, bool terminate, bool keep_pending);
++static uint32_t ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t flush_id,
++    uint64_t probe_va, uint64_t times_va);
++
+ IOReturn
+ RodinMaliUserClient::vmCreate(vm_create *r)
+ {
++	char who[32] = {};
++	proc_selfname(who, (int)sizeof(who));
++	bool is_display = !strncmp(who, "backboardd", sizeof(who));
+ 	IOLockLock(dev_lock);
+ 	uint32_t a = 1;
+ 	while (a <= kMaxVms && vms[a].used) {
+@@ -1082,8 +1202,10 @@ RodinMaliUserClient::vmCreate(vm_create *r)
+ 	RMVm *vm = &vms[a];
+ 	bzero(vm, sizeof(*vm));
+ 	vm->used = true;
++	vm->display = is_display;
+ 	vm->owner = this;
+-	vm->as = a;
++	vm->id = a;
++	vm->hw_as = 0;
+ 	vm->l0_pa = l0;
+ 	uint64_t range = r->user_va_range;
+ 	if (!range || range > kVaTop - kKernelVaSize) {
+@@ -1091,16 +1213,12 @@ RodinMaliUserClient::vmCreate(vm_create *r)
+ 	}
+ 	vm->user_range = range;
+ 	vm->kva_next = (range + 0x1fffff) & ~0x1fffffULL;
+-	uint32_t base = kAs0 + a * kAsStride;
+-	(void)poll(base + 0x28, 1, 0, 10000);
+-	wr64(base + 0x30, kTranscfg);
+-	wr64(base + 0x00, l0);
+-	wr64(base + 0x08, kMemattr);
+-	wr(base + 0x18, 1);                             /* UPDATE */
+-	bool ok = poll(base + 0x28, 1, 0, 10000);
++	bool bound = vm_bind_as(vm);
++	uint32_t hw_as = vm->hw_as;
+ 	IOLockUnlock(dev_lock);
+ 	r->id = a;
+-	IOLog("RODIN MALI GPU: VM %u (AS %u) user range 0x%llx, update %s\n", a, a, range, ok ? "done" : "STUCK");
++	IOLog("RODIN MALI GPU: VM %u (%s, AS %u) user range 0x%llx, %s\n", a, who, hw_as, range,
++	    bound ? "resident" : "deferred");
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -1113,11 +1231,11 @@ RodinMaliUserClient::vmDestroy(uint32_t id)
+ 		return kIOReturnBadArgument;
+ 	}
+ 	RMVm *vm = &vms[id];
+-	uint32_t base = kAs0 + id * kAsStride;
+-	(void)poll(base + 0x28, 1, 0, 10000);
+-	wr64(base + 0x30, 1);                           /* unmapped */
+-	wr(base + 0x18, 1);
+-	(void)poll(base + 0x28, 1, 0, 10000);
++	if (vm->hw_as) {
++		as_unmap(vm->hw_as);
++		hw_as_vm[vm->hw_as] = 0;
++		vm->hw_as = 0;
++	}
+ 	table_tree_free(vm->l0_pa, 0);
+ 	vm->used = false;
+ 	IOLockUnlock(dev_lock);
+@@ -1313,15 +1431,290 @@ RodinMaliUserClient::gemClose(uint32_t handle)
+ }
+ 
+ /* ---- groups ---- */
++static int serial_groups = 1;
++static int running_group = -1;
++static uint32_t ready_groups, next_app, next_display, switches;
++static bool prefer_display = true;
++static bool completion_asleep;
++
+ static void
+-glb_db_ring(uint32_t slot)
++glb_db_ring(uint32_t hw_slot)
+ {
+ 	sh_from_gpu();
+-	glb_in[0x08 / 4] = (glb_in[0x08 / 4] & ~(1u << slot)) | ((glb_out[0x08 / 4] ^ (1u << slot)) & (1u << slot));
++	glb_in[0x08 / 4] = (glb_in[0x08 / 4] & ~(1u << hw_slot)) | ((glb_out[0x08 / 4] ^ (1u << hw_slot)) & (1u << hw_slot));
+ 	sh_to_gpu();
+ 	wr(kDoorbells, 1);
+ }
+ 
++static bool
++group_is_active_hw(const RMGroup *g)
++{
++	if (!g || !g->used) {
++		return false;
++	}
++	if (running_group == (int)g->slot || (g->stop_requested && !g->stopped)) {
++		return true;
++	}
++	for (uint32_t i = 0; i < g->nq; i++) {
++		if (g->q[i].completed < g->q[i].published) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++group_unbind_hw(RMGroup *g, bool terminate, bool keep_pending)
++{
++	if (!g || g->hw_slot < 0 || g->hw_slot >= (int)kHwCsg) {
++		return;
++	}
++	uint32_t hw = (uint32_t)g->hw_slot;
++	if (terminate && g->csg_in && g->csg_out) {
++		g->csg_in[0] &= ~7u;                            /* TERMINATE */
++		glb_db_ring(hw);
++		for (uint32_t us = 0; us < 100000; us += 50) {
++			sh_from_gpu();
++			if ((g->csg_out[0] & 7u) == 0) {
++				break;
++			}
++			IODelay(50);
++		}
++	}
++	if (keep_pending && g->used && !g->stop_requested) {
++		/* Re-pack any unpublished jobs from offset 0 so CS_EXTRACT=0 matches on re-bind. */
++		for (uint32_t i = 0; i < g->nq; i++) {
++			RMQueue *q = &g->q[i];
++			q->insert = 0;
++			for (uint32_t k = 0; k < q->job_count; k++) {
++				RMJob *j = &q->jobs[(q->job_head + k) % kMaxJobs];
++				q->insert += ring_job(q, g->syncs_va + 16 * i, j->stream, j->stream_size, j->flush_id,
++				    j->probe_va, j->times_va);
++				j->ring_end = q->insert;
++			}
++		}
++	}
++	hw_csg_group[hw] = -1;
++	g->hw_slot = -1;
++	g->csg_in = NULL;
++	g->csg_out = NULL;
++	for (uint32_t i = 0; i < g->nq; i++) {
++		g->q[i].cs_in = NULL;
++		g->q[i].cs_out = NULL;
++		g->q[i].uin = NULL;
++		g->q[i].uout = NULL;
++		g->q[i].uin_pa = 0;
++	}
++}
++
++static bool
++vm_bind_as(RMVm *vm)
++{
++	if (!vm || !vm->used) {
++		return false;
++	}
++	if (vm->hw_as) {
++		vm->lru = ++mmu_lru_seq;
++		return true;
++	}
++	uint32_t target = 0;
++	for (uint32_t as = 1; as <= kHwAs; as++) {
++		if (!hw_as_vm[as]) {
++			target = as;
++			break;
++		}
++	}
++	if (!target) {
++		uint64_t best_lru = ~0ULL;
++		for (uint32_t as = 1; as <= kHwAs; as++) {
++			uint32_t vid = hw_as_vm[as];
++			RMVm *v = (vid && vid <= kMaxVms) ? &vms[vid] : NULL;
++			if (!v || !v->used) {
++				target = as;
++				break;
++			}
++			if (v->display) {
++				continue;
++			}
++			bool busy = false;
++			for (uint32_t s = 0; s < kMaxGroups; s++) {
++				if (groups[s].used && groups[s].vm_id == v->id && group_is_active_hw(&groups[s])) {
++					busy = true;
++					break;
++				}
++			}
++			if (!busy && v->lru < best_lru) {
++				best_lru = v->lru;
++				target = as;
++			}
++		}
++		if (!target) {
++			return false;
++		}
++		uint32_t vid = hw_as_vm[target];
++		if (vid && vid <= kMaxVms && vms[vid].used) {
++			for (uint32_t hw = 0; hw < kHwCsg; hw++) {
++				int gs = hw_csg_group[hw];
++				if (gs >= 0 && groups[gs].used && groups[gs].vm_id == vid) {
++					group_unbind_hw(&groups[gs], true, true);
++				}
++			}
++			as_unmap(target);
++			vms[vid].hw_as = 0;
++		}
++		hw_as_vm[target] = 0;
++	}
++	hw_as_vm[target] = vm->id;
++	vm->hw_as = target;
++	vm->lru = ++mmu_lru_seq;
++	(void)as_program(target, vm->l0_pa);
++	return true;
++}
++
++static bool
++group_bind_hw(RMGroup *g)
++{
++	if (!g || !g->used || g->stop_requested) {
++		return false;
++	}
++	RMVm *vm = &vms[g->vm_id];
++	if (!vm_bind_as(vm)) {
++		return false;
++	}
++	if (g->hw_slot >= 0) {
++		g->lru = ++csg_lru_seq;
++		return true;
++	}
++	int target = -1;
++	if (g->display) {
++		if (hw_csg_group[0] < 0) {
++			target = 0;
++		} else {
++			RMGroup *g0 = &groups[hw_csg_group[0]];
++			if (!g0->display && !group_is_active_hw(g0)) {
++				group_unbind_hw(g0, true, true);
++				target = 0;
++			}
++		}
++		for (uint32_t hw = 0; target < 0 && hw < kHwCsg; hw++) {
++			if (hw_csg_group[hw] < 0) {
++				target = (int)hw;
++			}
++		}
++	} else {
++		for (uint32_t hw = 1; hw < kHwCsg; hw++) {
++			if (hw_csg_group[hw] < 0) {
++				target = (int)hw;
++				break;
++			}
++		}
++		if (target < 0 && hw_csg_group[0] < 0) {
++			target = 0;
++		}
++	}
++	if (target < 0) {
++		uint64_t best_lru = ~0ULL;
++		for (uint32_t hw = 0; hw < kHwCsg; hw++) {
++			int gs = hw_csg_group[hw];
++			if (gs < 0 || !groups[gs].used) {
++				target = (int)hw;
++				break;
++			}
++			RMGroup *vg = &groups[gs];
++			if (vg->display || group_is_active_hw(vg)) {
++				continue;
++			}
++			if (vg->lru < best_lru) {
++				best_lru = vg->lru;
++				target = (int)hw;
++			}
++		}
++		if (target < 0) {
++			return false;
++		}
++		if (hw_csg_group[target] >= 0) {
++			group_unbind_hw(&groups[hw_csg_group[target]], true, true);
++		}
++	}
++	uint32_t hw = (uint32_t)target;
++	uint32_t zmcu = 0;
++	uint64_t zpa = 0;
++	vm_offset_t zva = rodin_mali_zone(hw, &zmcu, &zpa);
++	if (!zva) {
++		return false;
++	}
++	bzero((void *)zva, 0x20000);
++	rodin_mali_cpu_to_gpu(zpa, 0x20000);
++	const volatile uint32_t *gl = (const volatile uint32_t *)sh_va;
++	const volatile uint32_t *gc = (const volatile uint32_t *)(sh_va + 0x1000 + hw * gl[5]);
++	g->csg_in = shp(gc[1]);
++	g->csg_out = shp(gc[2]);
++	sh_from_gpu();
++	for (uint32_t i = 0; i < g->nq; i++) {
++		RMQueue *q = &g->q[i];
++		const volatile uint32_t *sc = gc + (0x40 + i * gc[6]) / 4;
++		q->cs_in = shp(sc[1]);
++		q->cs_out = shp(sc[2]);
++		q->uin = (volatile uint32_t *)(zva + 0x10000 + i * 0x2000);
++		q->uout = (const volatile uint32_t *)(zva + 0x11000 + i * 0x2000);
++		q->uin_pa = zpa + 0x10000 + i * 0x2000;
++		q->cs_in[0x10 / 4] = (uint32_t)q->ring_va;
++		q->cs_in[0x14 / 4] = (uint32_t)(q->ring_va >> 32);
++		q->cs_in[0x18 / 4] = q->ring_size;
++		q->cs_in[0x30 / 4] = zmcu + 0x10000 + i * 0x2000;
++		q->cs_in[0x34 / 4] = 0;
++		q->cs_in[0x38 / 4] = zmcu + 0x11000 + i * 0x2000;
++		q->cs_in[0x3c / 4] = 0;
++		q->cs_in[0x04 / 4] = (hw + 1) << 8 | (q->prio & 0xf);
++		q->cs_in[0x0c / 4] = ~0u;
++		q->cs_in[0] = (q->cs_in[0] & ~0x1507u) | 0x1500u | 1u;
++		g->csg_in[0x08 / 4] = (g->csg_in[0x08 / 4] & ~(1u << i)) | ((g->csg_out[0x08 / 4] ^ (1u << i)) & (1u << i));
++	}
++	g->csg_in[0x20 / 4] = (uint32_t)g->cm;
++	g->csg_in[0x24 / 4] = (uint32_t)(g->cm >> 32);
++	g->csg_in[0x28 / 4] = (uint32_t)g->fm;
++	g->csg_in[0x2c / 4] = (uint32_t)(g->fm >> 32);
++	g->csg_in[0x30 / 4] = (uint32_t)g->tm;
++	uint32_t prio = unique_prio ? (g->display ? 15u : (14u - hw)) : g->csg_prio;
++	g->csg_in[0x34 / 4] = g->max_c | (uint32_t)g->max_f << 8 | ((uint32_t)g->max_t & 0xfu) << 16 | prio << 28;
++	g->csg_in[0x38 / 4] = 0;
++	g->csg_in[0x40 / 4] = zmcu;                     /* normal suspend buffer */
++	g->csg_in[0x44 / 4] = 0;
++	g->csg_in[0x48 / 4] = zmcu + 0x8000;            /* protected */
++	g->csg_in[0x4c / 4] = 0;
++	g->csg_in[0x50 / 4] = vm->hw_as;
++	g->csg_in[0x04 / 4] = ~0u;
++	g->csg_in[0] = (g->csg_in[0] & ~0x17u) | ((g->csg_out[0] ^ 0x10u) & 0x10u) | 1u;
++	glb_db_ring(hw);
++	bool started = false;
++	for (uint32_t us = 0; us < 200000; us += 50) {
++		sh_from_gpu();
++		if ((g->csg_out[0] & 7u) == 1u) {
++			started = true;
++			break;
++		}
++		IODelay(50);
++	}
++	if (!started) {
++		IOLog("RODIN MALI GPU: group %u bind hw %u (VM %u AS %u) NOT STARTED, CSG_ACK 0x%08x\n",
++		    g->slot + 1, hw, g->vm_id, vm->hw_as, g->csg_out[0]);
++		g->csg_in = NULL;
++		g->csg_out = NULL;
++		for (uint32_t i = 0; i < g->nq; i++) {
++			g->q[i].cs_in = NULL;
++			g->q[i].cs_out = NULL;
++			g->q[i].uin = NULL;
++			g->q[i].uout = NULL;
++			g->q[i].uin_pa = 0;
++		}
++		return false;
++	}
++	hw_csg_group[hw] = (int)g->slot;
++	g->hw_slot = (int)hw;
++	g->lru = ++csg_lru_seq;
++	return true;
++}
++
+ IOReturn
+ RodinMaliUserClient::groupCreate(group_create *r)
+ {
+@@ -1339,11 +1732,34 @@ RodinMaliUserClient::groupCreate(group_create *r)
+ 			return kIOReturnBadArgument;
+ 		}
+ 	}
++	char process[32] = {};
++	proc_selfname(process, (int)sizeof(process));
++	bool is_display = !strncmp(process, "backboardd", sizeof(process));
+ 	IOLockLock(dev_lock);
+ 	RMVm *vm = &vms[r->vm_id];
+-	uint32_t slot = 0;
+-	while (slot < kMaxGroups && groups[slot].used) {
+-		slot++;
++	uint32_t slot = kMaxGroups;
++	if (is_display) {
++		for (uint32_t s = 0; s < kMaxGroups; s++) {
++			if (!groups[s].used) {
++				slot = s;
++				break;
++			}
++		}
++	} else {
++		for (uint32_t s = 2; s < kMaxGroups; s++) {
++			if (!groups[s].used) {
++				slot = s;
++				break;
++			}
++		}
++		if (slot == kMaxGroups) {
++			for (uint32_t s = 0; s < 2; s++) {
++				if (!groups[s].used) {
++					slot = s;
++					break;
++				}
++			}
++		}
+ 	}
+ 	if (!vm->used || vm->owner != this || slot == kMaxGroups) {
+ 		IOLockUnlock(dev_lock);
+@@ -1352,111 +1768,70 @@ RodinMaliUserClient::groupCreate(group_create *r)
+ 	RMGroup *g = &groups[slot];
+ 	bzero(g, sizeof(*g));
+ 	g->used = true;
++	g->display = is_display;
+ 	g->owner = this;
+ 	g->slot = slot;
++	g->hw_slot = -1;
+ 	g->vm_id = r->vm_id;
+ 	g->nq = r->queues.count;
+ 	static uint64_t group_generation;
+ 	g->generation = ++group_generation;
+ 	g->pid = proc_selfpid();
+-	char process[32] = {};
+-	proc_selfname(process, (int)sizeof(process));
+-	g->display = !strncmp(process, "backboardd", sizeof(process));
+ 	vm->groups++;
+-	uint32_t zmcu = 0;
+-	uint64_t zpa = 0;
+-	vm_offset_t zva = rodin_mali_zone(slot, &zmcu, &zpa);
+-	bzero((void *)zva, 0x20000);
+-	rodin_mali_cpu_to_gpu(zpa, 0x20000);
+ 	/* the queues' sequence numbers and the ring are the CPU's too: uncached on the GPU side, as panthor maps its
+ 	 * queue syncobjs and ring buffers (0339: cached at index 0, the GPU's SYNC_ADD64 stayed in its L2) */
+ 	int e = vm_kernel_bo(vm, &g->syncs, 8192, 2 | 4, &g->syncs_va);     /* 0362: queue 0's job times in the second 4 KiB */
+-	const volatile uint32_t *gl = (const volatile uint32_t *)sh_va;
+-	const volatile uint32_t *gc = (const volatile uint32_t *)(sh_va + 0x1000 + slot * gl[5]);
+-	g->csg_in = shp(gc[1]);
+-	g->csg_out = shp(gc[2]);
+-	sh_from_gpu();
+ 	for (uint32_t i = 0; !e && i < g->nq; i++) {
+ 		RMQueue *q = &g->q[i];
+-		const volatile uint32_t *sc = gc + (0x40 + i * gc[6]) / 4;
+-		q->cs_in = shp(sc[1]);
+-		q->cs_out = shp(sc[2]);
+ 		q->ring_size = qc[i].ringbuf_size;
+ 		q->prio = qc[i].priority;
+ 		e = vm_kernel_bo(vm, &q->ring, q->ring_size, 2 | 4, &q->ring_va);
+-		q->uin = (volatile uint32_t *)(zva + 0x10000 + i * 0x2000);
+-		q->uout = (const volatile uint32_t *)(zva + 0x11000 + i * 0x2000);
+-		q->uin_pa = zpa + 0x10000 + i * 0x2000;
+-		if (e) {
+-			break;
+-		}
+-		q->cs_in[0x10 / 4] = (uint32_t)q->ring_va;
+-		q->cs_in[0x14 / 4] = (uint32_t)(q->ring_va >> 32);
+-		q->cs_in[0x18 / 4] = q->ring_size;
+-		q->cs_in[0x30 / 4] = zmcu + 0x10000 + i * 0x2000;
+-		q->cs_in[0x34 / 4] = 0;
+-		q->cs_in[0x38 / 4] = zmcu + 0x11000 + i * 0x2000;
+-		q->cs_in[0x3c / 4] = 0;
+-		q->cs_in[0x04 / 4] = (slot + 1) << 8 | (q->prio & 0xf);
+-		q->cs_in[0x0c / 4] = ~0u;
+-		q->cs_in[0] = (q->cs_in[0] & ~0x1507u) | 0x1500u | 1u;
+-		g->csg_in[0x08 / 4] = (g->csg_in[0x08 / 4] & ~(1u << i)) | ((g->csg_out[0x08 / 4] ^ (1u << i)) & (1u << i));
+ 	}
+ 	if (e) {
+ 		for (uint32_t i = 0; i < g->nq; i++) {
+-			bo_release(&g->q[i].ring);
++			if (g->q[i].ring.mem) {
++				vm_unmap(vm, g->q[i].ring_va, g->q[i].ring.size);
++				bo_release(&g->q[i].ring);
++			}
++		}
++		if (g->syncs.mem) {
++			vm_unmap(vm, g->syncs_va, g->syncs.size);
++			bo_release(&g->syncs);
+ 		}
+-		bo_release(&g->syncs);
+ 		vm->groups--;
+ 		g->used = false;
+ 		IOLockUnlock(dev_lock);
+ 		return kIOReturnNoMemory;
+ 	}
+ 	uint64_t shaders = rd(0x100) | (uint64_t)rd(0x104) << 32, tiler = rd(0x110);
+-	uint64_t cm = r->compute_core_mask & shaders, fm = r->fragment_core_mask & shaders;
+-	g->csg_in[0x20 / 4] = (uint32_t)cm;
+-	g->csg_in[0x24 / 4] = (uint32_t)(cm >> 32);
+-	g->csg_in[0x28 / 4] = (uint32_t)fm;
+-	g->csg_in[0x2c / 4] = (uint32_t)(fm >> 32);
+-	g->csg_in[0x30 / 4] = (uint32_t)(r->tiler_core_mask & tiler);
+-	/*
+-	 * 0361: a priority of its own for every group, as panthor gives each resident group (its scheduler numbers the slots
+-	 * it programs): with the same priority on all of them the firmware left a group with no endpoint at all while others
+-	 * held them (xnu99: backboardd on Metal, EP current 0 of 0x00080808, its stream blocked on REQ_RESOURCE, for ever).
+-	 * backboardd, which draws the screen, gets 15; the others 14 down by slot. rodingpuprio=0: Mesa's priority, as before.
+-	 */
+-	uint32_t csg_prio = (uint32_t)((r->priority & 3) * 4 + 3);
+-	if (unique_prio) {
+-		char who[32] = {};
+-		proc_selfname(who, (int)sizeof(who));
+-		csg_prio = strncmp(who, "backboardd", sizeof(who)) == 0 ? 15 : 14 - (slot < 14 ? slot : 13);
+-		IOLog("RODIN MALI GPU: group %u of %s: CSG priority %u\n", slot + 1, who, csg_prio);
+-	}
+-	g->csg_in[0x34 / 4] = r->max_compute_cores | r->max_fragment_cores << 8 | (r->max_tiler_cores & 0xf) << 16 |
+-	    csg_prio << 28;
+-	g->csg_in[0x38 / 4] = 0;
+-	g->csg_in[0x40 / 4] = zmcu;                     /* normal suspend buffer */
+-	g->csg_in[0x44 / 4] = 0;
+-	g->csg_in[0x48 / 4] = zmcu + 0x8000;            /* protected */
+-	g->csg_in[0x4c / 4] = 0;
+-	g->csg_in[0x50 / 4] = vm->as;
+-	g->csg_in[0x04 / 4] = ~0u;
+-	g->csg_in[0] = (g->csg_in[0] & ~0x17u) | ((g->csg_out[0] ^ 0x10u) & 0x10u) | 1u;
+-	glb_db_ring(slot);
+-	bool started = false;
+-	for (uint32_t us = 0; us < 200000; us += 50) {
+-		sh_from_gpu();
+-		if ((g->csg_out[0] & 7) == 1) {
+-			started = true;
+-			break;
++	g->cm = r->compute_core_mask & shaders;
++	g->fm = r->fragment_core_mask & shaders;
++	g->tm = r->tiler_core_mask & tiler;
++	g->max_c = r->max_compute_cores;
++	g->max_f = r->max_fragment_cores;
++	g->max_t = r->max_tiler_cores;
++	g->csg_prio = (uint32_t)((r->priority & 3) * 4 + 3);
++	bool bound = group_bind_hw(g);
++	if (g->display && !bound) {
++		for (uint32_t i = 0; i < g->nq; i++) {
++			vm_unmap(vm, g->q[i].ring_va, g->q[i].ring.size);
++			bo_release(&g->q[i].ring);
+ 		}
+-		IODelay(50);
++		vm_unmap(vm, g->syncs_va, g->syncs.size);
++		bo_release(&g->syncs);
++		vm->groups--;
++		g->used = false;
++		IOLockUnlock(dev_lock);
++		return kIOReturnTimeout;
+ 	}
++	int hw_slot = g->hw_slot;
++	uint32_t hw_as = vm->hw_as;
++	uint32_t csg_ack = (bound && g->csg_out) ? g->csg_out[0] : 0;
+ 	IOLockUnlock(dev_lock);
+-	IOLog("RODIN MALI GPU: group %u (slot %u, VM %u, %u queues) %s, CSG_ACK 0x%08x\n", slot + 1, slot, r->vm_id,
+-	    g->nq, started ? "started" : "NOT STARTED", g->csg_out[0]);
++	IOLog("RODIN MALI GPU: group %u of %s (hw %d, VM %u, AS %u, %u queues) %s, CSG_ACK 0x%08x\n",
++	    slot + 1, process, hw_slot, r->vm_id, hw_as, g->nq, bound ? "started" : "deferred", csg_ack);
+ 	r->group_handle = slot + 1;
+-	return started ? kIOReturnSuccess : kIOReturnTimeout;
++	return kIOReturnSuccess;
+ }
+ 
+ /* 0387: software dispatch under dev_lock. A queue may have accepted work
+@@ -1464,11 +1839,6 @@ RodinMaliUserClient::groupCreate(group_create *r)
+  * tiler and fragment endpoints at once (xnu100). A group runs a snapshot
+  * of its queues. Once another group waits the snapshot stops growing.
+  * Alternate display and round-robin app batches under contention. */
+-static int serial_groups = 1;
+-static int running_group = -1;
+-static uint32_t ready_groups, next_app, next_display, switches;
+-static bool prefer_display = true;
+-static bool completion_asleep;
+ 
+ static int
+ pick_group(void)
+@@ -1478,7 +1848,8 @@ pick_group(void)
+ 		uint32_t &cursor = screen ? next_display : next_app;
+ 		for (uint32_t n = 0; n < kMaxGroups; n++) {
+ 			const uint32_t s = (cursor + n) % kMaxGroups;
+-			if ((ready_groups & (1u << s)) && groups[s].used && groups[s].display == screen) {
++			if ((ready_groups & (1u << s)) && groups[s].used && !groups[s].stop_requested &&
++			    groups[s].display == screen) {
+ 				cursor = (s + 1) % kMaxGroups;
+ 				prefer_display = !screen;
+ 				return (int)s;
+@@ -1491,6 +1862,9 @@ pick_group(void)
+ static void
+ publish_group(RMGroup *g)
+ {
++	if (g->hw_slot < 0) {
++		return;
++	}
+ 	const uint32_t bit = 1u << g->slot;
+ 	bool waiting = false, published = false;
+ 	for (uint32_t i = 0; i < g->nq; i++) {
+@@ -1510,7 +1884,7 @@ publish_group(RMGroup *g)
+ 	}
+ 	ready_groups = waiting ? ready_groups | bit : ready_groups & ~bit;
+ 	if (published) {
+-		wr(kDoorbells + (g->slot + 1) * 0x10000, 1);
++		wr(kDoorbells + (uint32_t)(g->hw_slot + 1) * 0x10000, 1);
+ 	}
+ }
+ 
+@@ -1528,19 +1902,35 @@ dispatch_group(void)
+ 			}
+ 		}
+ 	}
+-	running_group = ready_groups ? pick_group() : -1;
+-	if (running_group >= 0) {
+-		if (++switches <= 8 || switches % 4096 == 0) {
+-			IOLog("RODIN MALI GPU: dispatch %u group %u queued mask %x\n", switches, running_group + 1, ready_groups);
+-		}
+-		publish_group(&groups[running_group]);
++	running_group = -1;
++	if (!ready_groups) {
++		return;
+ 	}
++	int next = pick_group();
++	if (next < 0) {
++		return;
++	}
++	RMGroup *g = &groups[next];
++	if (!group_bind_hw(g)) {
++		IOLog("RODIN MALI GPU: dispatch group %u (VM %u) bind failed\n", g->slot + 1, g->vm_id);
++		return;
++	}
++	running_group = next;
++	if (++switches <= 8 || switches % 4096 == 0) {
++		IOLog("RODIN MALI GPU: dispatch %u group %u (hw %d, AS %u) queued mask %x\n",
++		    switches, running_group + 1, g->hw_slot, vms[g->vm_id].hw_as, ready_groups);
++	}
++	publish_group(g);
+ }
+ 
+ static void
+ schedule_group(RMGroup *g)
+ {
+-	if (!serial_groups || (running_group == (int)g->slot && !ready_groups)) {
++	if (!serial_groups) {
++		if (group_bind_hw(g)) {
++			publish_group(g);
++		}
++	} else if (running_group == (int)g->slot && !ready_groups && g->hw_slot >= 0) {
+ 		publish_group(g);
+ 	} else {
+ 		ready_groups |= 1u << g->slot;
+@@ -1559,31 +1949,53 @@ forget_group(uint32_t slot)
+ }
+ 
+ /*
+- * A fault in a serialized app can block the window server indefinitely.
+- * Only isolate a translation fault belonging to the active app's VM after
+- * the normal stall diagnostic has fired. MMU bus bits alone are also seen
+- * during healthy bring-up. Do not reset the device or free any resources.
+- * The completion thread polls for TERMINATE acknowledgement under dev_lock.
++ * A fault or hang in a serialized non-display app must never wedge the GPU or
++ * block the window server. Isolate on CS_FATAL, any real MMU fault after a
++ * brief grace period, or a pure progress stall, even if display has not yet
++ * queued its next frame.
+  */
+ static bool
+-app_fault_blocks_display(RMGroup *g, uint32_t mmu, uint32_t as, uint32_t status)
++app_needs_stop(RMGroup *g, uint32_t mmu, uint64_t now, uint64_t mmu_grace_abs, uint64_t app_stall_abs,
++    bool *log_stall)
+ {
+-	if (!serial_groups || !g->used || g->display || g->stop_requested ||
+-	    running_group != (int)g->slot || !as || as > kMaxVms ||
+-	    !(mmu & (1u << as)) || (status & 0xf8u) != 0xc0u) {
++	*log_stall = false;
++	if (!serial_groups || !g->used || g->display || g->stop_requested || running_group != (int)g->slot) {
+ 		return false;
+ 	}
+-	bool stalled = false;
+-	for (uint32_t i = 0; i < g->nq; i++) {
+-		stalled |= g->q[i].stalled && g->q[i].completed < g->q[i].published;
++	if (g->fatal) {
++		return true;
+ 	}
+-	if (stalled) {
+-		for (uint32_t s = 0; s < kMaxGroups; s++) {
+-			if ((ready_groups & (1u << s)) && groups[s].used && groups[s].display) {
+-				return true;
++	bool any_inflight = false, mmu_stalled = false, hard_stalled = false;
++	for (uint32_t i = 0; i < g->nq; i++) {
++		const RMQueue *q = &g->q[i];
++		if (q->completed < q->published) {
++			any_inflight = true;
++			if (q->progress_at) {
++				uint64_t dt = now - q->progress_at;
++				if (dt >= mmu_grace_abs) {
++					mmu_stalled = true;
++				}
++				if (dt >= app_stall_abs) {
++					hard_stalled = true;
++				}
+ 			}
+ 		}
+ 	}
++	if (!any_inflight) {
++		return false;
++	}
++	uint32_t as = vms[g->vm_id].hw_as;
++	if (as && as <= kHwAs && (mmu & (1u << as))) {
++		uint32_t fs = rd(kAs0 + as * kAsStride + 0x1c);
++		if ((fs & 0xffu) != 0 && mmu_stalled) {
++			*log_stall = true;
++			return true;
++		}
++	}
++	if (hard_stalled) {
++		*log_stall = true;
++		return true;
++	}
+ 	return false;
+ }
+ 
+@@ -1591,24 +2003,100 @@ static void
+ request_app_stop(RMGroup *g)
+ {
+ 	g->stop_requested = true;
++	g->stop_unmapped = false;
++	g->stop_at = mach_absolute_time();
+ 	ready_groups &= ~(1u << g->slot);
+-	g->csg_in[0] &= ~7u; /* same TERMINATE request as groupDestroy */
+-	glb_db_ring(g->slot);
++	if (g->hw_slot >= 0 && g->csg_in) {
++		g->csg_in[0] &= ~7u; /* same TERMINATE request as groupDestroy */
++		glb_db_ring((uint32_t)g->hw_slot);
++	}
+ 	IOLog("RODIN MALI GPU: stopping faulted app group %u for display\n", g->slot + 1);
+ }
+ 
+-/* Keep the running slot reserved until firmware has stopped all its queues.
+- * Leave rings and sync pages with the owner until normal groupDestroy. */
++/* Keep the running slot reserved until firmware has stopped all its queues,
++ * unmapping a faulted AS after 100 ms so firmware can finish TERMINATE, and
++ * bounding total wait to 250 ms. Drain pending jobs and signal their syncs so
++ * the faulting client unblocks instead of hanging on waits. */
+ static bool
+ finish_app_stop(RMGroup *g)
+ {
+-	if (!g->stop_requested || g->stopped || (g->csg_out[0] & 7u) != 0) {
++	if (!g->stop_requested || g->stopped) {
+ 		return false;
+ 	}
++	bool done = (g->hw_slot < 0) || !g->csg_out || (g->csg_out[0] & 7u) == 0;
++	if (!done) {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - g->stop_at, &ns);
++		if (ns >= 100000000ULL && !g->stop_unmapped) {
++			g->stop_unmapped = true;
++			RMVm *vm = &vms[g->vm_id];
++			if (vm->used && vm->hw_as) {
++				uint32_t as = vm->hw_as;
++				as_unmap(as);
++				hw_as_vm[as] = 0;
++				vm->hw_as = 0;
++				IOLog("RODIN MALI GPU: unmapped faulted AS%u for group %u to complete terminate\n",
++				    as, g->slot + 1);
++			}
++			if (g->hw_slot >= 0 && g->csg_in) {
++				g->csg_in[0] &= ~7u;
++				glb_db_ring((uint32_t)g->hw_slot);
++			}
++		}
++		if (ns >= 250000000ULL) {
++			IOLog("RODIN MALI GPU: app group %u terminate timed out after %llu ms, forcing detach\n",
++			    g->slot + 1, ns / 1000000ULL);
++			done = true;
++		}
++	}
++	if (!done) {
++		return false;
++	}
++	if (g->hw_slot >= 0) {
++		group_unbind_hw(g, false, false);
++	}
++	RMVm *vm = &vms[g->vm_id];
++	if (vm->used && vm->hw_as) {
++		uint32_t as = vm->hw_as;
++		bool other_resident = false;
++		for (uint32_t hw = 0; hw < kHwCsg; hw++) {
++			int gs = hw_csg_group[hw];
++			if (gs >= 0 && groups[gs].used && groups[gs].vm_id == vm->id) {
++				other_resident = true;
++				break;
++			}
++		}
++		if (!other_resident) {
++			as_unmap(as);
++			hw_as_vm[as] = 0;
++			vm->hw_as = 0;
++		} else {
++			wr(kMmuIrqClear, 0x10001u << as);
++			mmu_seen &= ~(0x10001u << as);
++		}
++	}
++	for (uint32_t i = 0; i < g->nq; i++) {
++		RMQueue *q = &g->q[i];
++		while (q->job_count) {
++			RMJob *j = &q->jobs[q->job_head];
++			for (uint32_t k = 0; k < j->nsig; k++) {
++				RMSync *so = g->owner->sync(j->sig[k].handle);
++				if (so && so->value < j->sig[k].value) {
++					so->value = j->sig[k].value;
++				}
++			}
++			q->job_head = (q->job_head + 1) % kMaxJobs;
++			q->job_count--;
++		}
++		q->completed = q->published = q->submitted;
++		q->progress_at = 0;
++		q->stalled = 0;
++	}
+ 	g->stopped = true;
+ 	g->state |= 2; /* FATAL_FAULT */
+ 	g->fatal = (1u << g->nq) - 1;
+ 	forget_group(g->slot);
++	pend_settle();
+ 	IOLog("RODIN MALI GPU: app group %u stopped, display dispatch resumed\n", g->slot + 1);
+ 	return true;
+ }
+@@ -1622,20 +2110,25 @@ RodinMaliUserClient::groupDestroy(uint32_t handle)
+ 		return kIOReturnBadArgument;
+ 	}
+ 	RMGroup *g = &groups[handle - 1];
+-	g->csg_in[0] &= ~7u;                            /* TERMINATE */
+-	glb_db_ring(g->slot);
+-	for (uint32_t us = 0; us < 100000; us += 50) {
+-		sh_from_gpu();
+-		if ((g->csg_out[0] & 7) == 0) {
+-			break;
+-		}
+-		IODelay(50);
++	RMVm *vm = &vms[g->vm_id];
++	if (g->hw_slot >= 0) {
++		group_unbind_hw(g, true, false);
+ 	}
+ 	for (uint32_t i = 0; i < g->nq; i++) {
+-		bo_release(&g->q[i].ring);
++		if (g->q[i].ring.mem) {
++			if (vm->used) {
++				vm_unmap(vm, g->q[i].ring_va, g->q[i].ring.size);
++			}
++			bo_release(&g->q[i].ring);
++		}
++	}
++	if (g->syncs.mem) {
++		if (vm->used) {
++			vm_unmap(vm, g->syncs_va, g->syncs.size);
++		}
++		bo_release(&g->syncs);
+ 	}
+-	bo_release(&g->syncs);
+-	vms[g->vm_id].groups--;
++	vm->groups--;
+ 	g->used = false;
+ 	forget_group(g->slot);
+ 	pend_settle();                                  /* its jobs' fences signal (as DRM's do, with an error) */
+@@ -1762,8 +2255,16 @@ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		*(uint64_t *)(ring + ((q->insert + i * 8) & (q->ring_size - 1))) = ins[i];
+ 	}
+-	bo_clean(&q->ring, q->ring_size);
+-	return n * 8;
++	const uint32_t bytes = n * 8u;
++	const uint32_t off = (uint32_t)(q->insert & (q->ring_size - 1));
++	if (off + bytes <= q->ring_size) {
++		bo_clean_range(&q->ring, off, bytes);
++	} else {
++		const uint32_t first = q->ring_size - off;
++		bo_clean_range(&q->ring, off, first);
++		bo_clean_range(&q->ring, 0, bytes - first);
++	}
++	return bytes;
+ }
+ 
+ /*
+@@ -1788,8 +2289,11 @@ jobs_moved(void)
+ 	IOLockLock(dev_lock);
+ 	for (uint32_t s = 0; s < kMaxGroups && !moved; s++) {
+ 		RMGroup *g = &groups[s];
++		if (!g->used || g->hw_slot < 0) {
++			continue;
++		}
+ 		bool pending = false;
+-		for (uint32_t i = 0; g->used && i < g->nq; i++) {
++		for (uint32_t i = 0; i < g->nq; i++) {
+ 			pending |= g->q[i].job_count != 0;
+ 		}
+ 		if (!pending) {
+@@ -1950,12 +2454,12 @@ static struct {
+ } job_times;
+ 
+ /* 0387: keep queue 0 timestamps for DVFS even when detailed job statistics are disabled. */
+-static volatile uint64_t gpu_worked;
++static uint64_t gpu_worked;
+ extern "C" uint64_t rodin_mali_worked(void);
+ extern "C" uint64_t
+ rodin_mali_worked(void)
+ {
+-	return gpu_worked;
++	return __atomic_load_n(&gpu_worked, __ATOMIC_RELAXED);
+ }
+ 
+ static inline uint64_t
+@@ -1985,7 +2489,7 @@ job_timed(RMGroup *g, RMQueue *q, const RMJob *j)
+ 		return;
+ 	}
+ 	const uint64_t run = t[2] - t[1];
+-	gpu_worked += run;
++	__atomic_fetch_add(&gpu_worked, run, __ATOMIC_RELAXED);
+ 	if (!call_stats) {
+ 		q->last_end = t[3];
+ 		return;
+@@ -2067,11 +2571,11 @@ groups_report(void)
+ 	sh_from_gpu();
+ 	for (uint32_t s = 0; s < kMaxGroups; s++) {
+ 		RMGroup *g = &groups[s];
+-		if (!g->used) {
++		if (!g->used || g->hw_slot < 0 || !g->csg_in || !g->csg_out) {
+ 			continue;
+ 		}
+-		IOLog("RODIN MALI GPU:   group %u: EP current %08x request %08x state %08x, priority %u\n", s + 1,
+-		    g->csg_out[0x10 / 4], g->csg_in[0x34 / 4], g->csg_out[0x18 / 4], g->csg_in[0x34 / 4] >> 28);
++		IOLog("RODIN MALI GPU:   group %u (hw %d): EP current %08x request %08x state %08x, priority %u\n", s + 1,
++		    g->hw_slot, g->csg_out[0x10 / 4], g->csg_in[0x34 / 4], g->csg_out[0x18 / 4], g->csg_in[0x34 / 4] >> 28);
+ 		for (uint32_t i = 0; i < g->nq; i++) {
+ 			RMQueue *q = &g->q[i];
+ 			if (q->job_count) {
+@@ -2252,10 +2756,18 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 				rodin_mali_gpu_to_cpu(bo_pa(&g->syncs, 0) + at, kProbeSize);
+ 				probe_va = g->syncs_va + at;
+ 			}
++			j->flush_id = flush;
++			j->probe_va = probe_va;
++			j->times_va = times_va;
+ 			q->insert += ring_job(q, g->syncs_va + 16 * qs.queue_index, qs.stream_addr, qs.stream_size, flush, probe_va,
+ 			    times_va);
+ 		} else {
+ 			/* nothing to run: only the sequence number (the signals then follow the queue's order) */
++			j->stream = 0;
++			j->stream_size = 0;
++			j->flush_id = flush;
++			j->probe_va = 0;
++			j->times_va = times_va;
+ 			q->insert += ring_job(q, g->syncs_va + 16 * qs.queue_index, 0, 0, flush, 0, times_va);
+ 		}
+ 		/*
+@@ -2270,7 +2782,7 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		}
+ 		if (ring_flush & 4) {
+ 			/* 0344: the VM's whole range locked, the GPU caches flushed, unlocked: its TLB entries go too */
+-			mmu_flush(vms[g->vm_id].as, 0, vms[g->vm_id].user_range);
++			mmu_flush_vm(&vms[g->vm_id], 0, vms[g->vm_id].user_range);
+ 		} else if (!(ring_flush & 8)) {                 /* bit 3 (0349): the ring's own flushes only */
+ 			gpu_flush_caches();
+ 		}
+@@ -2293,6 +2805,9 @@ vm_read64(RMVm *vm, uint64_t va, uint64_t *v)
+ 		return false;
+ 	}
+ 	uint64_t pa = (*e & kPteAddr) | (va & 0xff8);
++	if (!pa || (ram_end && (pa < ram_base || pa + 8 > ram_end))) {
++		return false;
++	}
+ 	rodin_mali_gpu_to_cpu(pa & ~63ULL, 64);
+ 	*v = *(const volatile uint64_t *)phystokv(pa);
+ 	return true;
+@@ -2302,9 +2817,12 @@ vm_read64(RMVm *vm, uint64_t va, uint64_t *v)
+ static bool
+ csg_status_update(RMGroup *g)
+ {
++	if (!g || g->hw_slot < 0 || !g->csg_in || !g->csg_out) {
++		return false;
++	}
+ 	const uint32_t bit = 1u << 5;
+ 	g->csg_in[0] = (g->csg_in[0] & ~bit) | ((g->csg_out[0] ^ bit) & bit);
+-	glb_db_ring(g->slot);
++	glb_db_ring((uint32_t)g->hw_slot);
+ 	for (uint32_t us = 0; us < 20000; us += 50) {
+ 		sh_from_gpu();
+ 		if (!((g->csg_out[0] ^ g->csg_in[0]) & bit)) {
+@@ -2409,17 +2927,23 @@ dump_job(RMVm *vm, uint32_t group, uint64_t seqno)
+ static void
+ stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done)
+ {
++	if (!g || g->hw_slot < 0 || !g->csg_in || !g->csg_out) {
++		return;
++	}
+ 	RMQueue *q = &g->q[i];
++	if (!q->cs_in || !q->cs_out || !q->uout) {
++		return;
++	}
+ 	bool upd = csg_status_update(g);
+ 	rodin_mali_gpu_to_cpu(q->uin_pa + 0x1000, 64);  /* the user output page: CS_EXTRACT, CS_ACTIVE */
+ 	const volatile uint32_t *o = q->cs_out;
+ 	RMVm *vm = &vms[g->vm_id];
+-	uint32_t as = vm->as, a = kAs0 + as * kAsStride;
++	uint32_t as = vm->hw_as, a = kAs0 + as * kAsStride;
+ 	uint64_t cmd = (uint64_t)o[0x40 / 4] | (uint64_t)o[0x44 / 4] << 32;
+ 	uint64_t syncp = (uint64_t)o[0x50 / 4] | (uint64_t)o[0x54 / 4] << 32;
+-	IOLog("RODIN MALI GPU: group %u queue %u stalled %u s at job %llu of %llu (status update %s): CS_REQ %08x ACK "
+-	    "%08x, INSERT 0x%llx EXTRACT 0x%llx ACTIVE %u, CMD_PTR 0x%llx\n", s + 1, i, q->stalled ? 6 : 2, done + 1,
+-	    q->submitted, upd ? "done" : "NOT DONE", q->cs_in[0], o[0],
++	IOLog("RODIN MALI GPU: group %u (hw %d) queue %u stalled %u s at job %llu of %llu (status update %s): CS_REQ %08x ACK "
++	    "%08x, INSERT 0x%llx EXTRACT 0x%llx ACTIVE %u, CMD_PTR 0x%llx\n", s + 1, g->hw_slot, i, q->stalled ? 6 : 2,
++	    done + 1, q->submitted, upd ? "done" : "NOT DONE", q->cs_in[0], o[0],
+ 	    q->insert, *(const volatile uint64_t *)q->uout, q->uout[2], cmd);
+ 	IOLog("RODIN MALI GPU:   WAIT %08x REQ_RESOURCE %08x SYNC 0x%llx value %08x%08x SCOREBOARDS %08x BLOCKED %08x, "
+ 	    "FAULT %08x info 0x%llx FATAL %08x info 0x%llx, HEAP vt %08x-%08x frag %08x at 0x%llx\n",
+@@ -2427,11 +2951,13 @@ stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done)
+ 	    o[0x5c / 4], o[0x60 / 4], o[0x80 / 4], (uint64_t)o[0x88 / 4] | (uint64_t)o[0x8c / 4] << 32, o[0x84 / 4],
+ 	    (uint64_t)o[0x90 / 4] | (uint64_t)o[0x94 / 4] << 32, o[0xc0 / 4], o[0xc4 / 4], o[0xcc / 4],
+ 	    (uint64_t)o[0xd0 / 4] | (uint64_t)o[0xd4 / 4] << 32);
++	uint32_t as_fs = as ? rd(a + 0x1c) : 0, as_st = as ? rd(a + 0x28) : 0;
++	uint64_t as_fa = as ? ((uint64_t)rd(a + 0x20) | (uint64_t)rd(a + 0x24) << 32) : 0;
+ 	IOLog("RODIN MALI GPU:   CSG_REQ %08x ACK %08x STATE %08x EP %08x/%08x; AS%u FAULTSTATUS %08x at 0x%llx "
+ 	    "STATUS %08x; GPU_IRQ %08x JOB_IRQ %08x MMU_IRQ %08x GPU_FAULT %08x GPU_STATUS %08x; GLB_REQ %08x ACK %08x\n",
+ 	    g->csg_in[0], g->csg_out[0], g->csg_out[0x18 / 4], g->csg_out[0x10 / 4], g->csg_out[0x14 / 4], as,
+-	    rd(a + 0x1c), (uint64_t)rd(a + 0x20) | (uint64_t)rd(a + 0x24) << 32, rd(a + 0x28), rd(kGpuIrqRaw), rd(0x1000),
+-	    rd(0x2000), rd(0x3c), rd(0x34), glb_in[0], glb_out[0]);
++	    as_fs, as_fa, as_st, rd(kGpuIrqRaw), rd(0x1000),
++	    rd(kMmuIrqRaw), rd(0x3c), rd(0x34), glb_in[0], glb_out[0]);
+ 	IOLog("RODIN MALI GPU:   power: SHADER ready %08x trans %08x active %08x, TILER ready %08x trans %08x, L2 ready "
+ 	    "%08x trans %08x\n", rd(0x140), rd(0x200), rd(0x240), rd(0x150), rd(0x210), rd(0x160), rd(0x220));
+ 	IOLog("RODIN MALI GPU:   MCU_STATUS %u; GLB DB %08x/%08x HALT %08x PWROFF %08x PROGRESS %08x; CSG DB %08x/%08x "
+@@ -2461,13 +2987,14 @@ stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done)
+ 		bool ok = vm_read64(vm, syncp & ~7ULL, &v);
+ 		IOLog("RODIN MALI GPU:   sync word at 0x%llx: %016llx%s\n", syncp & ~7ULL, v, ok ? "" : " (unmapped)");
+ 	}
+-	if (!q->stalled) {
++	const bool as_faulted = as && (rd(kMmuIrqRaw) & (1u << as)) && (as_fs & 0xffu) != 0;
++	if (!q->stalled && !g->stop_requested && !as_faulted) {
+ 		/* the kick: the group's events acknowledged (IDLE, SYNC_UPDATE, PROGRESS_TIMER...: ACK bits 28-31 into
+ 		 * REQ), its JOB_IRQ bit cleared, the queue's doorbell again */
+ 		const uint32_t ev = 0xf0000000u;
+ 		g->csg_in[0] = (g->csg_in[0] & ~ev) | (g->csg_out[0] & ev);
+ 		sh_to_gpu();
+-		wr(0x1004, 1u << g->slot);
++		wr(0x1004, 1u << g->hw_slot);
+ 		if (!rd(0x140) && !rd(0x200)) {
+ 			/* every shader core off and none in transition: the host powers them and the tiler (as kbase's
+ 			 * hctl mode does), so the 6 s report says whether the cores were what the CS waited for */
+@@ -2478,7 +3005,7 @@ stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done)
+ 			IOLog("RODIN MALI GPU:   host power-on: SHADER ready %08x trans %08x, TILER ready %08x trans %08x\n",
+ 			    rd(0x140), rd(0x200), rd(0x150), rd(0x210));
+ 		}
+-		wr(kDoorbells + (g->slot + 1) * 0x10000, 1);
++		wr(kDoorbells + (uint32_t)(g->hw_slot + 1) * 0x10000, 1);
+ 	}
+ }
+ 
+@@ -2486,20 +3013,23 @@ stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done)
+ void
+ rodin_mali_complete(void)
+ {
+-	static uint64_t stall_abs, mmu_seen;
++	static uint64_t stall_abs, app_stall_abs, mmu_grace_abs;
+ 	if (!stall_abs) {
+ 		nanoseconds_to_absolutetime(2000000000ULL, &stall_abs);
++		nanoseconds_to_absolutetime(1000000000ULL, &app_stall_abs);
++		nanoseconds_to_absolutetime(100000000ULL, &mmu_grace_abs);
+ 	}
+ 	bool retired = false;
+ 	IOLockLock(dev_lock);
+ 	/* GPU page faults and bus errors (MMU_IRQ_RAWSTAT: bit n page fault on AS n, 16 + n bus error): told once */
+-	uint32_t mmu = rd(0x2000);
++	uint32_t mmu = rd(kMmuIrqRaw);
+ 	if (mmu != mmu_seen) {
+-		for (uint32_t as = 1; as <= kMaxVms; as++) {
+-			if (mmu & (0x10001u << as) & ~(uint32_t)mmu_seen) {
++		for (uint32_t as = 1; as <= kHwAs; as++) {
++			if (mmu & (0x10001u << as) & ~mmu_seen) {
+ 				uint32_t a = kAs0 + as * kAsStride;
+-				IOLog("RODIN MALI GPU: AS%u fault: MMU_IRQ %08x FAULTSTATUS %08x at 0x%llx EXTRA %08x STATUS %08x\n", as,
+-				    mmu, rd(a + 0x1c), (uint64_t)rd(a + 0x20) | (uint64_t)rd(a + 0x24) << 32, rd(a + 0x38), rd(a + 0x28));
++				IOLog("RODIN MALI GPU: AS%u (VM %u) fault: MMU_IRQ %08x FAULTSTATUS %08x at 0x%llx EXTRA %08x STATUS %08x\n",
++				    as, hw_as_vm[as], mmu, rd(a + 0x1c),
++				    (uint64_t)rd(a + 0x20) | (uint64_t)rd(a + 0x24) << 32, rd(a + 0x38), rd(a + 0x28));
+ 			}
+ 		}
+ 		mmu_seen = mmu;
+@@ -2530,6 +3060,9 @@ rodin_mali_complete(void)
+ 			}
+ 			continue;
+ 		}
++		if (g->hw_slot < 0) {
++			continue;
++		}
+ 		bool pending = false;
+ 		for (uint32_t i = 0; i < g->nq; i++) {
+ 			pending |= g->q[i].job_count != 0;
+@@ -2540,6 +3073,7 @@ rodin_mali_complete(void)
+ 		rodin_mali_gpu_to_cpu(bo_pa(&g->syncs, 0), 16 * kMaxQueues);
+ 		sh_from_gpu();
+ 		const volatile uint64_t *seq = (const volatile uint64_t *)g->syncs.mem->getBytesNoCopy();
++		uint64_t now = mach_absolute_time();
+ 		for (uint32_t i = 0; i < g->nq; i++) {
+ 			RMQueue *q = &g->q[i];
+ 			uint64_t done = seq[2 * i];
+@@ -2584,7 +3118,7 @@ rodin_mali_complete(void)
+ 				q->job_head = (q->job_head + 1) % kMaxJobs;
+ 				q->job_count--;
+ 			}
+-			uint64_t now = mach_absolute_time();
++			now = mach_absolute_time();
+ 			if (q->completed == q->published) {
+ 				q->progress_at = 0;
+ 				q->stalled = 0;
+@@ -2604,7 +3138,7 @@ rodin_mali_complete(void)
+ 			 * through the CSG's), as panthor and kbase do. The sync object's error word (+8) too.
+ 			 */
+ 			const uint32_t fbit = 1u << 31;
+-			if ((q->cs_out[0] ^ q->cs_in[0]) & fbit) {
++			if (q->cs_out && q->cs_in && ((q->cs_out[0] ^ q->cs_in[0]) & fbit)) {
+ 				uint32_t fs = q->cs_out[0x80 / 4];
+ 				if (q->faults_told < 8) {
+ 					IOLog("RODIN MALI GPU: group %u queue %u: CS_FAULT %08x (exception 0x%02x, data 0x%06x) info 0x%llx, "
+@@ -2616,14 +3150,14 @@ rodin_mali_complete(void)
+ 				q->cs_in[0] = (q->cs_in[0] & ~fbit) | (q->cs_out[0] & fbit);
+ 				g->csg_in[0x08 / 4] = (g->csg_in[0x08 / 4] & ~(1u << i)) | ((g->csg_out[0x08 / 4] ^ (1u << i)) &
+ 				    (1u << i));
+-				glb_db_ring(g->slot);
++				glb_db_ring((uint32_t)g->hw_slot);
+ 			}
+ 			if (seq[2 * i + 1] != q->err_seen) {
+ 				IOLog("RODIN MALI GPU: group %u queue %u: sync error word %016llx -> %016llx at seqno %llu\n", s + 1, i,
+ 				    q->err_seen, seq[2 * i + 1], done);
+ 				q->err_seen = seq[2 * i + 1];
+ 			}
+-			uint32_t fatal = q->cs_out[0x84 / 4];
++			uint32_t fatal = q->cs_out ? q->cs_out[0x84 / 4] : 0;
+ 			if (fatal && !(g->fatal & (1u << i))) {
+ 				g->fatal |= 1u << i;
+ 				g->state |= 2;                  /* FATAL_FAULT */
+@@ -2631,15 +3165,20 @@ rodin_mali_complete(void)
+ 				    q->cs_out[0x80 / 4]);
+ 			}
+ 		}
+-		if (serial_groups && !g->display && (int)s == running_group && ready_groups) {
+-			uint32_t as = vms[g->vm_id].as;
+-			if (as && as <= kMaxVms && (mmu & (1u << as)) &&
+-			    app_fault_blocks_display(g, mmu, as, rd(kAs0 + as * kAsStride + 0x1c))) {
+-				request_app_stop(g);
++		bool log_stall = false;
++		if (app_needs_stop(g, mmu, now, mmu_grace_abs, app_stall_abs, &log_stall)) {
++			if (log_stall) {
++				for (uint32_t i = 0; i < g->nq; i++) {
++					if (g->q[i].completed < g->q[i].published && !g->q[i].stalled) {
++						g->q[i].stalled = 1;
++						stall_report(g, s, i, seq[2 * i]);
++					}
++				}
+ 			}
++			request_app_stop(g);
+ 		}
+ 	}
+-	if (serial_groups && retired) {
++	if (serial_groups && (retired || (running_group < 0 && ready_groups))) {
+ 		dispatch_group();
+ 	}
+ 	pend_settle();
+@@ -2652,9 +3191,9 @@ rodin_mali_complete(void)
+ /*
+  * 0363: where the calling process's GPU work stands (a sequence number per group and queue), and whether it got there:
+  * the display takes a frame only when what was submitted before its swap is done (SweetFramebuffer.cpp). A group that is
+- * gone, was made anew (its numbers start over) or died counts as done.
++ * gone, was made anew (its numbers start over) or died counts as done. Display groups are allocated in slots 0..kHwCsg-1.
+  */
+-static_assert(kMaxGroups * kMaxQueues == 64, "SweetFramebuffer.cpp keeps 64 marks a frame");
++static_assert(kHwCsg * kMaxQueues == 64, "SweetFramebuffer.cpp keeps 64 marks a frame");
+ 
+ extern "C" void
+ rodin_mali_marks(uint64_t marks[64])
+@@ -2665,7 +3204,7 @@ rodin_mali_marks(uint64_t marks[64])
+ 	}
+ 	const int pid = proc_selfpid();
+ 	IOLockLock(dev_lock);
+-	for (uint32_t s = 0; s < kMaxGroups; s++) {
++	for (uint32_t s = 0; s < kHwCsg; s++) {
+ 		for (uint32_t i = 0; groups[s].used && groups[s].pid == pid && i < groups[s].nq; i++) {
+ 			marks[s * kMaxQueues + i] = groups[s].q[i].submitted;
+ 		}
+@@ -2711,7 +3250,7 @@ completion_thread(void *, wait_result_t)
+ 		if (serial_groups && running_group < 0 && !ready_groups) {
+ 			/* No work. The next submit wakes us under the same lock. */
+ 			AbsoluteTime until;
+-			clock_interval_to_deadline(50, kMillisecondScale, &until);
++			clock_interval_to_deadline(500, kMillisecondScale, &until);
+ 			completion_asleep = true;
+ 			(void)IOLockSleepDeadline(dev_lock, &completion_asleep, until, THREAD_UNINT);
+ 			completion_asleep = false;
+@@ -2768,18 +3307,22 @@ RodinMaliUserClient::heapCreate(tiler_heap_create *r)
+ 		return kIOReturnBadArgument;
+ 	}
+ 	/*
+-	 * 0347: at least rodingpuchunks chunks (default 32, at most 128 MiB in all), whatever Mesa asks: the firmware's
+-	 * TILER_OOM request for more is not answered by this driver yet, so a full heap would stop the queue.
++	 * 0347: at least rodingpuchunks chunks (default 32 for display, 8 for other apps, at most 128 MiB in all),
++	 * whatever Mesa asks: the firmware's TILER_OOM request for more is not answered by this driver yet, so a full
++	 * heap would stop the queue. Smaller per-app heaps keep wired RAM bounded when many processes use Metal.
+ 	 */
+-	uint32_t count = r->initial_chunk_count, want = 32;
++	char who[32] = {};
++	proc_selfname(who, (int)sizeof(who));
++	const bool is_display = !strncmp(who, "backboardd", sizeof(who));
++	uint32_t count = r->initial_chunk_count, want = is_display ? 32 : 8;
+ 	(void)PE_parse_boot_argn("rodingpuchunks", &want, sizeof(want));
+ 	want = want > 64 ? 64 : want;
+ 	while (want > count && (uint64_t)want * r->chunk_size > (128ULL << 20)) {
+ 		want--;
+ 	}
+ 	count = want > count ? want : count;
+-	IOLog("RODIN MALI GPU: tiler heap: %u chunks of %u KiB (Mesa asked for %u)\n", count, r->chunk_size >> 10,
+-	    r->initial_chunk_count);
++	IOLog("RODIN MALI GPU: tiler heap: %u chunks of %u KiB (Mesa asked for %u, %s)\n", count,
++	    r->chunk_size >> 10, r->initial_chunk_count, who);
+ 	IOLockLock(dev_lock);
+ 	RMVm *vm = &vms[r->vm_id];
+ 	uint32_t i = 0;
+@@ -2797,7 +3340,10 @@ RodinMaliUserClient::heapCreate(tiler_heap_create *r)
+ 		e = vm_kernel_bo(vm, &hp->chunks, (uint64_t)r->chunk_size * count, 2, &chunks_va);
+ 	}
+ 	if (e) {
+-		bo_release(&hp->ctx);
++		if (hp->ctx.mem) {
++			vm_unmap(vm, ctx_va, hp->ctx.size);
++			bo_release(&hp->ctx);
++		}
+ 		IOLockUnlock(dev_lock);
+ 		return kIOReturnNoMemory;
+ 	}
+@@ -2813,6 +3359,8 @@ RodinMaliUserClient::heapCreate(tiler_heap_create *r)
+ 	}
+ 	hp->used = true;
+ 	hp->vm_id = r->vm_id;
++	hp->ctx_va = ctx_va;
++	hp->chunks_va = chunks_va;
+ 	IOLockUnlock(dev_lock);
+ 	r->handle = i + 1;
+ 	r->tiler_heap_ctx_gpu_va = ctx_va;
+@@ -2864,6 +3412,10 @@ RodinMaliUserClient::heapDestroy(uint32_t handle)
+ 		return kIOReturnBadArgument;
+ 	}
+ 	RMHeap *hp = &heaps[handle - 1];
++	if (hp->vm_id && hp->vm_id <= kMaxVms && vms[hp->vm_id].used && vms[hp->vm_id].owner == this) {
++		vm_unmap(&vms[hp->vm_id], hp->ctx_va, hp->ctx.size);
++		vm_unmap(&vms[hp->vm_id], hp->chunks_va, hp->chunks.size);
++	}
+ 	bo_release(&hp->ctx);
+ 	bo_release(&hp->chunks);
+ 	hp->used = false;
+@@ -3009,13 +3561,16 @@ RodinMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments
+ 	case kGroupDestroy: res = groupDestroy(r.gd.group_handle); break;
+ 	case kGroupSubmit: res = groupSubmit(&r.gs); break;
+ 	case kGroupGetState:
+-		if (r.gg.group_handle && r.gg.group_handle <= kMaxGroups && groups[r.gg.group_handle - 1].used) {
++		IOLockLock(dev_lock);
++		if (r.gg.group_handle && r.gg.group_handle <= kMaxGroups && groups[r.gg.group_handle - 1].used &&
++		    groups[r.gg.group_handle - 1].owner == this) {
+ 			r.gg.state = groups[r.gg.group_handle - 1].state;
+ 			r.gg.fatal_queues = groups[r.gg.group_handle - 1].fatal;
+ 			res = kIOReturnSuccess;
+ 		} else {
+ 			res = kIOReturnBadArgument;
+ 		}
++		IOLockUnlock(dev_lock);
+ 		break;
+ 	case kTilerHeapCreate: res = heapCreate(&r.hc); break;
+ 	case kTilerHeapDestroy: res = heapDestroy(r.hd.handle); break;
+@@ -3303,9 +3858,27 @@ RodinMaliStart(void)
+ 		return;
+ 	}
+ 	dev_lock = IOLockAlloc();
++	for (uint32_t hw = 0; hw < kHwCsg; hw++) {
++		hw_csg_group[hw] = -1;
++	}
++	const boot_args *ba = (const boot_args *)PE_state.bootArgs;
++	if (ba && ba->memSize) {
++		uint64_t sz = ba->memSizeActual > ba->memSize ? ba->memSizeActual : ba->memSize;
++		ram_base = ba->physBase;
++		ram_end = ba->physBase + sz;
++	}
++	mali_regs = ml_io_map(0x13000000ULL, kMaliRegsSize);
+ 	sh_va = rodin_mali_shared(&sh_len, &sh_pa);
+-	table_pool = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+-	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, kTablePool, 0x000000fffffff000ULL);
++	uint32_t pool_bytes = kTablePoolMax;
++	while (pool_bytes >= (4u << 20)) {
++		table_pool = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, pool_bytes, 0x000000fffffff000ULL);
++		if (table_pool) {
++			break;
++		}
++		pool_bytes >>= 1;
++	}
++	table_pages = table_pool ? pool_bytes / 4096u : 0;
+ 	if (!dev_lock || !sh_va || !table_pool) {
+ 		IOLog("RODIN MALI GPU: no lock, shared section or page-table pool: no service\n");
+ 		return;
+@@ -3357,6 +3930,7 @@ RodinMaliStart(void)
+ 		publish_metal_accelerator(service);
+ 	}
+ 	service->release();
+-	IOLog("RODIN MALI GPU: RodinMaliGPU up: page tables 0x%llx + %u MiB, shared 0x%llx, %u groups x %u queues\n",
+-	    table_pa, kTablePool >> 20, sh_pa, gl[4], ((const volatile uint32_t *)(sh_va + 0x1000))[5]);
++	IOLog("RODIN MALI GPU: RodinMaliGPU up: page tables 0x%llx + %u MiB, shared 0x%llx, %u hw CSGs (%u virtual VMs/%u groups) x %u queues%s\n",
++	    table_pa, (table_pages * 4096u) >> 20, sh_pa, gl[4], kMaxVms, kMaxGroups,
++	    ((const volatile uint32_t *)(sh_va + 0x1000))[5], mali_regs ? ", direct MMIO" : "");
+ }

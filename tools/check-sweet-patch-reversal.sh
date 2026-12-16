@@ -5,6 +5,9 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0400-rodin-power-dvfs-and-idle.patch"
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0399-rodin-mali-vm-multiplex-and-fault-fix.patch"
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0398-rodin-kernel-races-and-bugs.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0397-rodin-noexec-reason.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0396-rodin-noexec.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0395-rodin-top.patch"
@@ -564,3 +567,15 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0397 gives the refused exec an exit reason (xnu157 panicked without one).
 git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0397-rodin-noexec-reason.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0397-rodin-noexec-reason.patch"
+# 0398 fixes kernel races (PMIF, GPIO, conn_pages, Wi-Fi), RODIN TOP UB/saturation, UFS log ring, real battery temp.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0398-rodin-kernel-races-and-bugs.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0398-rodin-kernel-races-and-bugs.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN WIFI: conn_pages table full (%u) at 0x%08x' > /dev/null
+# 0399 virtualizes Mali VMs/CSGs (64 VMs/32 groups on 7 AS/8 CSGs), fixes GPU UAF/locks, hardens fault recovery.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0399-rodin-mali-vm-multiplex-and-fault-fix.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0399-rodin-mali-vm-multiplex-and-fault-fix.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: unmapped faulted AS%u for group %u to complete terminate' > /dev/null
+# 0400 adds per-cluster CPU DVFS, GPU/Wi-Fi/display-off idle power savings, and faster boot.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0400-rodin-power-dvfs-and-idle.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0400-rodin-power-dvfs-and-idle.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN CPUFREQ: per-cluster DVFS %s (ceiling %u %%)' > /dev/null

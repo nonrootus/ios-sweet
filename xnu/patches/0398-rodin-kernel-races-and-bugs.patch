@@ -1,0 +1,782 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 64b6b12..bd9bad2 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -80,6 +80,10 @@ void rodin_input_init(void);
+ static vm_offset_t pmif, gpio, topck, perao;
+ static bool rodin_started;
+ static int rodin_sleep_chan;
++static LCK_GRP_DECLARE(rodin_hw_grp, "rodin_hw");
++static LCK_MTX_DECLARE(rodin_pmif_mtx, &rodin_hw_grp);
++static LCK_MTX_DECLARE(rodin_gpio_mtx, &rodin_hw_grp);
++static LCK_MTX_DECLARE(rodin_conn_mtx, &rodin_hw_grp);
+ 
+ /* The DVFS thread owns all frequency requests. A touch or a new display
+  * frame only needs to wake it once when leaving the quiet state. */
+@@ -182,7 +186,7 @@ rodin_pmic_writable(uint8_t sid, uint16_t addr)
+ static uint32_t pmif_last_sta;
+ 
+ static int
+-rodin_pmic_read(uint8_t sid, uint16_t addr, uint8_t *out)
++rodin_pmic_read_locked(uint8_t sid, uint16_t addr, uint8_t *out)
+ {
+ 	uint32_t sta = 0;
+ 	unsigned i;
+@@ -229,9 +233,18 @@ rodin_pmic_read(uint8_t sid, uint16_t addr, uint8_t *out)
+ 	return 0;
+ }
+ 
++static int
++rodin_pmic_read(uint8_t sid, uint16_t addr, uint8_t *out)
++{
++	lck_mtx_lock(&rodin_pmif_mtx);
++	int e = rodin_pmic_read_locked(sid, addr, out);
++	lck_mtx_unlock(&rodin_pmif_mtx);
++	return e;
++}
++
+ /* One byte, as Linux pmif_spmi_write_cmd: IDLE, WDATA, ACC with the write bit, IDLE. */
+ static int
+-rodin_pmic_write(uint8_t sid, uint16_t addr, uint8_t val)
++rodin_pmic_write_locked(uint8_t sid, uint16_t addr, uint8_t val)
+ {
+ 	uint32_t sta = 0;
+ 	unsigned i;
+@@ -266,6 +279,15 @@ rodin_pmic_write(uint8_t sid, uint16_t addr, uint8_t val)
+ 	return (sta & PMIF_STA_ERR) ? EIO : 0;
+ }
+ 
++static int
++rodin_pmic_write(uint8_t sid, uint16_t addr, uint8_t val)
++{
++	lck_mtx_lock(&rodin_pmif_mtx);
++	int e = rodin_pmic_write_locked(sid, addr, val);
++	lck_mtx_unlock(&rodin_pmif_mtx);
++	return e;
++}
++
+ static void
+ rodin_wait_ms(uint32_t ms)
+ {
+@@ -307,8 +329,6 @@ rodin_touch_diag(void)
+ 	rodin_log_pin("touch reset", 134);
+ }
+ 
+-static volatile bool rodin_pmif_hold;      /* set by the Wi-Fi thread while it uses the PMIF channel */
+-
+ static void
+ rodin_keys_thread(void *arg, wait_result_t result)
+ {
+@@ -330,10 +350,6 @@ rodin_keys_thread(void *arg, wait_result_t result)
+ 	hid[2] = 1;
+ 	for (;;) {
+ 		uint8_t v = 0;
+-		if (rodin_pmif_hold) {
+-			rodin_wait_ms(20);
+-			continue;
+-		}
+ 		int e = rodin_pmic_read(MT6363_SID, MT6363_TOPSTATUS, &v);
+ 		if (e) {
+ 			if ((errors++ % 500u) == 0) {
+@@ -428,7 +444,9 @@ static void
+ pin_field(uint32_t base, unsigned pin, unsigned per, unsigned bits, uint32_t val)
+ {
+ 	uint32_t off = base + (pin / per) * 0x10u, sh = (pin % per) * bits, mask = ((1u << bits) - 1u) << sh;
++	lck_mtx_lock(&rodin_gpio_mtx);
+ 	wr32(gpio, off, (rd32(gpio, off) & ~mask) | ((val << sh) & mask));
++	lck_mtx_unlock(&rodin_gpio_mtx);
+ }
+ 
+ static void
+@@ -1812,9 +1830,11 @@ i2c_torch_setup(void)
+ 		wr32(b->gate, 0xe04, bit);
+ 	}
+ 	/* GPIO 135 and 136 are the bus in mode 2 */
++	lck_mtx_lock(&rodin_gpio_mtx);
+ 	uint32_t m135 = rd32(gpio, 0x400) >> 28, m136 = rd32(gpio, 0x410) & 0xfu;
+ 	wr32(gpio, 0x400, (rd32(gpio, 0x400) & ~0xf0000000u) | 0x20000000u);
+ 	wr32(gpio, 0x410, (rd32(gpio, 0x410) & ~0xfu) | 2u);
++	lck_mtx_unlock(&rodin_gpio_mtx);
+ 	printf("RODIN TORCH: I2C13 clock gate 0x%x, pins' modes %u %u, TIMING 0x%04x left by LK\n", cg, m135, m136,
+ 	    rd16(b->base, I2C_TIMING));
+ 	/* mt6989-i2c: reset, then 400 kHz, as HyperOS's driver writes them */
+@@ -1844,13 +1864,17 @@ rodin_torch_set(int level)
+ 			return 0;               /* off already: the chip has no power, it would not answer (0383) */
+ 		}
+ 		e = i2c_wr_reg(&i2c_torch, 0x63, 1, 0x80);
++		lck_mtx_lock(&rodin_gpio_mtx);
+ 		wr32(gpio, 0x110, rd32(gpio, 0x110) & ~(1u << 30));
++		lck_mtx_unlock(&rodin_gpio_mtx);
+ 		return e;
+ 	}
+ 	/* GPIO 62: output, high */
++	lck_mtx_lock(&rodin_gpio_mtx);
+ 	wr32(gpio, 0x370, rd32(gpio, 0x370) & ~0x0f000000u);
+ 	wr32(gpio, 0x110, rd32(gpio, 0x110) | (1u << 30));
+ 	wr32(gpio, 0x010, rd32(gpio, 0x010) | (1u << 30));
++	lck_mtx_unlock(&rodin_gpio_mtx);
+ 	delay(2000);
+ 	e = i2c_wrrd(&i2c_torch, 0x63, 8, &was, 1);
+ 	e = e ? e : i2c_wr_reg(&i2c_torch, 0x63, 8, 0x19);
+@@ -1865,7 +1889,9 @@ rodin_torch_set(int level)
+ 		    fault);
+ 	}
+ 	if (e) {
++		lck_mtx_lock(&rodin_gpio_mtx);
+ 		wr32(gpio, 0x110, rd32(gpio, 0x110) & ~(1u << 30));
++		lck_mtx_unlock(&rodin_gpio_mtx);
+ 	}
+ 	return e;
+ }
+@@ -2048,11 +2074,13 @@ static int
+ rodin_pmic_update(uint8_t sid, uint16_t addr, uint8_t mask, uint8_t val, const char *what)
+ {
+ 	uint8_t old = 0, now = 0;
+-	int e = rodin_pmic_read(sid, addr, &old);
++	lck_mtx_lock(&rodin_pmif_mtx);
++	int e = rodin_pmic_read_locked(sid, addr, &old);
+ 	if (e == 0 && (old & mask) != val) {
+-		e = rodin_pmic_write(sid, addr, (uint8_t)((old & ~mask) | val));
++		e = rodin_pmic_write_locked(sid, addr, (uint8_t)((old & ~mask) | val));
+ 	}
+-	(void)rodin_pmic_read(sid, addr, &now);
++	(void)rodin_pmic_read_locked(sid, addr, &now);
++	lck_mtx_unlock(&rodin_pmif_mtx);
+ 	printf("RODIN WIFI: PMIC %s 0x%04x: 0x%02x -> 0x%02x (err %d)\n", what, addr, old, now, e);
+ 	return e;
+ }
+@@ -2441,28 +2469,48 @@ static const uint32_t rodin_conn_cmdbt[1024] = {
+ static struct {
+ 	uint32_t pa;
+ 	vm_offset_t va;
+-} rodin_conn_pages[64];
++} rodin_conn_pages[256];
+ 
+ /* One permanent 4 KiB mapping per page of the connectivity block (io_map entries cannot be freed). */
+ static vm_offset_t
+ rodin_conn_va(uint32_t pa)
+ {
+ 	uint32_t page = pa & ~0xfffu;
++	uint32_t cap = (uint32_t)(sizeof(rodin_conn_pages) / sizeof(rodin_conn_pages[0]));
++	for (uint32_t i = 0; i < cap; i++) {
++		vm_offset_t va = __atomic_load_n(&rodin_conn_pages[i].va, __ATOMIC_ACQUIRE);
++		if (!va) {
++			break;
++		}
++		if (rodin_conn_pages[i].pa == page) {
++			return va + (pa & 0xfffu);
++		}
++	}
++	lck_mtx_lock(&rodin_conn_mtx);
+ 	uint32_t i = 0;
+-	for (; i < sizeof(rodin_conn_pages) / sizeof(rodin_conn_pages[0]) && rodin_conn_pages[i].va; i++) {
++	for (; i < cap && rodin_conn_pages[i].va; i++) {
+ 		if (rodin_conn_pages[i].pa == page) {
+-			return rodin_conn_pages[i].va + (pa & 0xfffu);
++			vm_offset_t va = rodin_conn_pages[i].va;
++			lck_mtx_unlock(&rodin_conn_mtx);
++			return va + (pa & 0xfffu);
+ 		}
+ 	}
+-	if (i == sizeof(rodin_conn_pages) / sizeof(rodin_conn_pages[0])) {
++	if (i == cap) {
++		lck_mtx_unlock(&rodin_conn_mtx);
++		static uint32_t full_logs;
++		if (full_logs++ < 4) {
++			printf("RODIN WIFI: conn_pages table full (%u) at 0x%08x\n", cap, pa);
++		}
+ 		return 0;
+ 	}
+ 	vm_offset_t va = ml_io_map(page, 0x1000);
+ 	if (!va) {
++		lck_mtx_unlock(&rodin_conn_mtx);
+ 		return 0;
+ 	}
+ 	rodin_conn_pages[i].pa = page;
+-	rodin_conn_pages[i].va = va;
++	__atomic_store_n(&rodin_conn_pages[i].va, va, __ATOMIC_RELEASE);
++	lck_mtx_unlock(&rodin_conn_mtx);
+ 	return va + (pa & 0xfffu);
+ }
+ 
+@@ -2614,7 +2662,9 @@ rodin_wifi_conninfra_rest(vm_offset_t spi, vm_offset_t sema, vm_offset_t sram, v
+ 	    e0[0], e0[1], e0[2], e0[3], v1 ? "valid" : "INVALID", e1[0], e1[1], e1[2], e1[3]);
+ 	bad += rodin_conn_run("A-die part 2", CONN_TABLE(rodin_conn_adie_part2), spi, sema, true);
+ 	rodin_conn_sema_put(sema, CONN_SEMA_RFSPI);
++	lck_mtx_lock(&rodin_gpio_mtx);
+ 	rodin_mask32(gpio, 0x480, 0x100000, 0x700000);          /* A-die to conn mode (GPIO 197 mode 1) */
++	lck_mtx_unlock(&rodin_gpio_mtx);
+ 	bad += rodin_conn_run("sleep mode 3", CONN_TABLE(rodin_conn_sleep3), spi, sema, false);
+ 	bad += rodin_conn_run("AFE WBG calibration", CONN_TABLE(rodin_conn_afe_cal), spi, sema, false);
+ 	bad += rodin_conn_run("PLL", CONN_TABLE(rodin_conn_pll), spi, sema, false);
+@@ -2708,12 +2758,9 @@ rodin_wifi_wf_on(void)
+ {
+ 	uint32_t v = 0;
+ 	/* Wi-Fi supplies: VANT18, VCN33_1, VCN33_2 on (voltages as set: 1.8 V, 0x0d) */
+-	rodin_pmif_hold = true;
+-	rodin_wait_ms(60);
+ 	(void)rodin_pmic_update(MT6368_SID, MT6368_VANT18_EN, 0x03, 0x01, "VANT18 on");
+ 	(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_1_EN, 0x03, 0x01, "VCN33_1 on");
+ 	(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_2_EN, 0x03, 0x01, "VCN33_2 on");
+-	rodin_pmif_hold = false;
+ 	delay(1000);
+ 	/* conn_infra wake-up for Wi-Fi */
+ 	rodin_conn_wr(0x180601a4, rodin_conn_rd(0x180601a4) | 1u);
+@@ -3519,9 +3566,11 @@ rodin_wifi_adie(void)
+ 	/* A-die: clock type 2 (52 MHz co-clock) for the firmware */
+ 	wr32(sram, 0x3800 + 0x3c, 2);
+ 	/* CONN_WF_CTRL2 (GPIO 197) to GPIO mode, output high (52 MHz) */
++	lck_mtx_lock(&rodin_gpio_mtx);
+ 	rodin_mask32(gpio, 0x480, 0, 0x700000);
+ 	wr32(gpio, 0x160, rd32(gpio, 0x160) | (1u << 5));
+ 	wr32(gpio, 0x060, rd32(gpio, 0x060) | (1u << 5));
++	lck_mtx_unlock(&rodin_gpio_mtx);
+ 	/* A-die dig_top_ck on, A-die reset off */
+ 	wr32(wt, 0x120, rd32(wt, 0x120) | 1u);
+ 	bool ck = rodin_poll_bit(wt, 0x120, 1, 0, 100, 5);
+@@ -3586,8 +3635,10 @@ rodin_wifi_power_on(void)
+ 		printf("RODIN WIFI: PMIC VS2 voter 0x%02x, VBOCK0 0x%02x\n", vs2, vbock);
+ 		delay(1000);
+ 		/* D-die <-> A-die interface pins (GPIO 192..202 mode 1), driving 001, no pull */
++		lck_mtx_lock(&rodin_gpio_mtx);
+ 		wr32(gpio, 0x480, (rd32(gpio, 0x480) & ~0x77777777u) | 0x11111111u);
+ 		wr32(gpio, 0x490, (rd32(gpio, 0x490) & ~0x777u) | 0x111u);
++		lck_mtx_unlock(&rodin_gpio_mtx);
+ 		wr32(iocfg, 0x000, (rd32(iocfg, 0x000) & ~0x3fff8fffu) | 0x09248249u);
+ 		wr32(iocfg, 0x070, rd32(iocfg, 0x070) & ~0xau);
+ 		/* "conn_infra_on" power domain (SPM), as consys_conninfra_on_power_ctrl_mt6899_gen */
+@@ -3653,10 +3704,7 @@ rodin_wifi_thread(void *arg, wait_result_t result)
+ 	(void)result;
+ 	rodin_wait_ms(15000);
+ 	if ((what & 1) && rodin_wifi_places()) {
+-		rodin_pmif_hold = true;
+-		rodin_wait_ms(60);              /* a keys read in flight ends */
+ 		rodin_wifi_power_on();
+-		rodin_pmif_hold = false;
+ 	}
+ 	if (!(what & 2)) {
+ 		return;
+@@ -5131,10 +5179,7 @@ static uint32_t
+ rodin_vcore_now(void)                   /* uV as asked of the PMIC, 0: not read */
+ {
+ 	uint8_t v = 0;
+-	rodin_pmif_hold = true;
+-	rodin_wait_ms(60);              /* a keys read in flight ends */
+ 	int e = rodin_pmic_read(MT6363_SID, MT6363_VBUCK2_VOSEL, &v);
+-	rodin_pmif_hold = false;
+ 	return e ? 0 : v * 6250u;
+ }
+ 
+diff --git a/bsd/dev/rodin_wifi_station.c b/bsd/dev/rodin_wifi_station.c
+index 8021ccb..2d294ce 100644
+--- a/bsd/dev/rodin_wifi_station.c
++++ b/bsd/dev/rodin_wifi_station.c
+@@ -47,7 +47,7 @@ extern _Bool nord2_wifi_ios_register(void);
+ #define RWS_BMC         5
+ #define RWS_WLAN        6
+ #define RWS_SPE         24
+-#define RWS_TXQ         8
++#define RWS_TXQ         64
+ #define RWS_EAPOLQ      4
+ 
+ LCK_GRP_DECLARE(rws_grp, "rodinwifi");
+@@ -223,8 +223,9 @@ rws_ethernet(uint8_t *e, size_t n)
+ 		}
+ 		return;
+ 	}
+-	if (rws.linked && ((e[12] << 8) | e[13]) >= 0x600) {
+-		if (nord2_wifi_ifnet_receive(rws.generation, e, n) == 0) {
++	if (__atomic_load_n(&rws.linked, __ATOMIC_ACQUIRE) && ((e[12] << 8) | e[13]) >= 0x600) {
++		uint64_t gen = __atomic_load_n(&rws.generation, __ATOMIC_ACQUIRE);
++		if (nord2_wifi_ifnet_receive(gen, e, n) == 0) {
+ 			pr.rx_data++;
+ 		} else {
+ 			pr.rx_drop++;
+@@ -380,7 +381,8 @@ rws_until(volatile uint8_t *flag8, volatile unsigned *flag, uint32_t ms)
+ 		if ((flag8 && *flag8) || (flag && *flag)) {
+ 			return true;
+ 		}
+-		if (pr.deauth || rws.join_cancel || rws.leave) {
++		if (pr.deauth || __atomic_load_n(&rws.join_cancel, __ATOMIC_ACQUIRE) ||
++		    __atomic_load_n(&rws.leave, __ATOMIC_ACQUIRE)) {
+ 			return false;
+ 		}
+ 		if (!rws_pump()) {
+@@ -1008,7 +1010,8 @@ rws_join(void)
+ 	}
+ 	bzero(&q, sizeof(q));
+ 	uint64_t end = now_us() + 6000000;
+-	while (now_us() < end && !pr.deauth && !rws.join_cancel && !rws.leave) {
++	while (now_us() < end && !pr.deauth && !__atomic_load_n(&rws.join_cancel, __ATOMIC_ACQUIRE) &&
++	    !__atomic_load_n(&rws.leave, __ATOMIC_ACQUIRE)) {
+ 		int r = rws_eapol_step(gen);
+ 		if (r == 1) {
+ 			printf("RODIN WIFI STA: 4-way handshake DONE, keys installed\n");
+@@ -1030,8 +1033,11 @@ rws_join(void)
+ static void
+ rws_leave(unsigned involuntary)
+ {
+-	rws.linked = 0;
+-	(void)nord2_wifi_ifnet_link(rws.generation, 0);
++	lck_mtx_lock(&rws_mtx);
++	__atomic_store_n(&rws.linked, 0u, __ATOMIC_RELEASE);
++	uint64_t gen = rws.generation;
++	lck_mtx_unlock(&rws_mtx);
++	(void)nord2_wifi_ifnet_link(gen, 0);
+ 	if (!involuntary) {
+ 		uint8_t f[26];
+ 		unsigned pid = 0;
+@@ -1047,11 +1053,11 @@ rws_leave(unsigned involuntary)
+ 	nwp_cancel(&pr.wpa);
+ 	rws_retire(&rws_target);
+ 	lck_mtx_lock(&rws_mtx);
+-	rws.joined = 0;
++	__atomic_store_n(&rws.joined, 0u, __ATOMIC_RELEASE);
+ 	rws.snap.phase = NJS_IDLE;
+ 	rws.snap.data_ready = rws.snap.ptk_ready = rws.snap.gtk_ready = rws.snap.associated = 0;
+ 	rws.snap.involuntary = involuntary;
+-	rws.txc = 0;
++	__atomic_store_n(&rws.txc, 0u, __ATOMIC_RELEASE);
+ 	lck_mtx_unlock(&rws_mtx);
+ 	printf("RODIN WIFI STA: left the network (%s); %u frames in, %u out, %u dropped, %u not sent\n",
+ 	    involuntary ? "the network or the firmware" : "asked", pr.rx_data, pr.tx_data, pr.rx_drop, pr.tx_fail);
+@@ -1111,10 +1117,11 @@ rws_worker(void *arg, wait_result_t wr)
+ 		if (start) {
+ 			rws.join_queued = 0;
+ 			rws.join_active = 1;
+-			rws.join_cancel = 0;
+-			rws.leave = 0;
+-			rws.generation = rws.generation % 250 + 1;
+-			rws.snap.native_generation = rws.generation;
++			__atomic_store_n(&rws.join_cancel, 0u, __ATOMIC_RELEASE);
++			__atomic_store_n(&rws.leave, 0u, __ATOMIC_RELEASE);
++			uint64_t next_gen = rws.generation % 250 + 1;
++			__atomic_store_n(&rws.generation, next_gen, __ATOMIC_RELEASE);
++			rws.snap.native_generation = next_gen;
+ 			rws.snap.involuntary = 0;
+ 		}
+ 		lck_mtx_unlock(&rws_mtx);
+@@ -1125,11 +1132,12 @@ rws_worker(void *arg, wait_result_t wr)
+ 			lck_mtx_unlock(&rws_mtx);
+ 			if (r == 0 && !canceled) {
+ 				lck_mtx_lock(&rws_mtx);
+-				rws.joined = 1;
++				__atomic_store_n(&rws.joined, 1u, __ATOMIC_RELEASE);
+ 				rws.snap.phase = NJS_AUTHORIZED;
+ 				rws.snap.result = 1;
+ 				rws.snap.ptk_ready = rws.snap.gtk_ready = pr.security != SW_SECURITY_OPEN;
+ 				rws.snap.data_ready = 1;
++				uint64_t gen = rws.generation;
+ 				lck_mtx_unlock(&rws_mtx);
+ 				uint8_t pm[12] = { RWS_BSS, pr.dtim, (uint8_t)pr.aid, (uint8_t)(pr.aid >> 8),
+ 					           (uint8_t)pr.beacon_interval, (uint8_t)(pr.beacon_interval >> 8), 0, 0, 1, 0, 0, 0 };
+@@ -1138,8 +1146,10 @@ rws_worker(void *arg, wait_result_t wr)
+ 				(void)rws_cmd(0x05, cam, sizeof(cam), "power save mode");
+ 				printf("RODIN WIFI STA: firmware told: connected (DTIM %u, AID %u, beacon %u TU), awake\n", pr.dtim, pr.aid,
+ 				    pr.beacon_interval);
+-				rws.linked = 1;
+-				int e = nord2_wifi_ifnet_link(rws.generation, 1);
++				lck_mtx_lock(&rws_mtx);
++				__atomic_store_n(&rws.linked, 1u, __ATOMIC_RELEASE);
++				lck_mtx_unlock(&rws_mtx);
++				int e = nord2_wifi_ifnet_link(gen, 1);
+ 				printf("RODIN WIFI STA: CONNECTED; the interface is up (%d)\n", e);
+ 				rws_notice(NJS_JOINED);
+ 			} else {
+@@ -1154,35 +1164,48 @@ rws_worker(void *arg, wait_result_t wr)
+ 				lck_mtx_unlock(&rws_mtx);
+ 			}
+ 		}
+-		if (rws.joined) {
+-			if (pr.deauth || pr.lost || rws.leave) {
+-				unsigned inv = !rws.leave;
++		lck_mtx_lock(&rws_mtx);
++		bool is_joined = rws.joined != 0;
++		bool req_leave = rws.leave != 0;
++		bool retire_now = false;
++		uint64_t cur_gen = rws.generation;
++		if (is_joined && !pr.deauth && !pr.lost && !req_leave && rws.retire_due) {
++			rws.retire_due = 0;
++			retire_now = true;
++		}
++		lck_mtx_unlock(&rws_mtx);
++		if (is_joined) {
++			if (pr.deauth || pr.lost || req_leave) {
++				unsigned inv = !req_leave;
+ 				rws_leave(inv);
+ 				rws_notice(NJS_LEFT);
+ 				rws_notice(NJS_RETIRED);
+ 				lck_mtx_lock(&rws_mtx);
+ 				rws.join_active = 0;
+-				rws.leave = 0;
++				__atomic_store_n(&rws.leave, 0u, __ATOMIC_RELEASE);
+ 				lck_mtx_unlock(&rws_mtx);
+ 			} else {
+-				(void)rws_eapol_step(rws.generation);
++				(void)rws_eapol_step(cur_gen);
+ 				rws_send_queue();
+-				if (rws.retire_due) {
+-					rws.retire_due = 0;
++				if (retire_now) {
+ 					rws_notice(NJS_RETIRED);
+ 				}
+ 			}
+ 		}
+ 		unsigned got = rws_pump();
++		lck_mtx_lock(&rws_mtx);
++		bool joined_now = rws.joined != 0;
++		unsigned pending_tx = rws.txc;
++		lck_mtx_unlock(&rws_mtx);
+ 		if (now_us() > stats) {
+ 			stats = now_us() + 30000000;
+-			if (rws.joined) {
++			if (joined_now) {
+ 				printf("RODIN WIFI STA: link: %u frames in, %u out, %u dropped, %u not sent\n", pr.rx_data,
+ 				    pr.tx_data, pr.rx_drop, pr.tx_fail);
+ 			}
+ 		}
+-		if (!got && !rws.txc) {
+-			rws_nap(rws.joined ? 2 : 20);
++		if (!got && !pending_tx) {
++			rws_nap(joined_now ? 2 : 20);
+ 		}
+ 	}
+ }
+@@ -1265,7 +1288,7 @@ nord2_wifi_power_set(unsigned on)
+ 		rws.powered = on;
+ 		rws.power_epoch++;
+ 		if (!on && (rws.joined || rws.join_active)) {
+-			rws.leave = 1;
++			__atomic_store_n(&rws.leave, 1u, __ATOMIC_RELEASE);
+ 		}
+ 	}
+ 	lck_mtx_unlock(&rws_mtx);
+@@ -1383,7 +1406,7 @@ nord2_wifi_join_enqueue(const struct niwj_request *r, void *cookie, uint64_t epo
+ 		rc = 2;
+ 	} else {
+ 		if (rws.joined) {
+-			rws.leave = 1;          /* the old network first; this one queues behind it */
++			__atomic_store_n(&rws.leave, 1u, __ATOMIC_RELEASE);          /* the old network first; this one queues behind it */
+ 		}
+ 		rws.req = *r;
+ 		rws.join_cookie = cookie;
+@@ -1431,7 +1454,7 @@ nord2_wifi_join_cancel(uint64_t ticket)
+ 		if (rws.joined) {
+ 			rws.retire_due = 1;     /* authorized: delivery ends, the link stays */
+ 		} else {
+-			rws.join_cancel = 1;
++			__atomic_store_n(&rws.join_cancel, 1u, __ATOMIC_RELEASE);
+ 		}
+ 	}
+ 	lck_mtx_unlock(&rws_mtx);
+@@ -1444,8 +1467,8 @@ nord2_wifi_join_disconnect(void)
+ {
+ 	lck_mtx_lock(&rws_mtx);
+ 	if (rws.joined || rws.join_active) {
+-		rws.leave = 1;
+-		rws.linked = 0;
++		__atomic_store_n(&rws.leave, 1u, __ATOMIC_RELEASE);
++		__atomic_store_n(&rws.linked, 0u, __ATOMIC_RELEASE);
+ 	}
+ 	lck_mtx_unlock(&rws_mtx);
+ 	thread_wakeup((event_t)&rws);
+@@ -1476,7 +1499,10 @@ nord2_wifi_join_card_inventory(struct niwc_manifest *out)
+ 	if (!out) {
+ 		return -1;
+ 	}
+-	if (!rws.up) {
++	lck_mtx_lock(&rws_mtx);
++	bool up = rws.up != 0;
++	lck_mtx_unlock(&rws_mtx);
++	if (!up) {
+ 		return 1;
+ 	}
+ 	bzero(out, sizeof(*out));
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index a378aac..d4083d4 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -701,6 +701,7 @@ sweet_ufs_init(void)
+ 
+ static char sweet_log_ring[SWEET_LOG_SIZE];
+ static uint64_t _Atomic sweet_log_total;
++static uint64_t _Atomic sweet_log_committed;
+ static int sweet_log_chan;
+ static uint32_t sweet_log_secs = SWEET_LOG_SECS;
+ 
+@@ -717,6 +718,11 @@ sweet_log_append(const char *c, int size)
+ 	for (int i = 0; i < size; i++) {
+ 		sweet_log_ring[(at + (uint64_t)i) % SWEET_LOG_SIZE] = c[i];
+ 	}
++	uint64_t end = at + (uint64_t)size;
++	for (unsigned spin = 0; spin < 10000u && os_atomic_load(&sweet_log_committed, acquire) < at; spin++) {
++		__asm__ volatile ("yield");
++	}
++	(void)os_atomic_max(&sweet_log_committed, end, release);
+ }
+ 
+ /*
+@@ -729,7 +735,10 @@ uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+ uint32_t
+ sweet_log_copy(uint64_t *pos, char *out, uint32_t max)
+ {
+-	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
++	uint64_t total = os_atomic_load(&sweet_log_committed, acquire);
++	if (total <= *pos) {
++		return 0;
++	}
+ 	if (total - *pos > SWEET_LOG_SIZE) {
+ 		*pos = total - SWEET_LOG_SIZE;
+ 	}
+@@ -746,7 +755,7 @@ uint64_t sweet_log_position(void);
+ uint64_t
+ sweet_log_position(void)
+ {
+-	return os_atomic_load(&sweet_log_total, relaxed);
++	return os_atomic_load(&sweet_log_committed, acquire);
+ }
+ 
+ struct sweet_log_header {
+@@ -801,8 +810,8 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, base);
+ 	for (;;) {
+ 		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (int)sweet_log_secs);
+-		uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
+-		if (total == flushed) {
++		uint64_t total = os_atomic_load(&sweet_log_committed, acquire);
++		if (total <= flushed) {
+ 			continue;
+ 		}
+ 		uint64_t pos = total - flushed >= SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : flushed;
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index ca55759..b9cc62f 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -33,7 +33,8 @@ private:
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+-	    bool capable, bool charging, bool full, bool measured, bool currentValid);
++	    bool capable, bool charging, bool full, bool measured, bool currentValid,
++	    unsigned dk = 0);
+ 	void poll(void);
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+@@ -101,7 +102,8 @@ SweetBattery::putBool(const char *key, bool value)
+ 
+ void
+ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+-    bool capable, bool charging, bool full, bool measured, bool currentValid)
++    bool capable, bool charging, bool full, bool measured, bool currentValid,
++    unsigned dk)
+ {
+ 	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
+ 	const unsigned capacity = (5020u * percent + 50u) / 100u;
+@@ -124,12 +126,17 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	putNumber("AppleRawMaxCapacity", 5020);
+ 	putNumber("DesignCapacity", 5020);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+-	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+-	putNumber("Temperature", 2500);
++	/* iOS battery convention: centidegrees C; use fuel-gauge decikelvin when valid. */
++	bool tempValid = (dk >= 2500u && dk <= 3600u);
++	int32_t tempCentiC = tempValid ? ((int32_t)dk - 2731) * 10 : 2500;
++	if (tempCentiC < 0) {
++		tempCentiC = 0;
++	}
++	putNumber("Temperature", (UInt32)tempCentiC);
+ 	putBool("SweetBatteryHardwareSampleValid", measured);
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+-	putBool("SweetBatterySOCEstimated", measured);
+-	putBool("SweetBatteryTemperatureEstimated", true);
++	putBool("SweetBatterySOCEstimated", measured && !fRodin);
++	putBool("SweetBatteryTemperatureEstimated", !tempValid);
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+ 
+@@ -217,7 +224,7 @@ SweetBattery::poll(void)
+ 		if (rodin_battery_read(&pct, &mv, &ma, &dk) == 0) {
+ 			bool charging = ma > 20;
+ 			bool external = charging || (pct >= 100 && ma > -50);
+-			publish(pct, mv, ma, external, external, charging, external && pct >= 100, true, true);
++			publish(pct, mv, ma, external, external, charging, external && pct >= 100, true, true, dk);
+ 		} else {
+ 			publish(100, 4200, 0, true, true, false, true, false, false);
+ 		}
+diff --git a/osfmk/kern/rodin_top.c b/osfmk/kern/rodin_top.c
+index 6c881b3..5aa6e65 100644
+--- a/osfmk/kern/rodin_top.c
++++ b/osfmk/kern/rodin_top.c
+@@ -25,6 +25,7 @@ extern int proc_pid(void *p);
+ extern uint32_t rodin_cpu_pct_now;      /* bsd/dev/rodin_input.c: the CPU frequency asked for last, per cent */
+ 
+ void rodin_top_start(void);
++void rodin_cpu_idle_times(uint64_t out[8]);
+ 
+ #define RT_TASKS   384
+ #define RT_THREADS 256
+@@ -34,8 +35,10 @@ void rodin_top_start(void);
+ struct rt_prev {
+ 	uint64_t id;
+ 	uint64_t t;
++	uint32_t gen;
+ };
+ static struct rt_prev rt_task[RT_TASKS], rt_thr[RT_THREADS];
++static uint32_t rt_gen;
+ static uint64_t rt_idle[MAX_SCHED_CPUS];
+ static uint32_t rt_seconds = 10;
+ 
+@@ -47,27 +50,39 @@ struct rt_top {
+ 	uintptr_t ret[4];
+ };
+ 
+-/* the delta since the last report for key id; the table forgets when full (the first report of a newcomer then counts its
+- * whole life, marked by a "+") */
++/* the delta since the last report for key id; stale entries not seen in the previous report are recycled so the
++ * fixed table does not saturate as short-lived processes and kernel threads churn */
+ static uint64_t
+-rt_delta(struct rt_prev *tab, unsigned n, uint64_t id, uint64_t now_t, bool *fresh)
++rt_delta(struct rt_prev *tab, unsigned n, uint64_t id, uint64_t now_t, uint32_t gen, bool *fresh)
+ {
+ 	unsigned h = (unsigned)(id * 2654435761u) % n;
++	struct rt_prev *avail = NULL;
+ 	for (unsigned i = 0; i < n; i++) {
+ 		struct rt_prev *e = &tab[(h + i) % n];
+ 		if (e->id == id) {
+ 			uint64_t d = now_t >= e->t ? now_t - e->t : 0;
+ 			e->t = now_t;
++			e->gen = gen;
+ 			*fresh = false;
+ 			return d;
+ 		}
+ 		if (e->id == 0) {
+-			e->id = id;
+-			e->t = now_t;
+-			*fresh = true;
+-			return now_t;
++			if (!avail) {
++				avail = e;
++			}
++			break;
++		}
++		if (!avail && (uint32_t)(gen - e->gen) > 1u) {
++			avail = e;
+ 		}
+ 	}
++	if (avail) {
++		avail->id = id;
++		avail->t = now_t;
++		avail->gen = gen;
++		*fresh = true;
++		return now_t;
++	}
+ 	*fresh = true;
+ 	return 0;
+ }
+@@ -90,10 +105,20 @@ static void
+ rt_frames(thread_t th, uintptr_t ret[4])
+ {
+ 	vm_offset_t lo = th->kernel_stack, hi = lo + kernel_stack_size;
+-	if (!lo || !th->machine.kstackptr || th == current_thread()) {
++	if (th == current_thread()) {
++		return;
++	}
++	if (!lo || !th->machine.kstackptr) {
++		if (th->continuation != THREAD_CONTINUE_NULL) {
++			ret[0] = VM_KERNEL_UNSLIDE((uintptr_t)th->continuation);
++		}
+ 		return;
+ 	}
+-	const arm_kernel_saved_state_t *ss = &((thread_kernel_state_t)th->machine.kstackptr)->machine.ss;
++	uintptr_t ks = (uintptr_t)th->machine.kstackptr;
++	if (ks < lo || ks + sizeof(struct thread_kernel_state) > hi || (ks & 7u)) {
++		return;
++	}
++	const arm_kernel_saved_state_t *ss = &((thread_kernel_state_t)ks)->machine.ss;
+ 	uintptr_t fp = (uintptr_t)ss->fp;
+ 	ret[0] = VM_KERNEL_UNSLIDE(ss->lr);
+ 	for (unsigned k = 1; k < 4; k++) {
+@@ -110,6 +135,25 @@ rt_frames(thread_t th, uintptr_t ret[4])
+ 	}
+ }
+ 
++void
++rodin_cpu_idle_times(uint64_t out[8])
++{
++	for (unsigned c = 0; c < 8; c++) {
++		out[c] = 0;
++		if (c >= MAX_SCHED_CPUS) {
++			continue;
++		}
++		processor_t pr = processor_array[c];
++		if (pr == PROCESSOR_NULL) {
++			continue;
++		}
++		struct recount_usage u;
++		uint64_t idle = 0;
++		recount_processor_usage(&pr->pr_recount, &u, &idle);
++		out[c] = idle;
++	}
++}
++
+ static void
+ rt_report(uint64_t span_mach)
+ {
+@@ -118,6 +162,7 @@ rt_report(uint64_t span_mach)
+ 	bzero(topk, sizeof(topk));
+ 	uint64_t all = 0, kall = 0;
+ 	unsigned ntasks = 0;
++	uint32_t gen = ++rt_gen;
+ 
+ 	lck_mtx_lock(&tasks_threads_lock);
+ 	task_t task;
+@@ -125,7 +170,7 @@ rt_report(uint64_t span_mach)
+ 		struct recount_times_mach tm = recount_task_times(task);
+ 		uint64_t t = tm.rtm_user + tm.rtm_system;
+ 		bool fresh;
+-		uint64_t d = rt_delta(rt_task, RT_TASKS, task->task_uniqueid + 1, t, &fresh);
++		uint64_t d = rt_delta(rt_task, RT_TASKS, task->task_uniqueid + 1, t, gen, &fresh);
+ 		all += d;
+ 		ntasks++;
+ 		void *p = get_bsdtask_info(task);
+@@ -148,7 +193,7 @@ rt_report(uint64_t span_mach)
+ 			continue;       /* 0396: the processors' idle threads (xnu156 listed them as the busiest) */
+ 		}
+ 		bool fresh;
+-		uint64_t d = rt_delta(rt_thr, RT_THREADS, th->thread_id, recount_thread_time_mach(th), &fresh);
++		uint64_t d = rt_delta(rt_thr, RT_THREADS, th->thread_id, recount_thread_time_mach(th), gen, &fresh);
+ 		if (d > topk[RT_TOPK - 1].dt) {
+ 			struct rt_top x = { .dt = d, .pid = fresh, .tid = th->thread_id };
+ 			/* only a waiting thread, locked: its stack and saved state stay put while we read them */
+@@ -180,21 +225,25 @@ rt_report(uint64_t span_mach)
+ 		uint64_t di = idle >= rt_idle[c] ? idle - rt_idle[c] : 0;
+ 		rt_idle[c] = idle;
+ 		uint64_t pct = span_mach ? 100 - MIN(100, di * 100 / span_mach) : 0;
+-		at += (size_t)snprintf(busy + at, sizeof(busy) - at, " %llu", pct);
++		if (at < sizeof(busy)) {
++			at += (size_t)snprintf(busy + at, sizeof(busy) - at, " %llu", pct);
++		}
+ 	}
+-	absolutetime_to_nanoseconds(all, &ms);
++	uint64_t all_ns = 0, kall_ns = 0;
++	absolutetime_to_nanoseconds(all, &all_ns);
++	absolutetime_to_nanoseconds(kall, &kall_ns);
+ 	printf("RODIN TOP: %llu ms, CPU busy %%:%s, all processes %llu ms (kernel_task %llu), %u tasks, CPU at %u %%\n",
+-	    span_ms, busy, ms / NSEC_PER_MSEC, (absolutetime_to_nanoseconds(kall, &ms), ms / NSEC_PER_MSEC), ntasks,
++	    span_ms, busy, all_ns / NSEC_PER_MSEC, kall_ns / NSEC_PER_MSEC, ntasks,
+ 	    rodin_cpu_pct_now);
+-	char line[RT_TOPP * 32 + 1];
++	char line[RT_TOPP * 32 + 1] = "";
+ 	at = 0;
+ 	for (unsigned i = 0; i < RT_TOPP && topp[i].dt; i++) {
+ 		absolutetime_to_nanoseconds(topp[i].dt, &ms);
+-		at += (size_t)snprintf(line + at, sizeof(line) - at, " %s[%d]%s %llu", topp[i].name, topp[i].pid,
+-		    topp[i].tid ? "+" : "", ms / NSEC_PER_MSEC);
+ 		if (at >= sizeof(line)) {
+ 			break;
+ 		}
++		at += (size_t)snprintf(line + at, sizeof(line) - at, " %s[%d]%s %llu", topp[i].name, topp[i].pid,
++		    topp[i].tid ? "+" : "", ms / NSEC_PER_MSEC);
+ 	}
+ 	printf("RODIN TOP PROC ms:%s\n", line);
+ 	for (unsigned i = 0; i < RT_TOPK && topk[i].dt; i++) {

@@ -1,0 +1,436 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 02d2123..96ecfd2 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -1553,7 +1553,7 @@ rodin_touch_thread(void *arg, wait_result_t result)
+ 
+ /* ---- Battery: TI bq28z610 fuel gauge on I2C10, read only ------------------------------------ */
+ /*
+- * rodin_battery_read() is called by SweetBattery (boot-arg rodinbattery=1) every 30 s. The gauge
++ * rodin_battery_read() is called by SweetBattery (boot-arg rodinbattery=1) every 5 s. The gauge
+  * sits at 0x55 on i2c@11280000 (I2C10, MediaTek "mt6989-i2c" v2 registers). The bus is used as the
+  * bootloader left it: if its timing register is still 0 nothing is sent. Each read is one
+  * write-then-read transaction (command byte, repeated start, 2 bytes) in FIFO mode, polled, as
+@@ -1877,8 +1877,29 @@ SYSCTL_PROC(_kern, OID_AUTO, rodin_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANY
+ 
+ int rodin_battery_read(unsigned *percent, unsigned *mv, int *ma, unsigned *decikelvin);
+ 
++static volatile uint32_t rodin_supply_low;
+ static volatile uint32_t rodin_batt_dk;         /* last battery temperature (0.1 K), for the CPU guard */
+ 
++/* Only limit peak demand with measured low voltage. Require a sustained
++ * recovery so load transients do not oscillate between the two limits. */
++static uint32_t
++rodin_supply_state(uint32_t low, unsigned mv, unsigned soc, unsigned *recovered)
++{
++	if (mv < 3450 || (soc <= 15 && mv < 3570)) {
++		*recovered = 0;
++		return 1;
++	}
++	if (low && mv >= 3680) {
++		if (++*recovered >= 3) {
++			*recovered = 0;
++			return 0;
++		}
++	} else {
++		*recovered = 0;
++	}
++	return low;
++}
++
+ int
+ rodin_battery_read(unsigned *percent, unsigned *mv, int *ma, unsigned *decikelvin)
+ {
+@@ -1913,11 +1934,19 @@ rodin_battery_read(unsigned *percent, unsigned *mv, int *ma, unsigned *decikelvi
+ 	*ma = (int)(int16_t)curr;
+ 	*decikelvin = temp;
+ 	rodin_batt_dk = temp;
+-	if (batt_reads++ % 10 == 0) {
++	static unsigned recovered;
++	uint32_t previous = rodin_supply_low;
++	rodin_supply_low = rodin_supply_state(previous, volt, soc, &recovered);
++	if (previous != rodin_supply_low) {
++		printf("RODIN POWER: low supply %u at %u mV\n", rodin_supply_low, volt);
++	}
++	if (batt_reads++ % 60 == 0) {
++		rodin_charger_log();
++	}
++	{
+ 		int c10 = (int)temp - 2731, a10 = c10 < 0 ? -c10 : c10;
+ 		printf("RODIN BATTERY: %u%%, %u mV, %d mA, %s%d.%d C\n", soc, volt, (int)(int16_t)curr,
+ 		    c10 < 0 ? "-" : "", a10 / 10, a10 % 10);
+-		rodin_charger_log();
+ 	}
+ 	return 0;
+ }
+@@ -3903,7 +3932,10 @@ rodin_gpu_opp_run(void)
+ 			rodin_gpu_gov_heat(&g, (int)rodin_gpu_word(12), rodin_batt_dk);
+ 		}
+ 		const bool was_idle = g.idle;
+-		const uint32_t want = rodin_gpu_gov_row(&g, busy, half);
++		uint32_t want = rodin_gpu_gov_row(&g, busy, half);
++		if (rodin_supply_low) {
++			want = MAX(want, MIN(g.last, g.goal + 4));
++		}
+ 		idles += g.idle && !was_idle;
+ 		if (g.idle != was_idle) {
+ 			rodin_dram_ceiling(g.idle ? DRAM_GEAR_REST : DRAM_GEAR_MAX);
+@@ -4915,7 +4947,8 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 		bool on = rodin_poll_bit(cf_dom(d), 0x8c, 0, 1, 300, 1000);
+ 		printf("RODIN CPUFREQ: domain %u enabled: %d (hw state 0x%x)\n", d, on, rd32(cf_dom(d), 0x8c));
+ 	}
+-	rodin_cpufreq_set(pct, "boot-arg");
++	uint32_t active_pct = rodin_supply_low ? MIN(pct, 70u) : pct;
++	rodin_cpufreq_set(active_pct, "boot-arg");
+ 	rodin_wait_ms(200);
+ 	printf("RODIN CPUFREQ: after: perf state 0x%x / 0x%x / 0x%x, hw state 0x%x / 0x%x / 0x%x, per-core %u %u %u %u %u %u %u %u\n",
+ 	    rd32(cf_dom(0), 0x88), rd32(cf_dom(1), 0x88), rd32(cf_dom(2), 0x88), rd32(cf_dom(0), 0x8c),
+@@ -4923,14 +4956,18 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 	    rd32(cf_hi, 0x6dc), rd32(cf_hi, 0x6e0), rd32(cf_hi, 0x6e4), rd32(cf_hi, 0x6e8), rd32(cf_hi, 0x6ec));
+ 	bool hot = false;
+ 	for (;;) {
+-		rodin_wait_ms(5000);
++		rodin_wait_ms(1000);
+ 		uint32_t dk = rodin_batt_dk;
+-		if (!hot && dk > 3162) {
++		if (dk > 3162) {
+ 			hot = true;
+-			rodin_cpufreq_set(60, "battery above 43 C");
+-		} else if (hot && dk && dk < 3121) {
++		} else if (dk && dk < 3121) {
+ 			hot = false;
+-			rodin_cpufreq_set(pct, "battery below 39 C");
++		}
++		uint32_t wanted = hot ? MIN(pct, 60u) : (rodin_supply_low ? MIN(pct, 70u) : pct);
++		if (active_pct != wanted) {
++			rodin_cpufreq_set(wanted, hot ? "battery above 43 C" :
++			    (rodin_supply_low ? "low battery voltage" : "supply and temperature recovered"));
++			active_pct = wanted;
+ 		}
+ 	}
+ }
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 20d9d47..2ffd615 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -179,6 +179,10 @@ reboot_kernel(int howto, char *message)
+ 	int hostboot_option = 0;
+ 	uint64_t startTime;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	printf("RODIN POWER: shutdown requested, howto 0x%x, uptime ticks %llu\n",
++	    howto, (unsigned long long)mach_absolute_time());
++#endif
+ 	if ((howto & (RB_PANIC | RB_QUICK)) == (RB_PANIC | RB_QUICK)) {
+ 		panic_kernel(howto, message);
+ 	}
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index d41e1c2..34566a8 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -38,6 +38,8 @@
+ #include <sys/mount.h>
+ #include <sys/priv.h>
+ #include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <kern/kalloc.h>
+ #include <sys/systm.h>
+ #include <sys/ubc_internal.h>
+ #include <sys/vnode.h>
+@@ -293,13 +295,17 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+ static uint64_t sweet_sandbox_seen;
+ 
+ /*
+- * Photos on 20H392. Preserve tccd's decision: only the system broker
+- * can issue this class, only the two system Photos clients can redeem
+- * it. This is accounting for a TCC service, never a path grant. The port
++ * System media services on 20H392. Preserve tccd's decision: only the system broker
++ * can issue a service and only the corresponding system clients can
++ * redeem it. This is accounting for a TCC service, never a path grant. The port
+  * does not implement a general sandbox. No extension data goes to logs.
+  */
+ #define RODIN_PHOTO_CLASS "com.apple.tcc.kTCCServicePhotos"
+-#define RODIN_PHOTO_SLOTS 128
++#define RODIN_MUSIC_CLASS "com.apple.tcc.kTCCServiceMediaLibrary"
++/* A single launch can preflight hundreds of services without redeeming
++ * them. Keep the pools independent and recycle expired entries. */
++#define RODIN_PHOTO_SLOTS 512
++enum rodin_service { RODIN_PHOTOS, RODIN_MUSIC, RODIN_SERVICES };
+ static LCK_GRP_DECLARE(rodin_photo_grp, "rodin_photos");
+ static LCK_MTX_DECLARE(rodin_photo_lock, &rodin_photo_grp);
+ 
+@@ -307,11 +313,12 @@ struct rodin_photo_pending {
+ 	char name[33];
+ 	uint64_t expires;
+ };
+-static struct rodin_photo_pending rodin_pending[RODIN_PHOTO_SLOTS];
++static struct rodin_photo_pending rodin_pending[RODIN_SERVICES][RODIN_PHOTO_SLOTS];
++static unsigned rodin_pressure[RODIN_SERVICES];
+ static unsigned rodin_photo_events;
+ 
+ static bool
+-rodin_photo_role(proc_t p, bool broker)
++rodin_photo_role(proc_t p, bool broker, unsigned service)
+ {
+ 	const char *id = csproc_get_identity(p);
+ 	if (!id || !csproc_get_platform_binary(p)) {
+@@ -320,6 +327,9 @@ rodin_photo_role(proc_t p, bool broker)
+ 	if (broker) {
+ 		return strcmp(id, "com.apple.tccd") == 0;
+ 	}
++	if (service == RODIN_MUSIC) {
++		return strcmp(id, "com.apple.Music") == 0 || strcmp(id, "com.apple.iBooks.BooksWidget") == 0;
++	}
+ 	return strcmp(id, "com.apple.assetsd") == 0 ||
+ 	       strcmp(id, "com.apple.mobileslideshow") == 0;
+ }
+@@ -328,17 +338,26 @@ static int
+ rodin_photo_issue(proc_t p, user_addr_t arg)
+ {
+ 	uint64_t args[7], random[2];
+-	char cls[sizeof(RODIN_PHOTO_CLASS)], path[2];
++	char cls[sizeof(RODIN_MUSIC_CLASS)], path[2];
+ 	size_t copied;
+ 	struct rodin_photo_pending entry = {};
+-	if (!proc_is64bit(p) || !rodin_photo_role(p, true)) {
++	if (!proc_is64bit(p) || !rodin_photo_role(p, true, 0)) {
+ 		return ENOENT;
+ 	}
+ 	if (copyin(arg, args, sizeof(args)) || !args[0] || !args[4] ||
+ 	    copyinstr(args[0], cls, sizeof(cls), &copied) ||
+-	    strcmp(cls, RODIN_PHOTO_CLASS) != 0 || args[3] != 0) {
++	    args[3] != 0) {
++		return ENOENT;
++	}
++	unsigned service;
++	if (!strcmp(cls, RODIN_PHOTO_CLASS)) {
++		service = RODIN_PHOTOS;
++	} else if (!strcmp(cls, RODIN_MUSIC_CLASS)) {
++		service = RODIN_MUSIC;
++	} else {
+ 		return ENOENT;
+ 	}
++	struct rodin_photo_pending *pool = rodin_pending[service];
+ 	/* The 20H392 broker uses either generic or a class with "/" as
+ 	 * its service marker. Never interpret that marker as a file path. */
+ 	if (args[1] == 0) {
+@@ -351,29 +370,32 @@ rodin_photo_issue(proc_t p, user_addr_t arg)
+ 	read_random(random, sizeof(random));
+ 	snprintf(entry.name, sizeof(entry.name), "%016llx%016llx", random[0], random[1]);
+ 	uint64_t now = mach_absolute_time(), ttl;
+-	clock_interval_to_absolutetime_interval(60, NSEC_PER_SEC, &ttl);
++	clock_interval_to_absolutetime_interval(15, NSEC_PER_SEC, &ttl);
+ 	entry.expires = now + ttl;
+ 	lck_mtx_lock(&rodin_photo_lock);
+ 	unsigned i;
+ 	for (i = 0; i < RODIN_PHOTO_SLOTS; i++) {
+-		if (rodin_pending[i].expires <= now) {
+-			rodin_pending[i] = entry;
++		if (pool[i].expires <= now) {
++			pool[i] = entry;
+ 			break;
+ 		}
+ 	}
+ 	lck_mtx_unlock(&rodin_photo_lock);
+ 	if (i == RODIN_PHOTO_SLOTS) {
++		if (os_atomic_inc_orig(&rodin_pressure[service], relaxed) < 4) {
++			printf("RODIN MEDIA: service %u full\n", service);
++		}
+ 		return ENOSPC;
+ 	}
+ 	int err = copyout(entry.name, args[4], sizeof(entry.name));
+ 	if (err) {
+ 		lck_mtx_lock(&rodin_photo_lock);
+-		if (memcmp(rodin_pending[i].name, entry.name, sizeof(entry.name)) == 0) {
+-			bzero(&rodin_pending[i], sizeof(entry));
++		if (memcmp(pool[i].name, entry.name, sizeof(entry.name)) == 0) {
++			bzero(&pool[i], sizeof(entry));
+ 		}
+ 		lck_mtx_unlock(&rodin_photo_lock);
+-	} else if (os_atomic_inc_orig(&rodin_photo_events, relaxed) < 24) {
+-		printf("RODIN PHOTOS: tccd issued Photos extension\n");
++	} else if (os_atomic_inc_orig(&rodin_photo_events, relaxed) < 8 || i == 127 || i == 255 || i == 511) {
++		printf("RODIN MEDIA: service %u issued at slot %u\n", service, i);
+ 	}
+ 	return err;
+ }
+@@ -382,8 +404,10 @@ static int
+ rodin_photo_consume(proc_t p, user_addr_t arg)
+ {
+ 	uint64_t args[3], handle;
+-	char name[sizeof(rodin_pending[0].name)];
+-	if (!proc_is64bit(p) || !rodin_photo_role(p, false) ||
++	char name[sizeof(rodin_pending[0][0].name)];
++	unsigned service = rodin_photo_role(p, false, RODIN_PHOTOS) ? RODIN_PHOTOS : RODIN_MUSIC;
++	struct rodin_photo_pending *pool = rodin_pending[service];
++	if (!proc_is64bit(p) || !rodin_photo_role(p, false, service) ||
+ 	    copyin(arg, args, sizeof(args)) || args[1] != sizeof(name) ||
+ 	    !args[0] || !args[2] || copyin(args[0], name, sizeof(name)) || name[sizeof(name) - 1]) {
+ 		return ENOENT;
+@@ -392,9 +416,9 @@ rodin_photo_consume(proc_t p, user_addr_t arg)
+ 	lck_mtx_lock(&rodin_photo_lock);
+ 	unsigned i;
+ 	for (i = 0; i < RODIN_PHOTO_SLOTS; i++) {
+-		if (rodin_pending[i].expires > now &&
+-		    memcmp(name, rodin_pending[i].name, sizeof(name)) == 0) {
+-			bzero(&rodin_pending[i], sizeof(rodin_pending[i]));
++		if (pool[i].expires > now &&
++		    memcmp(name, pool[i].name, sizeof(name)) == 0) {
++			bzero(&pool[i], sizeof(pool[i]));
+ 			break;
+ 		}
+ 	}
+@@ -406,12 +430,101 @@ rodin_photo_consume(proc_t p, user_addr_t arg)
+ 	read_random(&handle, sizeof(handle));
+ 	handle = (handle & 0x7fffffffffffffffULL) | 1;
+ 	int err = copyout(&handle, args[2], sizeof(handle));
+-	if (!err && os_atomic_inc_orig(&rodin_photo_events, relaxed) < 24) {
+-		printf("RODIN PHOTOS: system client consumed Photos extension\n");
++	static unsigned consumed[RODIN_SERVICES];
++	if (!err && os_atomic_inc_orig(&consumed[service], relaxed) < 16) {
++		printf("RODIN MEDIA: service %u received by %s\n", service, csproc_get_identity(p));
+ 	}
+ 	return err;
+ }
+ 
++/* PlugInKit asks for the current extension's own data container. Only
++ * report a canonical UUID directory provided in its existing environment.
++ * This query does not create a directory, set HOME or grant access. */
++static bool
++rodin_plugin_home(const char *path)
++{
++	static const char prefix[] = "/var/mobile/Containers/Data/PluginKitPlugin/";
++	if (strncmp(path, "/private/", 9) == 0) {
++		path += 8;
++	}
++	if (strncmp(path, prefix, sizeof(prefix) - 1) != 0) {
++		return false;
++	}
++	path += sizeof(prefix) - 1;
++	for (unsigned i = 0; i < 36; i++) {
++		char ch = path[i];
++		if (i == 8 || i == 13 || i == 18 || i == 23) {
++			if (ch != '-') {
++				return false;
++			}
++		} else if (!((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F') || (ch >= 'a' && ch <= 'f'))) {
++			return false;
++		}
++	}
++	return path[36] == '\0' || (path[36] == '/' && path[37] == '\0');
++}
++
++static int
++rodin_plugin_container(proc_t p, user_addr_t arg)
++{
++	uint64_t words[5];
++	if (!proc_is64bit(p) || !csproc_get_platform_binary(p) || copyin(arg, words, sizeof(words)) ||
++	    (words[0] && words[0] != (uint64_t)proc_pid(p)) || words[1] || !words[2] || words[3] < 2) {
++		return ENOENT;
++	}
++	vnode_t vp = proc_getexecutablevnode(p);
++	if (!vp) {
++		return ENOENT;
++	}
++	char exe[MAXPATHLEN];
++	int count = sizeof(exe);
++	int rc = vn_getpath(vp, exe, &count);
++	vnode_put(vp);
++	bool plugin = false;
++	if (!rc) {
++		for (const char *q = exe; *q; q++) {
++			if (*q == '.' && strncmp(q, ".appex/", 7) == 0) {
++				plugin = true;
++				break;
++			}
++		}
++	}
++	if (!plugin) {
++		return ENOENT;
++	}
++	int n = p->p_argslen;
++	user_addr_t end = p->user_stack;
++	if (n <= 0 || n > 65536 || end < (user_addr_t)n) {
++		return ENOENT;
++	}
++	char *block = kalloc_data((size_t)n, Z_WAITOK);
++	if (!block) {
++		return ENOMEM;
++	}
++	rc = ENOENT;
++	if (copyin(end - n, block, (size_t)n) == 0) {
++		for (size_t i = 0; i < (size_t)n;) {
++			const char *item = block + i;
++			size_t len = strnlen(item, (size_t)n - i);
++			if (len == (size_t)n - i) {
++				break;
++			}
++			if (len > 5 && !strncmp(item, "HOME=", 5) && rodin_plugin_home(item + 5)) {
++				size_t need = len - 5 + 1;
++				rc = need > words[3] ? ERANGE : copyout(item + 5, words[2], need);
++				break;
++			}
++			i += len + 1;
++		}
++	}
++	kfree_data(block, (size_t)n);
++	static unsigned reports;
++	if (os_atomic_inc_orig(&reports, relaxed) < 32) {
++		printf("RODIN APPS: plugin container result %d\n", rc);
++	}
++	return rc;
++}
++
+ static int
+ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ {
+@@ -426,7 +539,8 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		return rodin_photo_issue(p, arg);
+ 	case 6:
+ 		return rodin_photo_consume(p, arg);
+-	case 4:         /* container path (audit token / pid) */
++	case 4:
++		return rodin_plugin_container(p, arg);
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
+@@ -556,7 +670,16 @@ sweet_renderer_dyld_policy(proc_t p, int call, user_addr_t arg)
+ 	}
+ 	/* Allow DYLD path variables, and let the window server start if the
+ 	 * optional inserted library cannot load. Leave other policy bits clear. */
+-	const uint64_t flags = (1ULL << 1) | (1ULL << 5);
++	uint64_t flags = (1ULL << 1) | (1ULL << 5);
++	/* These signed system bundles ship private frameworks with declared
++	 * @executable_path and @loader_path runpaths. No fallback directories. */
++	const char *id = csproc_get_identity(p);
++	if (id && csproc_get_platform_binary(p) &&
++	    (!strcmp(id, "com.apple.Music") || !strcmp(id, "com.apple.iBooks") ||
++	    !strcmp(id, "com.apple.iBooks.BooksWidget"))) {
++		flags |= 1ULL; /* dyld: resolve bundle-relative install names */
++		printf("RODIN APPS: bundled frameworks for %s\n", id);
++	}
+ 	error = copyout(&flags, query.output_flags, sizeof(flags));
+ 	static unsigned answered;
+ 	if (answered++ < 16) {
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 37cf8a5..ca55759 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -267,7 +267,7 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+ 		self->poll();
+-		sender->setTimeoutMS(30000);
++		sender->setTimeoutMS(self->fRodin ? 5000 : 30000);
+ 	}
+ }
+ 
+@@ -291,7 +291,7 @@ SweetBattery::start(IOService *provider)
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
+-			fTimer->setTimeoutMS(30000);
++			fTimer->setTimeoutMS(fRodin ? 5000 : 30000);
+ 		} else {
+ 			fReal = fRodin = false;
+ 			poll();

@@ -1,5 +1,15 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Rodin branch, apps and battery 0390
+
+A Photos relaunch could fail during a burst of service requests. Separate
+Photos and MediaLibrary requests, expire unused entries earlier and log pool
+pressure. Report an extension's existing PluginKit container to itself and
+support bundled framework paths in Music, Books and its widget.
+Sample battery voltage every five seconds, reduce peak demand on measured
+low supply and record shutdown requests. Thermal limits remain active.
+The unexpected shutdown has no confirmed cause. Device test pending.
+
 ## Rodin branch, Photos services 0389
 
 On 20H392 the first deadline let checkpointd advance to a second untimed

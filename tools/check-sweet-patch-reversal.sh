@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0390-rodin-apps-and-power.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0389-rodin-photos-service.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0388-rodin-photos-checkpoint.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0386-rodin-iokit-daemon-hold.patch"
@@ -512,5 +513,13 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0389 provides Photos service accounting for the two built-in clients.
 git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0389-rodin-photos-service.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0389-rodin-photos-service.patch"
-strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PHOTOS: tccd issued Photos extension' > /dev/null
-strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PHOTOS: system client consumed Photos extension' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MEDIA: service %u issued at slot %u' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MEDIA: service %u received by %s' > /dev/null
+
+# 0390 checks application paths, media services and the low supply guard.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0390-rodin-apps-and-power.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0390-rodin-apps-and-power.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN APPS: bundled frameworks for %s' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN APPS: plugin container result %d' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN POWER: low supply %u at %u mV' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN POWER: shutdown requested' > /dev/null

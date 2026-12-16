@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0394-rodin-battery-heat-by-degrees.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0393-rodin-idle-and-boot-cause.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0392-rodin-supply-and-gpu-recovery.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0391-rodin-screenshots-and-settings.patch"
@@ -545,3 +546,7 @@ git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0393-rodin-idle-and-boot-cau
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0393-rodin-idle-and-boot-cause.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN POWER: LK boot up' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'quiet display' > /dev/null
+# 0394 limits the GPU and CPU by degrees of battery heat.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0394-rodin-battery-heat-by-degrees.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0394-rodin-battery-heat-by-degrees.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'battery above 46 C' > /dev/null

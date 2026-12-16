@@ -1,5 +1,14 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Rodin branch, Photos services 0389
+
+On 20H392 the first deadline let checkpointd advance to a second untimed
+request. Cover all four specific client call shapes. The separate Photos
+failure was a TCC service extension issuance error. Keep TCC in control,
+restrict issuance to the system broker and redemption to the two built-in
+Photos clients. This accounts for the Photos service only, with no filesystem
+grants. No general sandbox implementation. Device test pending.
+
 ## Rodin branch, Photos startup 0388
 
 On 20H392, Photos waits in PLImageFormat while checkpointd is blocked on

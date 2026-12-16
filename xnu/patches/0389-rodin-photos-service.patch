@@ -1,0 +1,237 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 4953797..d41e1c2 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -24,6 +24,10 @@
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <kern/debug.h>
++#include <kern/clock.h>
++#include <os/atomic_private.h>
++#include <kern/locks.h>
++#include <sys/random.h>
+ #include <kern/startup.h>
+ #include <libkern/amfi/amfi.h>
+ #include <mach/kern_return.h>
+@@ -283,11 +287,131 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+  * (backboardd cannot reach mobilegestalt or iohideventsystem; tccd:
+  * "profile not found"). SWEET runs without a sandbox: operations succeed
+  * (checks allow, profile init is accepted); the few that must return
+- * data (container paths, extension tokens) fail with ENOENT. The first
++ * data generally fail with ENOENT outside Photos. The first
+  * use of each operation number is logged.
+  */
+ static uint64_t sweet_sandbox_seen;
+ 
++/*
++ * Photos on 20H392. Preserve tccd's decision: only the system broker
++ * can issue this class, only the two system Photos clients can redeem
++ * it. This is accounting for a TCC service, never a path grant. The port
++ * does not implement a general sandbox. No extension data goes to logs.
++ */
++#define RODIN_PHOTO_CLASS "com.apple.tcc.kTCCServicePhotos"
++#define RODIN_PHOTO_SLOTS 128
++static LCK_GRP_DECLARE(rodin_photo_grp, "rodin_photos");
++static LCK_MTX_DECLARE(rodin_photo_lock, &rodin_photo_grp);
++
++struct rodin_photo_pending {
++	char name[33];
++	uint64_t expires;
++};
++static struct rodin_photo_pending rodin_pending[RODIN_PHOTO_SLOTS];
++static unsigned rodin_photo_events;
++
++static bool
++rodin_photo_role(proc_t p, bool broker)
++{
++	const char *id = csproc_get_identity(p);
++	if (!id || !csproc_get_platform_binary(p)) {
++		return false;
++	}
++	if (broker) {
++		return strcmp(id, "com.apple.tccd") == 0;
++	}
++	return strcmp(id, "com.apple.assetsd") == 0 ||
++	       strcmp(id, "com.apple.mobileslideshow") == 0;
++}
++
++static int
++rodin_photo_issue(proc_t p, user_addr_t arg)
++{
++	uint64_t args[7], random[2];
++	char cls[sizeof(RODIN_PHOTO_CLASS)], path[2];
++	size_t copied;
++	struct rodin_photo_pending entry = {};
++	if (!proc_is64bit(p) || !rodin_photo_role(p, true)) {
++		return ENOENT;
++	}
++	if (copyin(arg, args, sizeof(args)) || !args[0] || !args[4] ||
++	    copyinstr(args[0], cls, sizeof(cls), &copied) ||
++	    strcmp(cls, RODIN_PHOTO_CLASS) != 0 || args[3] != 0) {
++		return ENOENT;
++	}
++	/* The 20H392 broker uses either generic or a class with "/" as
++	 * its service marker. Never interpret that marker as a file path. */
++	if (args[1] == 0) {
++		if (!args[2] || copyinstr(args[2], path, sizeof(path), &copied) || strcmp(path, "/")) {
++			return ENOENT;
++		}
++	} else if (args[1] != 3 || args[2]) {
++		return ENOENT;
++	}
++	read_random(random, sizeof(random));
++	snprintf(entry.name, sizeof(entry.name), "%016llx%016llx", random[0], random[1]);
++	uint64_t now = mach_absolute_time(), ttl;
++	clock_interval_to_absolutetime_interval(60, NSEC_PER_SEC, &ttl);
++	entry.expires = now + ttl;
++	lck_mtx_lock(&rodin_photo_lock);
++	unsigned i;
++	for (i = 0; i < RODIN_PHOTO_SLOTS; i++) {
++		if (rodin_pending[i].expires <= now) {
++			rodin_pending[i] = entry;
++			break;
++		}
++	}
++	lck_mtx_unlock(&rodin_photo_lock);
++	if (i == RODIN_PHOTO_SLOTS) {
++		return ENOSPC;
++	}
++	int err = copyout(entry.name, args[4], sizeof(entry.name));
++	if (err) {
++		lck_mtx_lock(&rodin_photo_lock);
++		if (memcmp(rodin_pending[i].name, entry.name, sizeof(entry.name)) == 0) {
++			bzero(&rodin_pending[i], sizeof(entry));
++		}
++		lck_mtx_unlock(&rodin_photo_lock);
++	} else if (os_atomic_inc_orig(&rodin_photo_events, relaxed) < 24) {
++		printf("RODIN PHOTOS: tccd issued Photos extension\n");
++	}
++	return err;
++}
++
++static int
++rodin_photo_consume(proc_t p, user_addr_t arg)
++{
++	uint64_t args[3], handle;
++	char name[sizeof(rodin_pending[0].name)];
++	if (!proc_is64bit(p) || !rodin_photo_role(p, false) ||
++	    copyin(arg, args, sizeof(args)) || args[1] != sizeof(name) ||
++	    !args[0] || !args[2] || copyin(args[0], name, sizeof(name)) || name[sizeof(name) - 1]) {
++		return ENOENT;
++	}
++	uint64_t now = mach_absolute_time();
++	lck_mtx_lock(&rodin_photo_lock);
++	unsigned i;
++	for (i = 0; i < RODIN_PHOTO_SLOTS; i++) {
++		if (rodin_pending[i].expires > now &&
++		    memcmp(name, rodin_pending[i].name, sizeof(name)) == 0) {
++			bzero(&rodin_pending[i], sizeof(rodin_pending[i]));
++			break;
++		}
++	}
++	lck_mtx_unlock(&rodin_photo_lock);
++	if (i == RODIN_PHOTO_SLOTS) {
++		return ENOENT;
++	}
++	/* No kernel resource or filesystem access survives redemption. */
++	read_random(&handle, sizeof(handle));
++	handle = (handle & 0x7fffffffffffffffULL) | 1;
++	int err = copyout(&handle, args[2], sizeof(handle));
++	if (!err && os_atomic_inc_orig(&rodin_photo_events, relaxed) < 24) {
++		printf("RODIN PHOTOS: system client consumed Photos extension\n");
++	}
++	return err;
++}
++
+ static int
+ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ {
+@@ -298,9 +422,11 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		printf("SWEET Sandbox: %s op %d\n", name, call);
+ 	}
+ 	switch (call) {
++	case 5:
++		return rodin_photo_issue(p, arg);
++	case 6:
++		return rodin_photo_consume(p, arg);
+ 	case 4:         /* container path (audit token / pid) */
+-	case 5:         /* extension issue */
+-	case 6:         /* extension consume */
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index b0b33fd..2d16b57 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -1072,25 +1072,41 @@ mach_msg2_cfi_option_valid(
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ /*
+- * On rodin, two Photos watchdog reports show checkpointd blocked in
+- * a synchronous send to a port in transit. The 20H392 request has no
+- * body and a 60-byte reply buffer. Keep real replies and normal Mach
+- * error handling. Bound each wait only for this untimed transaction.
++ * 20H392 checkpointd moved from the initial 1203 wait to 1202 in the
++ * next sample, blocking the Photos main thread again. Match the four
++ * synchronous call shapes used by this client. Preserve existing deadlines
++ * and use the normal Mach data, reply and error paths throughout.
+  */
+ static inline bool
+ rodin_checkpoint_request(const mach_msg_user_header_t *h, mach_msg_option64_t options,
+-    mach_msg_size_t reply_size, mach_port_name_t reply_name)
++    mach_msg_size_t reply_size, mach_port_name_t reply_name, mach_msg_size_t descriptors)
+ {
+ 	const mach_msg_option64_t required = MACH64_SEND_MSG | MACH64_RCV_MSG | MACH64_SEND_MQ_CALL;
+-	if (h->msgh_id != 1203 || h->msgh_size != 24 || reply_size != 60 ||
+-	    (options & required) != required || (options & (MACH64_SEND_TIMEOUT | MACH64_RCV_TIMEOUT)) ||
+-	    (h->msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
++	if ((options & required) != required || (options & (MACH64_SEND_TIMEOUT | MACH64_RCV_TIMEOUT)) ||
+ 	    MACH_MSGH_BITS_REMOTE(h->msgh_bits) != MACH_MSG_TYPE_COPY_SEND ||
+ 	    MACH_MSGH_BITS_LOCAL(h->msgh_bits) != MACH_MSG_TYPE_MAKE_SEND_ONCE ||
+ 	    h->msgh_local_port != reply_name || !MACH_PORT_VALID(reply_name)) {
+ 		return false;
+ 	}
+-	const char *name = proc_name_address(current_proc());
++	const bool complex_msg = (h->msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0;
++	bool matches;
++	switch (h->msgh_id) {
++	case 1200:
++		matches = complex_msg && descriptors == 1 && h->msgh_size == 64 && reply_size == 220;
++		break;
++	case 1201:
++		matches = !complex_msg && h->msgh_size == 164 && reply_size == 44;
++		break;
++	case 1202:
++		matches = complex_msg && descriptors == 1 && h->msgh_size == 84 && reply_size == 80;
++		break;
++	case 1203:
++		matches = !complex_msg && h->msgh_size == 24 && reply_size == 60;
++		break;
++	default:
++		return false;
++	}
++	const char *name = matches ? proc_name_address(current_proc()) : NULL;
+ 	return name && strcmp(name, "checkpointd") == 0;
+ }
+ #endif
+@@ -1213,15 +1229,15 @@ mach_msg2_trap(
+ 		}
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-		if (__improbable(user_header.msgh_id == 1203) &&
++		if (__improbable((unsigned)user_header.msgh_id - 1200u < 4u) &&
+ 		    rodin_checkpoint_request(&user_header, option64,
+ 		    vector_msg ? msg_vec.msgv_rcv_size : (mach_msg_size_t)rs_pr,
+-		    (mach_port_name_t)(dc_rn >> 32))) {
++		    (mach_port_name_t)(dc_rn >> 32), desc_count)) {
+ 			static unsigned int reports;
+ 			option64 |= MACH64_SEND_TIMEOUT | MACH64_RCV_TIMEOUT;
+ 			msg_timeout = 750;
+-			if (os_atomic_inc_orig(&reports, relaxed) < 4) {
+-				printf("RODIN PHOTOS: checkpointd request 1203, 750 ms per wait\n");
++			if (os_atomic_inc_orig(&reports, relaxed) < 16) {
++				printf("RODIN PHOTOS: checkpointd request %d, 750 ms per wait\n", user_header.msgh_id);
+ 			}
+ 		}
+ #endif

@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0389-rodin-photos-service.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0388-rodin-photos-checkpoint.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0386-rodin-iokit-daemon-hold.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0387-rodin-gpu-load-and-dispatch.patch"
@@ -506,4 +507,10 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0388 limits a synchronous wait in checkpointd during Photos startup.
 git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0388-rodin-photos-checkpoint.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0388-rodin-photos-checkpoint.patch"
-strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PHOTOS: checkpointd request 1203, 750 ms per wait' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PHOTOS: checkpointd request %d, 750 ms per wait' > /dev/null
+
+# 0389 provides Photos service accounting for the two built-in clients.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0389-rodin-photos-service.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0389-rodin-photos-service.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PHOTOS: tccd issued Photos extension' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PHOTOS: system client consumed Photos extension' > /dev/null

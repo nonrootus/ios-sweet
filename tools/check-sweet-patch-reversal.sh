@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0401-rodin-mali-fault-reset-and-wifi-init.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0400-rodin-power-dvfs-and-idle.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0399-rodin-mali-vm-multiplex-and-fault-fix.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0398-rodin-kernel-races-and-bugs.patch"
@@ -579,3 +580,7 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0400-rodin-power-dvfs-and-idle.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0400-rodin-power-dvfs-and-idle.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN CPUFREQ: per-cluster DVFS %s (ceiling %u %%)' > /dev/null
+# 0401 unmaps faulted AS before CSG_TERMINATE, adds full Mali GPU/MCU reset recovery, and fixes Wi-Fi init order/pool.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0401-rodin-mali-fault-reset-and-wifi-init.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0401-rodin-mali-fault-reset-and-wifi-init.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MALI GPU: GPU/MCU recovery #%u complete' > /dev/null

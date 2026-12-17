@@ -1,0 +1,815 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 7071bda..bd25679 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -84,6 +84,8 @@ static LCK_GRP_DECLARE(rodin_hw_grp, "rodin_hw");
+ static LCK_MTX_DECLARE(rodin_pmif_mtx, &rodin_hw_grp);
+ static LCK_MTX_DECLARE(rodin_gpio_mtx, &rodin_hw_grp);
+ static LCK_MTX_DECLARE(rodin_conn_mtx, &rodin_hw_grp);
++static LCK_MTX_DECLARE(rodin_gpueb_mtx, &rodin_hw_grp);
++static volatile bool rodin_dram_ready;
+ 
+ /* The DVFS thread owns all frequency requests. A touch or a new display
+  * frame only needs to wake it once when leaving the quiet state. */
+@@ -311,6 +313,17 @@ rodin_debug_pause(void)
+ 	rodin_wait_ms(slow ? 2500 : 50);
+ }
+ 
++static void
++rodin_wifi_pause(void)
++{
++	static int slow = -1;
++	if (slow < 0) {
++		slow = 0;
++		PE_parse_boot_argn("rodinslowboot", &slow, sizeof(slow));
++	}
++	rodin_wait_ms(slow ? 2500 : 250);
++}
++
+ /* GPIO n: mode (4 bits), direction, output and input levels. */
+ static void
+ rodin_log_pin(const char *name, unsigned pin)
+@@ -2722,7 +2735,7 @@ rodin_wifi_conninfra_rest(vm_offset_t spi, vm_offset_t sema, vm_offset_t sram, v
+ 	printf("RODIN WIFI: conninfra power-on done (RC mode %d), %u failures: %s\n", rcmode, bad,
+ 	    bad ? "SEE ABOVE" : "CONNINFRA UP");
+ 	if (bad == 0) {
+-		rodin_debug_pause();            /* that line on disk first */
++		rodin_wifi_pause();             /* let conninfra/A-die settle */
+ 		rodin_wifi_wf_on();
+ 	}
+ }
+@@ -2807,7 +2820,7 @@ rodin_wifi_wf_on(void)
+ 	if (!slp) {
+ 		return;
+ 	}
+-	rodin_debug_pause();
++	rodin_wifi_pause();
+ 	bool p1 = rodin_conn_poll(0x184c300c, 0x00800000u, 0, 100, 500, &v);
+ 	bool p2 = rodin_conn_poll(0x184c300c, 0x00200000u, 0, 100, 500, &v);
+ 	uint32_t ip = 0;
+@@ -2837,7 +2850,7 @@ rodin_wifi_wf_on(void)
+ 	printf("RODIN WIFI: WF on: monitor flag 0x%08x, ROM code index 0x%08x: %s\n", flag, rodin_conn_rd(0x184c1604),
+ 	    rom ? "WIFI MCU ROM DONE" : "no ROM done");
+ 	if (rom) {
+-		rodin_debug_pause();            /* that line on disk first */
++		rodin_wifi_pause();             /* let WFSYS ROM settle */
+ 		rodin_wifi_snapshot("after ROM done");  /* while the block surely is awake */
+ 	}
+ 	rodin_conn_wr(0x180601a4, rodin_conn_rd(0x180601a4) & ~1u);    /* conn_infra may sleep: from here the driver's own keeps it up */
+@@ -3416,7 +3429,8 @@ rodin_wifi_fw_start(void)
+ 	vm_offset_t a;
+ 	w->dma = ml_io_map(WFDMA_PA, 0x1000);
+ 	w->pa = (uint32_t)rodin_wifi_pool;
+-	w->pool = ml_io_map(w->pa, WF_BUFS + 6 * WF_RINGN * WF_BUF);         /* 0384: + TX ring 0's pages */
++	const uint32_t pool_len = WF_BUFS + 6 * WF_RINGN * WF_BUF;
++	w->pool = ml_io_map(w->pa, pool_len);                                 /* 0384: + TX ring 0's pages */
+ 	vm_offset_t dma = w->dma, pool = w->pool, shdl = ml_io_map(0x18026000, 0x1000);
+ 	if (!dma || !pool || !shdl) {
+ 		printf("RODIN WIFI: FW start: no mapping\n");
+@@ -3432,7 +3446,7 @@ rodin_wifi_fw_start(void)
+ 	if (!own) {
+ 		return;
+ 	}
+-	for (uint32_t o = 0; o < WF_BUFS; o += 4) {
++	for (uint32_t o = 0; o < pool_len; o += 4) {
+ 		wr32(pool, o, 0);
+ 	}
+ 	/* soc7_0DmashdlInit (hal_dmashdl_soc7_0.c, BSD-2-Clause): the HIF DMA scheduler at 0x18026000: packet max size PLE 1 /
+@@ -3596,7 +3610,7 @@ rodin_wifi_adie(void)
+ 	wr32(cfgon, 0x10, rd32(cfgon, 0x10) | 1u);
+ 	printf("RODIN WIFI: A-die top clock %s (0x%08x), reset released; reading its id in 2.5 s\n",
+ 	    ck ? "on" : "NOT confirmed", rd32(wt, 0x120));
+-	rodin_debug_pause();
++	rodin_wifi_pause();
+ 	/* RF SPI semaphore (index 12): reading the M2 own status takes it */
+ 	bool got = false;
+ 	for (int i = 0; i < 1000 && !got; i++) {
+@@ -3618,7 +3632,7 @@ rodin_wifi_adie(void)
+ 		wr32(sram, 0x3800 + 0x00, id);                  /* SW_CR_A_DIE_CHIP_ID */
+ 	}
+ 	if (e == 0 && (id & 0xffff0000u) == 0x66370000u) {
+-		rodin_debug_pause();                    /* that line on disk first */
++		rodin_wifi_pause();
+ 		rodin_wifi_conninfra_rest(spi, sema, sram, wt);
+ 	}
+ }
+@@ -3678,7 +3692,7 @@ rodin_wifi_power_on(void)
+ 		}
+ 	}
+ 	printf("RODIN WIFI: power on: releasing the bus protection in 2.5 s\n");
+-	rodin_debug_pause();
++	rodin_wifi_pause();
+ 	/* bus sleep protection off: AP2CONN AHB RX, AP2CONN AHB TX, CONN2AP AXI RX, CONN2AP AXI TX.
+ 	 * The _CLR registers take a 1 for the bit to clear; nothing else is written to them. */
+ 	wr32(ifr, 0xc98, 1u << 0);
+@@ -3695,7 +3709,7 @@ rodin_wifi_power_on(void)
+ 		return;
+ 	}
+ 	printf("RODIN WIFI: power on: reading the chip id in 2.5 s\n");
+-	rodin_debug_pause();
++	rodin_wifi_pause();
+ 	vm_offset_t cfg = ml_io_map(CONN_INFRA_CFG_PA, 0x1000);
+ 	if (!cfg) {
+ 		return;
+@@ -3711,7 +3725,7 @@ rodin_wifi_power_on(void)
+ 	printf("RODIN WIFI: CONN_INFRA IP version 0x%08x (expected 0x%08x): %s\n", id, CONN_HW_VER,
+ 	    id == CONN_HW_VER ? "THE CONNECTIVITY BLOCK ANSWERS" : "no answer");
+ 	if (id == CONN_HW_VER) {
+-		rodin_debug_pause();            /* that line on disk first */
++		rodin_wifi_pause();
+ 		rodin_wifi_adie();
+ 	}
+ }
+@@ -3722,6 +3736,9 @@ rodin_wifi_thread(void *arg, wait_result_t result)
+ 	uintptr_t what = (uintptr_t)arg;     /* 1: power on, 2: RAM scan */
+ 	(void)result;
+ 	rodin_wait_ms(15000);
++	for (uint32_t waited = 0; waited < 15000 && !__atomic_load_n(&rodin_dram_ready, __ATOMIC_ACQUIRE); waited += 100) {
++		rodin_wait_ms(100);
++	}
+ 	if ((what & 1) && rodin_wifi_places()) {
+ 		rodin_wifi_power_on();
+ 	}
+@@ -3787,7 +3804,7 @@ static bool rodin_gpu_ipi_quiet;         /* 0352: no line for each answer */
+ 
+ /* One gpufreq command to GPUEB, polled like IPI_SEND_POLLING; returns 0 and the reply, or an error. */
+ static int
+-rodin_gpu_ipi(uint32_t cmd, const uint32_t *u, uint32_t nu, uint32_t reply[GPUFREQ_MSG_WORDS])
++rodin_gpu_ipi_locked(uint32_t cmd, const uint32_t *u, uint32_t nu, uint32_t reply[GPUFREQ_MSG_WORDS])
+ {
+ 	uint32_t msg[GPUFREQ_MSG_WORDS] = { rodin_gpu_magic, cmd, 0, 0 };
+ 	for (uint32_t i = 0; i < nu && 4 + i < GPUFREQ_MSG_WORDS; i++) {
+@@ -3825,6 +3842,15 @@ rodin_gpu_ipi(uint32_t cmd, const uint32_t *u, uint32_t nu, uint32_t reply[GPUFR
+ 	return 0;
+ }
+ 
++static int
++rodin_gpu_ipi(uint32_t cmd, const uint32_t *u, uint32_t nu, uint32_t reply[GPUFREQ_MSG_WORDS])
++{
++	lck_mtx_lock(&rodin_gpueb_mtx);
++	int e = rodin_gpu_ipi_locked(cmd, u, nu, reply);
++	lck_mtx_unlock(&rodin_gpueb_mtx);
++	return e;
++}
++
+ static void
+ rodin_gpu_shared_dump(const char *tag)
+ {
+@@ -4107,7 +4133,8 @@ rodin_gpu_opp_run(void)
+ 			rodin_dram_ceiling(g.idle ? DRAM_GEAR_REST : DRAM_GEAR_MAX);
+ 		}
+ 		const bool refresh_temp = temp_ms >= 4000;
+-		if (want == row && !refresh_temp) {
++		const bool hw_diff = rodin_gpu_word(1) != want;
++		if (want == row && !hw_diff && !refresh_temp) {
+ 			if (half && ++n % 60 == 0) {
+ 				rodin_gpu_opp_show(was_ok ? (g.hot ? "hot" : "guard") : "not as asked");
+ 				printf("RODIN GPU: clock: %u changes so far, %u rests, the heat allows row %u, the load asks for %u\n", changes,
+@@ -4647,6 +4674,8 @@ rodin_mali_job(vm_offset_t sh, uint32_t shlen, volatile uint32_t *gin, const vol
+ 	return ok ? 0 : EIO;
+ }
+ 
++static bool rodin_mali_serving;
++
+ /* One boot of the MCU, from a soft reset on. Returns 0 when the global interface came up. */
+ static int
+ rodin_mali_try(uint32_t steps, bool active_sleep)
+@@ -4660,18 +4689,32 @@ rodin_mali_try(uint32_t steps, bool active_sleep)
+ 	mali_wr(M_GPU_IRQ_CLEAR, 0xffffffffu);
+ 	mali_wr(M_GPU_COMMAND, 0x101);
+ 	bool rst = rodin_conn_poll(MALI_PA + M_GPU_IRQ_RAW, 1u << 8, 1u << 8, 5000, 100, &v);
++	if (!rst) {
++		mali_wr(M_GPU_IRQ_CLEAR, 0xffffffffu);
++		mali_wr(M_GPU_COMMAND, 0x102);          /* hard reset fallback */
++		rst = rodin_conn_poll(MALI_PA + M_GPU_IRQ_RAW, 1u << 8, 1u << 8, 5000, 100, &v);
++	}
+ 	mali_wr(M_GPU_IRQ_CLEAR, 0xffffffffu);
+ 	printf("RODIN MALI: step 4: soft reset %s (GPU_IRQ 0x%08x)\n", rst ? "completed" : "TIMED OUT", v);
+-	int e1 = rodin_gpu_ipi(6, &off, 1, reply);
+-	int e2 = rodin_gpu_ipi(6, &on, 1, reply);
++	lck_mtx_lock(&rodin_gpueb_mtx);
++	int e1 = rodin_gpu_ipi_locked(6, &off, 1, reply);
++	int e2 = rodin_gpu_ipi_locked(6, &on, 1, reply);
++	uint32_t mfg_after = rodin_gpu_mfg_status();
++	int e3 = 0;
++	uint32_t r3 = 0;
++	if (!e2 && (mfg_after & 2) && active_sleep) {
++		uint32_t reply3[GPUFREQ_MSG_WORDS] = { 0 };
++		e3 = rodin_gpu_ipi_locked(7, &on, 1, reply3);
++		r3 = reply3[4];
++	}
++	lck_mtx_unlock(&rodin_gpueb_mtx);
+ 	printf("RODIN MALI: GPUEB power off/on: %d/%d return %d, MFG status 0x%08x\n", e1, e2, (int)reply[4],
+-	    rodin_gpu_mfg_status());
+-	if (e2 || !(rodin_gpu_mfg_status() & 2)) {
++	    mfg_after);
++	if (e2 || !(mfg_after & 2)) {
+ 		return EIO;
+ 	}
+ 	if (active_sleep) {
+-		int e3 = rodin_gpu_ipi(7, &on, 1, reply);
+-		printf("RODIN MALI: ACTIVE_SLEEP_CONTROL on: %d return %d\n", e3, (int)reply[4]);
++		printf("RODIN MALI: ACTIVE_SLEEP_CONTROL on: %d return %d\n", e3, (int)r3);
+ 	}
+ 	uint32_t amba = mali_rd(M_AMBA_ENABLE);
+ 	mali_wr(M_AMBA_ENABLE, amba & ~0x1fu);          /* coherency protocol: ACE-Lite (0) */
+@@ -4710,7 +4753,9 @@ rodin_mali_try(uint32_t steps, bool active_sleep)
+ 		return EIO;
+ 	}
+ 	/* step 6: the MCU */
+-	rodin_debug_pause();                            /* the lines above reach the disk first */
++	if (!rodin_mali_serving) {
++		rodin_debug_pause();                    /* the lines above reach the disk first */
++	}
+ 	mali_wr(M_JOB_IRQ_CLEAR, 0xffffffffu);
+ 	mali_wr(M_MMU_IRQ_CLEAR, 0xffffffffu);
+ 	mali_wr(M_GPU_IRQ_CLEAR, 0xffffffffu);
+@@ -4791,7 +4836,6 @@ rodin_mali_try(uint32_t steps, bool active_sleep)
+  * Register offsets are from the Mali's base (0x13000000); the shared section is the firmware's interface
+  * (MCU VA 0x04000000); a slot's zone is MALI_ZONE_SLOT bytes at MCU VA MALI_ZONE_VA + slot * MALI_ZONE_SLOT.
+  */
+-static bool rodin_mali_serving;
+ extern void RodinMaliStart(void);
+ bool rodin_mali_running(void);
+ uint32_t rodin_mali_rd32(uint32_t off);
+@@ -4800,6 +4844,7 @@ vm_offset_t rodin_mali_shared(uint32_t *len, uint64_t *pa);
+ vm_offset_t rodin_mali_zone(uint32_t slot, uint32_t *mcu_va, uint64_t *pa);
+ void rodin_mali_cpu_to_gpu(uint64_t pa, uint32_t len);
+ void rodin_mali_gpu_to_cpu(uint64_t pa, uint32_t len);
++int rodin_mali_reset(void);
+ 
+ bool
+ rodin_mali_running(void)
+@@ -4854,6 +4899,20 @@ rodin_mali_gpu_to_cpu(uint64_t pa, uint32_t len)
+ 	flush_dcache64((addr64_t)pa, len, TRUE);
+ }
+ 
++int
++rodin_mali_reset(void)
++{
++	if (!rodin_mali_serving || !rm.va || !rm.pa || !rm.fw) {
++		return ENODEV;
++	}
++	int e = rodin_mali_try(7, false);
++	if (e == ETIMEDOUT) {
++		rodin_mali_stop();
++		e = rodin_mali_try(7, true);
++	}
++	return e;
++}
++
+ /*
+  * rodin 0350: 1 when the device tree says that the display is sRGB (product/artwork-display-gamut), so that iOS draws
+  * the screen in plain BGRA surfaces (bsd_init sets MobileGestalt's cache of a P3 display aside then).
+@@ -5402,10 +5461,11 @@ rodin_dram_thread(void *arg, wait_result_t result)
+ {
+ 	uint32_t level = (uint32_t)(uintptr_t)arg;
+ 	(void)result;
+-	rodin_wait_ms(25000);                   /* the screen is up, the log is being written */
++	rodin_wait_ms(12000);                   /* bring DVFSRC up before Wi-Fi starts */
+ 	vm_offset_t dv = ml_io_map(0x1c00f000, 0x1000), sp = ml_io_map(0x1c001000, 0x1000);
+ 	if (!dv || !sp) {
+ 		printf("RODIN DRAM: MMIO mapping failed\n");
++		__atomic_store_n(&rodin_dram_ready, true, __ATOMIC_RELEASE);
+ 		return;
+ 	}
+ 	const uint32_t before = rodin_dram_show(dv, "before"), uv = rodin_vcore_now();
+@@ -5418,6 +5478,7 @@ rodin_dram_thread(void *arg, wait_result_t result)
+ 	    rd32(dv, 0xfc), rd32(dv, 0x100), rd32(dv, 0x104), rd32(dv, 0x108));
+ 	if (!before || uv < 500000 || uv > 900000) {
+ 		printf("RODIN DRAM: rate or Vcore make no sense: left alone\n");
++		__atomic_store_n(&rodin_dram_ready, true, __ATOMIC_RELEASE);
+ 		return;
+ 	}
+ 	printf("RODIN DRAM: asking the firmware for its tables in 2.5 s\n");
+@@ -5429,6 +5490,7 @@ rodin_dram_thread(void *arg, wait_result_t result)
+ 		printf("RODIN DRAM: opp %u: Vcore %llu uV (%lld), DRAM %llu (%lld)\n", i, v, (long long)ev, f, (long long)ef);
+ 		if ((int32_t)ev == -1 && (int32_t)ef == -1) {
+ 			printf("RODIN DRAM: the firmware does not know the call: left alone\n");
++			__atomic_store_n(&rodin_dram_ready, true, __ATOMIC_RELEASE);
+ 			return;
+ 		}
+ 	}
+@@ -5440,6 +5502,7 @@ rodin_dram_thread(void *arg, wait_result_t result)
+ 	if (rd32(dv, 0x18) != want) {
+ 		printf("RODIN DRAM: the request did not stay (%08x): not started\n", rd32(dv, 0x18));
+ 		wr32(dv, 0x18, old);
++		__atomic_store_n(&rodin_dram_ready, true, __ATOMIC_RELEASE);
+ 		return;
+ 	}
+ 	rodin_wait_ms(100);
+@@ -5458,6 +5521,7 @@ rodin_dram_thread(void *arg, wait_result_t result)
+ 		}
+ 		printf("RODIN DRAM: DVFSRC started: %lld, DRAM type %llu, %u Mbps at once\n", (long long)e, type, at_once);
+ 	}
++	__atomic_store_n(&rodin_dram_ready, true, __ATOMIC_RELEASE);
+ 	/* who asks for what (the vendor's dvfsrc_dump_reg) and what the gears mean (pairs of 16 bits: DRAM 15:12, EMI 7:4,
+ 	 * Vcore 2:0; 107 levels) */
+ 	printf("RODIN DRAM: ceiling %08x %08x, SW_REQ %08x %08x %08x %08x %08x %08x %08x %08x, hrt %08x\n", rd32(dv, 0x6a8),
+@@ -5547,6 +5611,8 @@ rodin_input_init(void)
+ 	if (dram > 0 && dram <= 9 && gpu > 0 &&
+ 	    kernel_thread_start(rodin_dram_thread, (void *)(uintptr_t)dram, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
++	} else {
++		__atomic_store_n(&rodin_dram_ready, true, __ATOMIC_RELEASE);
+ 	}
+ 	int touch = 0;
+ 	PE_parse_boot_argn("rodintouch", &touch, sizeof(touch));
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index ad5c8eb..484d1d6 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -53,6 +53,7 @@ vm_offset_t rodin_mali_shared(uint32_t *len, uint64_t *pa);
+ vm_offset_t rodin_mali_zone(uint32_t slot, uint32_t *mcu_va, uint64_t *pa);
+ void rodin_mali_cpu_to_gpu(uint64_t pa, uint32_t len);
+ void rodin_mali_gpu_to_cpu(uint64_t pa, uint32_t len);
++int rodin_mali_reset(void);
+ void rodin_gpu_wake(void);
+ kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
+ void thread_deallocate(thread_t thread);
+@@ -300,6 +301,15 @@ static RMVm vms[kMaxVms + 1];       /* index = VM id (1..kMaxVms) */
+ static uint32_t hw_as_vm[kHwAs + 1]; /* hardware AS (1..kHwAs) -> VM id (0 = free) */
+ static uint64_t mmu_lru_seq;
+ static uint32_t mmu_seen;
++static uint32_t mcu_seen = 1, mcu_told;
++static uint32_t gpu_resets;
++static uint64_t last_reset_at;
++enum : uint32_t { kMaxFaultPids = 16, kMaxPidFaults = 3 };
++static struct {
++	int pid;
++	uint32_t faults;
++	bool logged;
++} fault_pids[kMaxFaultPids];
+ static RMGroup groups[kMaxGroups];  /* index = software group slot (0..kMaxGroups-1) */
+ static int hw_csg_group[kHwCsg];    /* hardware CSG slot (0..kHwCsg-1) -> software slot (-1 = free) */
+ static uint64_t csg_lru_seq;
+@@ -584,6 +594,8 @@ as_program(uint32_t as, uint64_t l0_pa)
+ 	wr(base + 0x18, 1);                             /* UPDATE */
+ 	bool ok = poll(base + 0x28, 1, 0, 10000);
+ 	gpu_flush_caches();
++	wr(kMmuIrqClear, 0x10001u << as);
++	mmu_seen &= ~(0x10001u << as);
+ 	return ok;
+ }
+ 
+@@ -595,9 +607,12 @@ as_unmap(uint32_t as)
+ 	}
+ 	uint32_t base = kAs0 + as * kAsStride;
+ 	(void)poll(base + 0x28, 1, 0, 10000);
+-	wr64(base + 0x30, 1);                           /* unmapped */
++	wr64(base + 0x00, 0);                           /* TRANSTAB = 0 */
++	wr64(base + 0x08, 0);                           /* MEMATTR = 0 */
++	wr64(base + 0x30, 1);                           /* UNMAPPED: terminates stalled faults */
+ 	wr(base + 0x18, 1);                             /* UPDATE */
+ 	(void)poll(base + 0x28, 1, 0, 10000);
++	gpu_flush_caches();
+ 	wr(kMmuIrqClear, 0x10001u << as);
+ 	mmu_seen &= ~(0x10001u << as);
+ }
+@@ -1575,7 +1590,7 @@ vm_bind_as(RMVm *vm)
+ static bool
+ group_bind_hw(RMGroup *g)
+ {
+-	if (!g || !g->used || g->stop_requested) {
++	if (!g || !g->used || g->stop_requested || rd(0x704) != 1u) {
+ 		return false;
+ 	}
+ 	RMVm *vm = &vms[g->vm_id];
+@@ -1685,12 +1700,13 @@ group_bind_hw(RMGroup *g)
+ 	g->csg_in[0x4c / 4] = 0;
+ 	g->csg_in[0x50 / 4] = vm->hw_as;
+ 	g->csg_in[0x04 / 4] = ~0u;
+-	g->csg_in[0] = (g->csg_in[0] & ~0x17u) | ((g->csg_out[0] ^ 0x10u) & 0x10u) | 1u;
++	const uint32_t csg_req = (g->csg_in[0] & ~0x17u) | ((g->csg_out[0] ^ 0x10u) & 0x10u) | 1u;
++	g->csg_in[0] = csg_req;
+ 	glb_db_ring(hw);
+ 	bool started = false;
+ 	for (uint32_t us = 0; us < 200000; us += 50) {
+ 		sh_from_gpu();
+-		if ((g->csg_out[0] & 7u) == 1u) {
++		if ((g->csg_out[0] & 7u) == 1u && !((g->csg_out[0] ^ csg_req) & 0x10u)) {
+ 			started = true;
+ 			break;
+ 		}
+@@ -1716,6 +1732,44 @@ group_bind_hw(RMGroup *g)
+ 	return true;
+ }
+ 
++static void
++pid_note_fault(int pid)
++{
++	if (pid <= 0) {
++		return;
++	}
++	uint32_t free_i = kMaxFaultPids;
++	for (uint32_t i = 0; i < kMaxFaultPids; i++) {
++		if (fault_pids[i].pid == pid) {
++			fault_pids[i].faults++;
++			return;
++		}
++		if (!fault_pids[i].pid && free_i == kMaxFaultPids) {
++			free_i = i;
++		}
++	}
++	uint32_t slot = free_i < kMaxFaultPids ? free_i : (uint32_t)pid % kMaxFaultPids;
++	fault_pids[slot].pid = pid;
++	fault_pids[slot].faults = 1;
++	fault_pids[slot].logged = false;
++}
++
++static bool
++pid_fault_blocked(int pid, const char *process)
++{
++	for (uint32_t i = 0; i < kMaxFaultPids; i++) {
++		if (fault_pids[i].pid == pid && fault_pids[i].faults >= kMaxPidFaults) {
++			if (!fault_pids[i].logged) {
++				fault_pids[i].logged = true;
++				IOLog("RODIN MALI GPU: %s (pid %d) faulted %u times, refusing new groups\n",
++				    process, pid, fault_pids[i].faults);
++			}
++			return true;
++		}
++	}
++	return false;
++}
++
+ IOReturn
+ RodinMaliUserClient::groupCreate(group_create *r)
+ {
+@@ -1736,7 +1790,12 @@ RodinMaliUserClient::groupCreate(group_create *r)
+ 	char process[32] = {};
+ 	proc_selfname(process, (int)sizeof(process));
+ 	bool is_display = !strncmp(process, "backboardd", sizeof(process));
++	int self_pid = proc_selfpid();
+ 	IOLockLock(dev_lock);
++	if (!is_display && pid_fault_blocked(self_pid, process)) {
++		IOLockUnlock(dev_lock);
++		return kIOReturnDeviceError;
++	}
+ 	RMVm *vm = &vms[r->vm_id];
+ 	uint32_t slot = kMaxGroups;
+ 	if (is_display) {
+@@ -2004,6 +2063,41 @@ app_needs_stop(RMGroup *g, uint32_t mmu, uint64_t now, uint64_t mmu_grace_abs, u
+ 	return false;
+ }
+ 
++static bool gpu_recover_locked(const char *why);
++
++static void
++drain_stopped_group_locked(RMGroup *g)
++{
++	if (!g || !g->used) {
++		return;
++	}
++	if (!g->display && !g->stopped) {
++		pid_note_fault(g->pid);
++	}
++	for (uint32_t i = 0; i < g->nq; i++) {
++		RMQueue *q = &g->q[i];
++		while (q->job_count) {
++			RMJob *j = &q->jobs[q->job_head];
++			for (uint32_t k = 0; k < j->nsig; k++) {
++				RMSync *so = g->owner->sync(j->sig[k].handle);
++				if (so && so->value < j->sig[k].value) {
++					so->value = j->sig[k].value;
++				}
++			}
++			q->job_head = (q->job_head + 1) % kMaxJobs;
++			q->job_count--;
++		}
++		q->completed = q->published = q->submitted;
++		q->progress_at = 0;
++		q->stalled = 0;
++	}
++	g->stop_requested = true;
++	g->stopped = true;
++	g->state |= 2; /* FATAL_FAULT */
++	g->fatal = (1u << g->nq) - 1;
++	ready_groups &= ~(1u << g->slot);
++}
++
+ static void
+ request_app_stop(RMGroup *g)
+ {
+@@ -2011,6 +2105,25 @@ request_app_stop(RMGroup *g)
+ 	g->stop_unmapped = false;
+ 	g->stop_at = mach_absolute_time();
+ 	ready_groups &= ~(1u << g->slot);
++	/* Unmap a faulted AS BEFORE sending CSG_TERMINATE so stalled shader MMU
++	 * transactions terminate immediately instead of pushing the MCU into FATAL. */
++	RMVm *vm = &vms[g->vm_id];
++	if (vm->used && vm->hw_as) {
++		uint32_t as = vm->hw_as;
++		for (uint32_t hw = 0; hw < kHwCsg; hw++) {
++			int gs = hw_csg_group[hw];
++			if (gs >= 0 && gs != (int)g->slot && groups[gs].used && groups[gs].vm_id == vm->id) {
++				group_unbind_hw(&groups[gs], true, true);
++			}
++		}
++		as_unmap(as);
++		hw_as_vm[as] = 0;
++		vm->hw_as = 0;
++		g->stop_unmapped = true;
++		IOLog("RODIN MALI GPU: unmapped faulted AS%u for group %u to complete terminate\n",
++		    as, g->slot + 1);
++		IODelay(200);
++	}
+ 	if (g->hw_slot >= 0 && g->csg_in) {
+ 		g->csg_in[0] &= ~7u; /* same TERMINATE request as groupDestroy */
+ 		glb_db_ring((uint32_t)g->hw_slot);
+@@ -2018,10 +2131,9 @@ request_app_stop(RMGroup *g)
+ 	IOLog("RODIN MALI GPU: stopping faulted app group %u for display\n", g->slot + 1);
+ }
+ 
+-/* Keep the running slot reserved until firmware has stopped all its queues,
+- * unmapping a faulted AS after 100 ms so firmware can finish TERMINATE, and
+- * bounding total wait to 250 ms. Drain pending jobs and signal their syncs so
+- * the faulting client unblocks instead of hanging on waits. */
++/* Keep the running slot reserved until firmware has stopped all its queues.
++ * If TERMINATE still times out or the MCU enters FATAL, perform a full GPU/MCU
++ * soft reset and replay surviving groups (including display). */
+ static bool
+ finish_app_stop(RMGroup *g)
+ {
+@@ -2029,34 +2141,25 @@ finish_app_stop(RMGroup *g)
+ 		return false;
+ 	}
+ 	bool done = (g->hw_slot < 0) || !g->csg_out || (g->csg_out[0] & 7u) == 0;
++	bool timed_out = false;
+ 	if (!done) {
+ 		uint64_t ns = 0;
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - g->stop_at, &ns);
+-		if (ns >= 100000000ULL && !g->stop_unmapped) {
+-			g->stop_unmapped = true;
+-			RMVm *vm = &vms[g->vm_id];
+-			if (vm->used && vm->hw_as) {
+-				uint32_t as = vm->hw_as;
+-				as_unmap(as);
+-				hw_as_vm[as] = 0;
+-				vm->hw_as = 0;
+-				IOLog("RODIN MALI GPU: unmapped faulted AS%u for group %u to complete terminate\n",
+-				    as, g->slot + 1);
+-			}
+-			if (g->hw_slot >= 0 && g->csg_in) {
+-				g->csg_in[0] &= ~7u;
+-				glb_db_ring((uint32_t)g->hw_slot);
+-			}
+-		}
+-		if (ns >= 250000000ULL) {
+-			IOLog("RODIN MALI GPU: app group %u terminate timed out after %llu ms, forcing detach\n",
+-			    g->slot + 1, ns / 1000000ULL);
+-			done = true;
++		if (ns >= 250000000ULL || rd(0x704) == 3u) {
++			IOLog("RODIN MALI GPU: app group %u terminate timed out after %llu ms (MCU_STATUS %u), resetting GPU\n",
++			    g->slot + 1, ns / 1000000ULL, rd(0x704));
++			timed_out = true;
+ 		}
+ 	}
+-	if (!done) {
++	if (!done && !timed_out) {
+ 		return false;
+ 	}
++	if (timed_out) {
++		drain_stopped_group_locked(g);
++		(void)gpu_recover_locked("app group terminate timeout");
++		IOLog("RODIN MALI GPU: app group %u stopped, display dispatch resumed\n", g->slot + 1);
++		return true;
++	}
+ 	if (g->hw_slot >= 0) {
+ 		group_unbind_hw(g, false, false);
+ 	}
+@@ -2080,26 +2183,7 @@ finish_app_stop(RMGroup *g)
+ 			mmu_seen &= ~(0x10001u << as);
+ 		}
+ 	}
+-	for (uint32_t i = 0; i < g->nq; i++) {
+-		RMQueue *q = &g->q[i];
+-		while (q->job_count) {
+-			RMJob *j = &q->jobs[q->job_head];
+-			for (uint32_t k = 0; k < j->nsig; k++) {
+-				RMSync *so = g->owner->sync(j->sig[k].handle);
+-				if (so && so->value < j->sig[k].value) {
+-					so->value = j->sig[k].value;
+-				}
+-			}
+-			q->job_head = (q->job_head + 1) % kMaxJobs;
+-			q->job_count--;
+-		}
+-		q->completed = q->published = q->submitted;
+-		q->progress_at = 0;
+-		q->stalled = 0;
+-	}
+-	g->stopped = true;
+-	g->state |= 2; /* FATAL_FAULT */
+-	g->fatal = (1u << g->nq) - 1;
++	drain_stopped_group_locked(g);
+ 	forget_group(g->slot);
+ 	pend_settle();
+ 	IOLog("RODIN MALI GPU: app group %u stopped, display dispatch resumed\n", g->slot + 1);
+@@ -3032,16 +3116,18 @@ rodin_mali_complete(void)
+ 		for (uint32_t as = 1; as <= kHwAs; as++) {
+ 			if (mmu & (0x10001u << as) & ~mmu_seen) {
+ 				uint32_t a = kAs0 + as * kAsStride;
+-				IOLog("RODIN MALI GPU: AS%u (VM %u) fault: MMU_IRQ %08x FAULTSTATUS %08x at 0x%llx EXTRA %08x STATUS %08x\n",
+-				    as, hw_as_vm[as], mmu, rd(a + 0x1c),
+-				    (uint64_t)rd(a + 0x20) | (uint64_t)rd(a + 0x24) << 32, rd(a + 0x38), rd(a + 0x28));
++				uint32_t fs = rd(a + 0x1c);
++				if ((mmu & (1u << as)) || (fs & 0xffu) != 0) {
++					IOLog("RODIN MALI GPU: AS%u (VM %u) fault: MMU_IRQ %08x FAULTSTATUS %08x at 0x%llx EXTRA %08x STATUS %08x\n",
++					    as, hw_as_vm[as], mmu, fs,
++					    (uint64_t)rd(a + 0x20) | (uint64_t)rd(a + 0x24) << 32, rd(a + 0x38), rd(a + 0x28));
++				}
+ 			}
+ 		}
+ 		mmu_seen = mmu;
+ 	}
+ 	/* the MCU's state (MCU_STATUS 0 disabled, 1 enabled, 2 halted, 3 fatal) and GPU_IRQ_RAWSTAT bit 19
+ 	 * (MCU_STATUS_CHANGED, cleared here) when they change: told up to 16 times */
+-	static uint32_t mcu_seen = 1, mcu_told;
+ 	uint32_t mcu = rd(0x704), gi = rd(kGpuIrqRaw);
+ 	if ((mcu != mcu_seen || (gi & (1u << 19))) && mcu_told < 16) {
+ 		sh_from_gpu();
+@@ -3053,6 +3139,12 @@ rodin_mali_complete(void)
+ 		mcu_seen = mcu;
+ 		wr(kGpuIrqClear, 1u << 19);
+ 	}
++	if (mcu == 3u || (mcu == 0u && rodin_mali_running())) {
++		if (gpu_recover_locked(mcu == 3u ? "MCU_STATUS fatal" : "MCU disabled")) {
++			IOLockUnlock(dev_lock);
++			return;
++		}
++	}
+ 	for (uint32_t s = 0; s < kMaxGroups; s++) {
+ 		RMGroup *g = &groups[s];
+ 		if (!g->used) {
+@@ -3821,7 +3913,7 @@ publish_metal_accelerator(IOService *provider)
+  * CFG_PROGRESS_TIMER (bit 1) and CFG_POWEROFF_TIMER (bit 3) requested, the kernel doorbell.
+  */
+ static void
+-glb_timers(void)
++glb_timers_locked(void)
+ {
+ 	uint64_t f = 0;
+ 	__asm__ volatile ("mrs %0, CNTFRQ_EL0" : "=r"(f));
+@@ -3832,7 +3924,6 @@ glb_timers(void)
+ 	uint32_t pwroff = (uint32_t)((10000ULL * f + div - 1) / div) & 0x7fffffffu;
+ 	uint32_t idle = (uint32_t)((800ULL * f + div - 1) / div) & 0x7fffffffu;
+ 	const uint32_t mask = (1u << 1) | (1u << 3);
+-	IOLockLock(dev_lock);
+ 	sh_from_gpu();
+ 	glb_in[0x10 / 4] = (uint32_t)((5ULL * 500 * 1024 * 1024) >> 10);
+ 	glb_in[0x14 / 4] = pwroff;
+@@ -3850,12 +3941,152 @@ glb_timers(void)
+ 		IODelay(50);
+ 	}
+ 	uint32_t ack = glb_out[0];
+-	IOLockUnlock(dev_lock);
+ 	IOLog("RODIN MALI GPU: timers (CNTFRQ %llu): PWROFF %u, PROGRESS %u, IDLE %u; GLB_REQ %08x ACK %08x after %u us "
+ 	    "(%s), MCU_STATUS %u\n", f, pwroff, glb_in[0x10 / 4], idle, req, ack, us, ((ack ^ req) & mask) ? "NO ACK" :
+ 	    "acknowledged", rd(0x704));
+ }
+ 
++static void
++glb_timers(void)
++{
++	IOLockLock(dev_lock);
++	glb_timers_locked();
++	IOLockUnlock(dev_lock);
++}
++
++/*
++ * Full GPU + MCU recovery (called under dev_lock): isolates any faulting app group,
++ * drops all hardware AS/CSG bindings, runs rodin_mali_reset() (soft/hard reset +
++ * GPUEB MFG1 power cycle + firmware reload + MCU AUTO), re-configures global timers,
++ * re-packs unfinished jobs of surviving groups (including display) from ring offset 0,
++ * and resumes dispatch.
++ */
++static bool
++gpu_recover_locked(const char *why)
++{
++	uint64_t now = mach_absolute_time(), since_ns = 0;
++	if (last_reset_at) {
++		absolutetime_to_nanoseconds(now - last_reset_at, &since_ns);
++		if (since_ns < 500000000ULL) {
++			return false;
++		}
++	}
++	if (gpu_resets >= 32) {
++		return false;
++	}
++	last_reset_at = now;
++	gpu_resets++;
++	IOLog("RODIN MALI GPU: resetting GPU and MCU #%u (%s, MCU_STATUS %u)\n", gpu_resets, why, rd(0x704));
++	/* Mark any stopping or currently running non-display app group as fatal and drain its syncs. */
++	for (uint32_t s = 0; s < kMaxGroups; s++) {
++		RMGroup *g = &groups[s];
++		if (!g->used) {
++			continue;
++		}
++		if (!g->display && (g->stop_requested || running_group == (int)s)) {
++			drain_stopped_group_locked(g);
++		}
++	}
++	/* Detach all hardware CSG and AS slots before resetting the GPU. */
++	running_group = -1;
++	for (uint32_t hw = 0; hw < kHwCsg; hw++) {
++		hw_csg_group[hw] = -1;
++	}
++	for (uint32_t s = 0; s < kMaxGroups; s++) {
++		RMGroup *g = &groups[s];
++		if (!g->used) {
++			continue;
++		}
++		g->hw_slot = -1;
++		g->csg_in = NULL;
++		g->csg_out = NULL;
++		for (uint32_t i = 0; i < g->nq; i++) {
++			g->q[i].cs_in = NULL;
++			g->q[i].cs_out = NULL;
++			g->q[i].uin = NULL;
++			g->q[i].uout = NULL;
++			g->q[i].uin_pa = 0;
++		}
++	}
++	for (uint32_t as = 1; as <= kHwAs; as++) {
++		hw_as_vm[as] = 0;
++	}
++	for (uint32_t v = 1; v <= kMaxVms; v++) {
++		if (vms[v].used) {
++			vms[v].hw_as = 0;
++		}
++	}
++	int e = rodin_mali_reset();
++	if (e != 0) {
++		IOLog("RODIN MALI GPU: GPU/MCU reset FAILED (%d, MCU_STATUS %u)\n", e, rd(0x704));
++		return false;
++	}
++	sh_from_gpu();
++	const volatile uint32_t *gl = (const volatile uint32_t *)sh_va;
++	glb_in = shp(gl[2]);
++	glb_out = shp(gl[3]);
++	glb_timers_locked();
++	mmu_seen = 0;
++	mcu_seen = rd(0x704);
++	/* Retire any jobs already written into sync pages before the reset, then re-pack
++	 * remaining jobs of every surviving group from ring offset 0 and re-queue them. */
++	ready_groups = 0;
++	for (uint32_t s = 0; s < kMaxGroups; s++) {
++		RMGroup *g = &groups[s];
++		if (!g->used || g->stop_requested) {
++			continue;
++		}
++		rodin_mali_gpu_to_cpu(bo_pa(&g->syncs, 0), 16 * kMaxQueues);
++		const volatile uint64_t *seq = (const volatile uint64_t *)g->syncs.mem->getBytesNoCopy();
++		bool has_work = false;
++		for (uint32_t i = 0; i < g->nq; i++) {
++			RMQueue *q = &g->q[i];
++			uint64_t done = seq[2 * i];
++			while (q->job_count && q->jobs[q->job_head].seqno <= done) {
++				RMJob *j = &q->jobs[q->job_head];
++				for (uint32_t k = 0; k < j->nsig; k++) {
++					RMSync *so = g->owner->sync(j->sig[k].handle);
++					if (so && so->value < j->sig[k].value) {
++						so->value = j->sig[k].value;
++					}
++				}
++				q->completed = j->seqno;
++				q->job_head = (q->job_head + 1) % kMaxJobs;
++				q->job_count--;
++			}
++			q->published = q->completed;
++			q->insert = 0;
++			q->progress_at = 0;
++			q->stalled = 0;
++			for (uint32_t k = 0; k < q->job_count; k++) {
++				RMJob *j = &q->jobs[(q->job_head + k) % kMaxJobs];
++				q->insert += ring_job(q, g->syncs_va + 16 * i, j->stream, j->stream_size, j->flush_id,
++				    j->probe_va, j->times_va);
++				j->ring_end = q->insert;
++			}
++			has_work |= q->job_count != 0;
++		}
++		if (has_work) {
++			ready_groups |= 1u << s;
++		}
++	}
++	rodin_gpu_wake();
++	pend_settle();
++	if (serial_groups && ready_groups) {
++		dispatch_group();
++	} else if (!serial_groups && ready_groups) {
++		for (uint32_t s = 0; s < kMaxGroups; s++) {
++			if ((ready_groups & (1u << s)) && groups[s].used && !groups[s].stop_requested && group_bind_hw(&groups[s])) {
++				publish_group(&groups[s]);
++			}
++		}
++	}
++	IOLockWakeup(dev_lock, &wait_event, false);
++	IOLog("RODIN MALI GPU: GPU/MCU recovery #%u complete (MCU_STATUS %u, ready 0x%x)\n",
++	    gpu_resets, rd(0x704), ready_groups);
++	return true;
++}
++
+ extern "C" void
+ RodinMaliStart(void)
+ {

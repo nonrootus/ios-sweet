@@ -89,7 +89,7 @@ air_cache_path(const void *bitcode, size_t size, const char *entry, char path[25
 {
    /* two 64-bit FNV-1a hashes of different seeds over the build stamp, the bitcode and the entry point, and the
     * bitcode's length: 128 bits, enough to tell CoreAnimation's few hundred specialisations apart */
-   static const char stamp[] = __DATE__ " " __TIME__ " air-cache 2";
+   static const char stamp[] = __DATE__ " " __TIME__ " air-cache 3";
    uint64_t h1 = 0xcbf29ce484222325ull, h2 = 0x84222325cbf29ce4ull;
    const unsigned char *parts[3] = { (const unsigned char *)stamp, bitcode, (const unsigned char *)entry };
    size_t lens[3] = { sizeof(stamp), size, entry ? strlen(entry) + 1 : 0 };
@@ -131,7 +131,7 @@ air_cache_store(const char *path, const nir_shader *nir, const struct air_shader
 {
    struct blob b;
    blob_init(&b);
-   blob_write_uint32(&b, 0x52414332);   /* 'RAC2' */
+   blob_write_uint32(&b, 0x52414333);   /* 'RAC3' */
    struct air_shader_info raw = *info;
    blob_write_bytes(&b, &raw, sizeof(raw));
    blob_str(&b, info->entry_point);
@@ -203,7 +203,7 @@ air_cache_load(const char *path, void *mem, const nir_shader_compiler_options *o
    blob_reader_init(&r, data, st.st_size);
    nir_shader *nir = NULL;
    struct air_shader_info in;
-   if (blob_read_uint32(&r) != 0x52414332)
+   if (blob_read_uint32(&r) != 0x52414333)
       goto out;
    blob_copy_bytes(&r, &in, sizeof(in));
    in.entry_point = blob_read_str(&r, mem);
@@ -684,6 +684,7 @@ struct rwa_compute {
    struct pipe_resource *grid_res;  /* the partial-group count, a constant buffer, made on demand */
    struct pipe_resource *cdata;     /* the module's constant tables, bound at AIR_CONSTANT_DATA_UBO */
    bool sysval_used;                /* the kernel reads a system value, so the table is bound at AIR_SYSVAL_UBO */
+   bool cso_sysval_used;            /* lower_kernel_inputs added AIR_SYSVAL_UBO on the compiled variant */
    void *inline_cso[PIPE_MAX_SAMPLERS]; /* the shader's own constexpr samplers, by resource index */
    uint32_t shadow_samplers;        /* one bit per sampler index a shadow (sample_compare) reads */
 };
@@ -1033,6 +1034,7 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
    struct threadgroup_bases tb;
    threadgroup_bases_for(compute, block, &tb);
    lower_kernel_inputs(cs, &tb, grid_slot, guarded);
+   bool cso_sysval_used = cs->info.num_ubos > AIR_SYSVAL_UBO;
    /* strict: no kernel input may reach the backend after its lowering */
    if (!refuse_unbacked(cs, "the kernel", false, why, why_size)) {
       ralloc_free(cs);
@@ -1064,6 +1066,7 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
       }
    }
    compute->cso = cso;
+   compute->cso_sysval_used = cso_sysval_used;
    memcpy(compute->cso_block, block, sizeof(compute->cso_block));
    compute->cso_guarded = guarded;
    memcpy(compute->cso_tg_len, compute->threadgroup_len, sizeof(compute->threadgroup_len));
@@ -1625,7 +1628,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
     * frame until the launch below reads it) */
    unsigned sysval[AIR_SYSVAL_BYTES / 4] = { groups[0], groups[1], groups[2],
                                              group_size[0], group_size[1], group_size[2] };
-   if (compute->sysval_used) {   /* only a kernel that reads a sysval binds the table */
+   if (compute->sysval_used || compute->cso_sysval_used) {   /* only a kernel that reads a sysval binds the table */
       if (cb[AIR_SYSVAL_UBO].buffer) {
          say(why, why_size, "%s binds a constant buffer at index %u, where the system values are",
              compute->info.entry_point ? compute->info.entry_point : "the kernel", AIR_SYSVAL_UBO);
@@ -3993,6 +3996,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
       vst.cb[AIR_SYSVAL_UBO].user_buffer = sysval_vs;
       vst.cb[AIR_SYSVAL_UBO].buffer_size = AIR_SYSVAL_BYTES;
       vst.num_cb = MAX2(vst.num_cb, AIR_SYSVAL_UBO + 1);
+   }
+   if (render->sysval_used[1]) {
+      if (fst.cb[AIR_SYSVAL_UBO].buffer) {
+         say(why, why_size, "%s binds a constant buffer at index %u, where the system values are",
+             "the fragment function", AIR_SYSVAL_UBO);
+         goto out;
+      }
+      fst.cb[AIR_SYSVAL_UBO].user_buffer = sysval_vs;
+      fst.cb[AIR_SYSVAL_UBO].buffer_size = AIR_SYSVAL_BYTES;
+      fst.num_cb = MAX2(fst.num_cb, AIR_SYSVAL_UBO + 1);
    }
    apply_stage(pipe, MESA_SHADER_VERTEX, &vst);
    apply_stage(pipe, MESA_SHADER_FRAGMENT, &fst);

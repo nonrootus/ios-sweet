@@ -1,0 +1,177 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index ff82882..80d57bf 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -86,13 +86,15 @@ static LCK_MTX_DECLARE(rodin_gpio_mtx, &rodin_hw_grp);
+ static LCK_MTX_DECLARE(rodin_conn_mtx, &rodin_hw_grp);
+ static LCK_MTX_DECLARE(rodin_gpueb_mtx, &rodin_hw_grp);
+ static volatile bool rodin_dram_ready;
++static volatile bool rodin_wifi_ready = true;
+ 
+ /* The DVFS thread owns all frequency requests. A touch or a new display
+  * frame only needs to wake it once when leaving the quiet state. */
+-static uint32_t rodin_ui_recent, rodin_ui_idle;
++static uint32_t rodin_ui_recent, rodin_touch_recent, rodin_ui_idle;
+ static int rodin_cpu_chan;
+ volatile bool rodin_display_off;
+ void rodin_ui_activity(void);
++static void rodin_touch_activity(void);
+ void rodin_gpu_wake(void);
+ extern void rodin_cpu_idle_times(uint64_t out[8]);
+ 
+@@ -105,6 +107,13 @@ rodin_ui_activity(void)
+ 	}
+ }
+ 
++static void
++rodin_touch_activity(void)
++{
++	__atomic_store_n(&rodin_touch_recent, 1, __ATOMIC_RELEASE);
++	rodin_ui_activity();
++}
++
+ static uint32_t
+ rd32(vm_offset_t base, uint32_t off)
+ {
+@@ -316,12 +325,8 @@ rodin_debug_pause(void)
+ static void
+ rodin_wifi_pause(void)
+ {
+-	static int slow = -1;
+-	if (slow < 0) {
+-		slow = 0;
+-		PE_parse_boot_argn("rodinslowboot", &slow, sizeof(slow));
+-	}
+-	rodin_wait_ms(slow ? 2500 : 250);
++	/* MT6637 A-die / CONNSYS bring-up requires the original 2.5 s settling pauses (0395/xnu156). */
++	rodin_wait_ms(2500);
+ }
+ 
+ /* GPIO n: mode (4 bits), direction, output and input levels. */
+@@ -1245,8 +1250,8 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 			continue;
+ 		}
+ 		/* 0368: the chip makes a frame every 7.4 ms (135 Hz). In use: 3 ms after the last one, then every ms;
+-		 * untouched for about 2 s: every 8 ms. */
+-		rodin_wait_ms(frames - last_touch > 250 ? 8 : (got ? 3 : 1));
++		 * untouched for about 2 s: every 12 ms. */
++		rodin_wait_ms(frames - last_touch > 250 ? 12 : (got ? 3 : 1));
+ 		got = false;
+ 		polls++;
+ 		if (frames - rep_frames >= 500 && reports < 120) {
+@@ -1395,7 +1400,7 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 		uint32_t np = thp_track(R, C, sign, thr, flip, report != 0);
+ 		if (np) {
+ 			last_touch = frames;
+-			rodin_ui_activity();
++			rodin_touch_activity();
+ 		}
+ 		/* The baseline follows: untouched nodes at 1/64 per frame, touched ones at 1/1024 (a stuck
+ 		 * phantom fades in seconds), a finger's at 1/4096 (0368: a finger held still lost half in 5 s). Noise: the frame's largest residual while nothing is touched. */
+@@ -2798,7 +2803,7 @@ static void rodin_wifi_snapshot(const char *tag);
+ static void
+ rodin_wifi_buckboost(void)
+ {
+-	uint32_t bb = 1;
++	uint32_t bb = 0;
+ 	(void)PE_parse_boot_argn("rodinwifibb", &bb, sizeof(bb));
+ 	uint8_t r4 = 0, old5 = 0, new5 = 0;
+ 	lck_mtx_lock(&rodin_i2c5_lock);
+@@ -3590,6 +3595,7 @@ rodin_wifi_fw_start(void)
+ 		}
+ 	}
+ 	rodin_wifi_snapshot("firmware running");
++	__atomic_store_n(&rodin_wifi_ready, true, __ATOMIC_RELEASE);
+ 	if (a) {
+ 		rodin_wifi_scan();
+ 	}
+@@ -3779,12 +3785,10 @@ rodin_wifi_thread(void *arg, wait_result_t result)
+ 	uintptr_t what = (uintptr_t)arg;     /* 1: power on, 2: RAM scan */
+ 	(void)result;
+ 	rodin_wait_ms(15000);
+-	for (uint32_t waited = 0; waited < 15000 && !__atomic_load_n(&rodin_dram_ready, __ATOMIC_ACQUIRE); waited += 100) {
+-		rodin_wait_ms(100);
+-	}
+ 	if ((what & 1) && rodin_wifi_places()) {
+ 		rodin_wifi_power_on();
+ 	}
++	__atomic_store_n(&rodin_wifi_ready, true, __ATOMIC_RELEASE);
+ 	if (!(what & 2)) {
+ 		return;
+ 	}
+@@ -5332,7 +5336,8 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 			last_sec = now;
+ 		}
+ 		bool active = __atomic_exchange_n(&rodin_ui_recent, 0, __ATOMIC_SEQ_CST) != 0;
+-		if (active) {
++		bool touched = __atomic_exchange_n(&rodin_touch_recent, 0, __ATOMIC_ACQ_REL) != 0;
++		if (touched) {
+ 			boost_ticks = 3;
+ 		} else if (boost_ticks) {
+ 			boost_ticks--;
+@@ -5504,7 +5509,10 @@ rodin_dram_thread(void *arg, wait_result_t result)
+ {
+ 	uint32_t level = (uint32_t)(uintptr_t)arg;
+ 	(void)result;
+-	rodin_wait_ms(12000);                   /* bring DVFSRC up before Wi-Fi starts */
++	rodin_wait_ms(25000);                   /* bring Wi-Fi up at LK's fixed 3094 Mbps first, as 0395/xnu156 did */
++	for (uint32_t waited = 0; waited < 25000 && !__atomic_load_n(&rodin_wifi_ready, __ATOMIC_ACQUIRE); waited += 250) {
++		rodin_wait_ms(250);
++	}
+ 	vm_offset_t dv = ml_io_map(0x1c00f000, 0x1000), sp = ml_io_map(0x1c001000, 0x1000);
+ 	if (!dv || !sp) {
+ 		printf("RODIN DRAM: MMIO mapping failed\n");
+@@ -5525,7 +5533,7 @@ rodin_dram_thread(void *arg, wait_result_t result)
+ 		return;
+ 	}
+ 	printf("RODIN DRAM: asking the firmware for its tables in 2.5 s\n");
+-	rodin_debug_pause();
++	rodin_wait_ms(2500);
+ 	for (uint32_t i = 0; i < 10; i++) {
+ 		uint64_t v = 0, f = 0;
+ 		const uint64_t ev = i < 6 ? rodin_smc_vcorefs(VCOREFS_GET_VCORE_UV, i, &v) : 0;
+@@ -5540,7 +5548,7 @@ rodin_dram_thread(void *arg, wait_result_t result)
+ 	const uint32_t vlevel = rodin_vcore_level(uv), old = rd32(dv, 0x18);
+ 	const uint32_t want = (old & ~0xf070u) | level << 12 | vlevel << 4;
+ 	printf("RODIN DRAM: request %08x -> %08x (DRAM level %u, Vcore level %u for %u uV) in 2.5 s\n", old, want, level, vlevel, uv);
+-	rodin_debug_pause();
++	rodin_wait_ms(2500);
+ 	wr32(dv, 0x18, want);
+ 	if (rd32(dv, 0x18) != want) {
+ 		printf("RODIN DRAM: the request did not stay (%08x): not started\n", rd32(dv, 0x18));
+@@ -5554,7 +5562,7 @@ rodin_dram_thread(void *arg, wait_result_t result)
+ 	rodin_dram_ceiling(DRAM_GEAR_MAX);      /* before it runs, and again after: the start may clear it */
+ 	if (!(rd32(dv, 0x0) & 1)) {
+ 		printf("RODIN DRAM: ceiling %08x; starting DVFSRC in 2.5 s\n", rd32(dv, 0x6a8));
+-		rodin_debug_pause();
++		rodin_wait_ms(2500);
+ 		uint64_t type = 0;
+ 		const uint64_t e = rodin_smc_vcorefs(VCOREFS_INIT, 0, &type);
+ 		rodin_dram_ceiling(DRAM_GEAR_MAX);
+@@ -5639,8 +5647,11 @@ rodin_input_init(void)
+ 	}
+ 	if (wifion || wifidiag) {
+ 		void *what = (void *)(uintptr_t)((wifion ? 1 : 0) | (wifidiag ? 2 : 0));
++		__atomic_store_n(&rodin_wifi_ready, false, __ATOMIC_RELEASE);
+ 		if (kernel_thread_start(rodin_wifi_thread, what, &thread) == KERN_SUCCESS) {
+ 			thread_deallocate(thread);
++		} else {
++			__atomic_store_n(&rodin_wifi_ready, true, __ATOMIC_RELEASE);
+ 		}
+ 	}
+ 	int gpu = 0;
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 48de403..83a55c1 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -3928,8 +3928,8 @@ glb_timers_locked(void)
+ 		f = 13000000;
+ 	}
+ 	const uint64_t div = 1000000ULL << 10;
+-	uint32_t pwroff = (uint32_t)((10000ULL * f + div - 1) / div) & 0x7fffffffu;
+-	uint32_t idle = (uint32_t)((800ULL * f + div - 1) / div) & 0x7fffffffu;
++	uint32_t pwroff = (uint32_t)((400ULL * f + div - 1) / div) & 0x7fffffffu;
++	uint32_t idle = (uint32_t)((150ULL * f + div - 1) / div) & 0x7fffffffu;
+ 	const uint32_t mask = (1u << 1) | (1u << 3);
+ 	sh_from_gpu();
+ 	glb_in[0x10 / 4] = (uint32_t)((5ULL * 500 * 1024 * 1024) >> 10);

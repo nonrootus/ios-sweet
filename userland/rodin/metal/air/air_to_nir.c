@@ -4105,12 +4105,13 @@ load_through_choice(struct air_ctx *c, struct air_val *v, const struct air_type 
    return nir_bcsel(&c->b, v->def, a, b);
 }
 
-/* Whether a pointer chosen at run time has a member of an argument buffer on either side. */
+/* Whether a pointer chosen at run time resolves per side (an argument buffer, texture or sampler). */
 static bool
 choice_has_argbuf(const struct air_val *v)
 {
    if (v->kind == AIR_VAL_PTR)
-      return v->ptr.class == AIR_PTR_ARGBUF;
+      return v->ptr.class == AIR_PTR_ARGBUF || v->ptr.class == AIR_PTR_TEXTURE ||
+             v->ptr.class == AIR_PTR_SAMPLER;
    if (v->kind != AIR_VAL_PTR_SELECT || v->num_elems != 2)
       return false;
    return choice_has_argbuf(v->elems[0]) || choice_has_argbuf(v->elems[1]);
@@ -4753,7 +4754,8 @@ air_value_kind_name(const struct air_value *v)
 static struct air_val *
 load_handle_val(struct air_ctx *c, struct air_ptr base, const struct air_type *t)
 {
-   if (t->kind == AIR_TYPE_POINTER || (t->kind == AIR_TYPE_INT && t->bits == 64)) {
+   if (t->kind == AIR_TYPE_POINTER || t->kind == AIR_TYPE_INT || t->kind == AIR_TYPE_VECTOR ||
+       (t->kind == AIR_TYPE_STRUCT && t->num_members == 0)) {
       struct air_ptr h = base;
       h.offset = NULL;
       h.pointee = t->kind == AIR_TYPE_POINTER ? t->elem : NULL;

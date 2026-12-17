@@ -1,0 +1,95 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 2a6fd7e..e966164 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -208,6 +208,7 @@ rodin_pmic_readable(uint8_t sid, uint16_t addr)
+ 	case MT6363_SID:
+ 		return addr == MT6363_TOPSTATUS || (addr >= 0x0008 && addr <= 0x0025) ||
+ 		       (addr >= 0x0130 && addr <= 0x0145) || (addr >= 0x0a08 && addr <= 0x0a27) ||
++		       addr == 0x0a33 || addr == 0x0a34 ||
+ 		       addr == 0x24e ||                 /* 0373: VBUCK2's voltage (Vcore) */
+ 		       addr == MT6363_VRFIO18_MON || addr == MT6363_VRFIO18_RC67_EN || addr == MT6363_VRFIO18_RC89_EN ||
+ 		       addr == MT6363_VRFIO18_RC67_CFG || addr == MT6363_VRFIO18_RC89_CFG ||
+@@ -245,7 +246,8 @@ rodin_pmic_writable(uint8_t sid, uint16_t addr)
+ 		       addr == MT6363_VCN13_RC67_EN || addr == MT6363_VCN13_RC89_EN ||
+ 		       addr == MT6363_VCN13_RC67_CFG || addr == MT6363_VCN13_RC89_CFG ||
+ 		       addr == MT6363_VCN13_RC67_MD || addr == MT6363_VCN13_RC89_MD ||
+-		       addr == MT6363_VBOCK0 || addr == MT6363_VS2_VOTER_SET;
++		       addr == MT6363_VBOCK0 || addr == MT6363_VS2_VOTER_SET ||
++		       addr == 0x0a14 || addr == 0x0a33 || addr == 0x0a34;
+ 	}
+ 	return sid == MT6368_SID && (addr == MT6368_LDO_VTP_EN ||
+ 	       addr == MT6368_VANT18_EN || addr == MT6368_VANT18_OPEN ||
+@@ -5617,26 +5619,54 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 				last_mode = mode;
+ 				last_status = status;
+ 			}
+-			/* 0405: read-only MT6363 TOP/RST/STRUP snapshot to locate SELFWDT (0x40/0x41) */
++			/* 0406: disarm MT6363 SELFWDT (0x0a14 bit 0, 80 s PWRKEY hang timer) using coreboot's
++			 * STRUP write-protect key (0x0a33=0x29, 0x0a34=0x47) if needed, and log 0a14..0a17. */
+ 			if (observations == 1 || observations % 60 == 0) {
+-				uint8_t top[16] = { 0 }, rst[16] = { 0 }, st0[16] = { 0 }, st1[16] = { 0 };
+-				for (uint16_t k = 0; k < 16; k++) {
+-					(void)rodin_pmic_read(MT6363_SID, (uint16_t)(0x000c + k), &top[k]);
+-					(void)rodin_pmic_read(MT6363_SID, (uint16_t)(0x0130 + k), &rst[k]);
+-					(void)rodin_pmic_read(MT6363_SID, (uint16_t)(0x0a08 + k), &st0[k]);
+-					(void)rodin_pmic_read(MT6363_SID, (uint16_t)(0x0a18 + k), &st1[k]);
++				static int disarm_wdt = -1;
++				if (disarm_wdt < 0) {
++					disarm_wdt = 1;
++					PE_parse_boot_argn("rodinselfwdt", &disarm_wdt, sizeof(disarm_wdt));
++				}
++				if (disarm_wdt) {
++					uint8_t cur = 0, after = 0;
++					lck_mtx_lock(&rodin_pmif_mtx);
++					int r0 = rodin_pmic_read_locked(MT6363_SID, 0x0a14, &cur);
++					if (r0 == 0 && (cur & 0x01u)) {
++						uint8_t want = (uint8_t)(cur & ~0x01u);
++						unsigned used_key = 0;
++						int wrc = rodin_pmic_write_locked(MT6363_SID, 0x0a14, want);
++						(void)rodin_pmic_read_locked(MT6363_SID, 0x0a14, &after);
++						if (wrc != 0 || (after & 0x01u)) {
++							used_key = 1;
++							(void)rodin_pmic_write_locked(MT6363_SID, 0x0a33, 0x29);
++							(void)rodin_pmic_write_locked(MT6363_SID, 0x0a34, 0x47);
++							wrc = rodin_pmic_write_locked(MT6363_SID, 0x0a14, want);
++							(void)rodin_pmic_read_locked(MT6363_SID, 0x0a14, &after);
++							(void)rodin_pmic_write_locked(MT6363_SID, 0x0a33, 0x00);
++							(void)rodin_pmic_write_locked(MT6363_SID, 0x0a34, 0x00);
++						}
++						lck_mtx_unlock(&rodin_pmif_mtx);
++						printf("RODIN PMIC: MT6363 SELFWDT 0x0a14: 0x%02x -> 0x%02x (key=%u, rc=%d, poll=%u)\n",
++						    cur, after, used_key, wrc, observations);
++					} else {
++						lck_mtx_unlock(&rodin_pmif_mtx);
++					}
++				}
++				uint8_t sw[4] = { 0 };
++				for (uint16_t k = 0; k < 4; k++) {
++					(void)rodin_pmic_read(MT6363_SID, (uint16_t)(0x0a14 + k), &sw[k]);
++				}
++				printf("RODIN PMIC: MT6363 poll %u selfwdt 0a14..0a17: %02x %02x %02x %02x\n",
++				    observations, sw[0], sw[1], sw[2], sw[3]);
++				if (observations == 1) {
++					uint8_t st0[16] = { 0 };
++					for (uint16_t k = 0; k < 16; k++) {
++						(void)rodin_pmic_read(MT6363_SID, (uint16_t)(0x0a08 + k), &st0[k]);
++					}
++					printf("RODIN PMIC: MT6363 poll %u 0a08: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++					    observations, st0[0], st0[1], st0[2], st0[3], st0[4], st0[5], st0[6], st0[7],
++					    st0[8], st0[9], st0[10], st0[11], st0[12], st0[13], st0[14], st0[15]);
+ 				}
+-				printf("RODIN PMIC: MT6363 poll %u 000c: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+-				    observations, top[0], top[1], top[2], top[3], top[4], top[5], top[6], top[7],
+-				    top[8], top[9], top[10], top[11], top[12], top[13], top[14], top[15]);
+-				printf("RODIN PMIC: MT6363 poll %u 0130: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+-				    observations, rst[0], rst[1], rst[2], rst[3], rst[4], rst[5], rst[6], rst[7],
+-				    rst[8], rst[9], rst[10], rst[11], rst[12], rst[13], rst[14], rst[15]);
+-				printf("RODIN PMIC: MT6363 poll %u 0a08: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x | 0a18: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+-				    observations, st0[0], st0[1], st0[2], st0[3], st0[4], st0[5], st0[6], st0[7],
+-				    st0[8], st0[9], st0[10], st0[11], st0[12], st0[13], st0[14], st0[15],
+-				    st1[0], st1[1], st1[2], st1[3], st1[4], st1[5], st1[6], st1[7],
+-				    st1[8], st1[9], st1[10], st1[11], st1[12], st1[13]);
+ 			}
+ 		}
+ 		uint32_t dk = rodin_batt_dk;

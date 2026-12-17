@@ -131,7 +131,7 @@ air_cache_store(const char *path, const nir_shader *nir, const struct air_shader
 {
    struct blob b;
    blob_init(&b);
-   blob_write_uint32(&b, 0x52414331);   /* 'RAC1' */
+   blob_write_uint32(&b, 0x52414332);   /* 'RAC2' */
    struct air_shader_info raw = *info;
    blob_write_bytes(&b, &raw, sizeof(raw));
    blob_str(&b, info->entry_point);
@@ -203,7 +203,7 @@ air_cache_load(const char *path, void *mem, const nir_shader_compiler_options *o
    blob_reader_init(&r, data, st.st_size);
    nir_shader *nir = NULL;
    struct air_shader_info in;
-   if (blob_read_uint32(&r) != 0x52414331)
+   if (blob_read_uint32(&r) != 0x52414332)
       goto out;
    blob_copy_bytes(&r, &in, sizeof(in));
    in.entry_point = blob_read_str(&r, mem);
@@ -1915,6 +1915,15 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape, i
       target = PIPE_TEXTURE_2D_ARRAY;
       d = 1;
       array_size = layers;
+      break;
+   case RWA_TYPE_CUBE:
+   case RWA_TYPE_CUBE_ARRAY:
+      if (w != h || d != 1) {
+         say(why, why_size, "a cube texture of %ux%ux%u: a cube's faces are square", w, h, d);
+         return NULL;
+      }
+      target = shape->type == RWA_TYPE_CUBE ? PIPE_TEXTURE_CUBE : PIPE_TEXTURE_CUBE_ARRAY;
+      array_size = 6 * (shape->type == RWA_TYPE_CUBE ? 1 : layers);
       break;
    case RWA_TYPE_3D:
       target = PIPE_TEXTURE_3D;

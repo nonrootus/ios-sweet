@@ -4750,6 +4750,62 @@ air_value_kind_name(const struct air_value *v)
    return "a constant of an unknown kind";
 }
 
+static struct air_val *
+load_handle_val(struct air_ctx *c, struct air_ptr base, const struct air_type *t)
+{
+   if (t->kind == AIR_TYPE_POINTER || (t->kind == AIR_TYPE_INT && t->bits == 64)) {
+      struct air_ptr h = base;
+      h.offset = NULL;
+      h.pointee = t->kind == AIR_TYPE_POINTER ? t->elem : NULL;
+      if (base.offset && nir_src_is_const(nir_src_for_ssa(base.offset))) {
+         uint64_t off = nir_src_as_uint(nir_src_for_ssa(base.offset));
+         if (off % 8) {
+            air_error(c, "instruction: a handle loaded from byte %u of an array "
+                         "of handles", (unsigned)off);
+            return NULL;
+         }
+         h.binding += (unsigned)(off / 8);
+      } else if (base.offset) {
+         nir_def *k = nir_ushr_imm(&c->b, nir_u2u32(&c->b, base.offset), 3);
+         h.index = h.index ? nir_iadd(&c->b, h.index, k) : k;
+      }
+      return air_val_ptr(c, h);
+   }
+   if (t->kind == AIR_TYPE_STRUCT && t->num_members > 0 && t->num_members <= 128) {
+      struct air_val *agg = air_val_agg(c, t->num_members);
+      for (unsigned i = 0; i < t->num_members; i++) {
+         uint64_t moff = air_struct_member_offset(c->m, t, i);
+         struct air_ptr mp = moff ? air_ptr_add(c, base, nir_imm_int(&c->b, (int)moff)) : base;
+         agg->elems[i] = load_handle_val(c, mp, t->members[i]);
+         if (!agg->elems[i])
+            return NULL;
+      }
+      return agg;
+   }
+   if (t->kind == AIR_TYPE_ARRAY && t->count > 0 && t->count <= 128) {
+      if (base.class == AIR_PTR_SAMPLER && base.pointee == t && t->count == 2 &&
+          t->elem->kind == AIR_TYPE_INT && t->elem->bits == 64 && !base.offset) {
+         struct air_val *agg = air_val_agg(c, 2);
+         struct air_ptr h = base;
+         h.pointee = NULL;
+         agg->elems[0] = air_val_ptr(c, h);
+         agg->elems[1] = air_val_ssa(c, nir_imm_int64(&c->b, 0));
+         return agg;
+      }
+      uint64_t stride = air_type_alloc_size(c->m, t->elem);
+      struct air_val *agg = air_val_agg(c, (unsigned)t->count);
+      for (unsigned i = 0; i < t->count; i++) {
+         uint64_t eoff = i * stride;
+         struct air_ptr ep = eoff ? air_ptr_add(c, base, nir_imm_int(&c->b, (int)eoff)) : base;
+         agg->elems[i] = load_handle_val(c, ep, t->elem);
+         if (!agg->elems[i])
+            return NULL;
+      }
+      return agg;
+   }
+   return NULL;
+}
+
 static bool
 translate_instruction(struct air_ctx *c, const struct air_inst *in)
 {
@@ -5058,28 +5114,16 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          return true;
       }
       /* The handle of a texture or sampler bound at program scope, loaded from its global's
-       * first word (plan_globals): it is the binding itself. */
-      if (in->base.type->kind == AIR_TYPE_POINTER &&
-          (p->ptr.class == AIR_PTR_TEXTURE || p->ptr.class == AIR_PTR_SAMPLER)) {
-         /* ... or from inside an array of handles, a parameter or a global spanning several
-          * bindings: the binding as far into it as the byte offset says, eight bytes a handle --
-          * at a constant, that binding; at an index the shader computes, the first and the
-          * index (air_ptr.index), which the texture operation takes as its texture offset */
-         struct air_ptr h = p->ptr;
-         h.offset = NULL;
-         h.pointee = in->base.type->elem;
-         if (p->ptr.offset && nir_src_is_const(nir_src_for_ssa(p->ptr.offset))) {
-            uint64_t off = nir_src_as_uint(nir_src_for_ssa(p->ptr.offset));
-            if (off % 8)
-               return air_error(c, "instruction: a handle loaded from byte %u of an array "
-                                   "of handles", (unsigned)off);
-            h.binding += (unsigned)(off / 8);
-         } else if (p->ptr.offset) {
-            nir_def *k = nir_ushr_imm(&c->b, nir_u2u32(&c->b, p->ptr.offset), 3);
-            h.index = h.index ? nir_iadd(&c->b, h.index, k) : k;
+       * first word (plan_globals), or a C++ metal::texture / metal::sampler / array wrapper or
+       * 64-bit handle token (iOS 16): it resolves directly to the binding(s). */
+      if (p->ptr.class == AIR_PTR_TEXTURE || p->ptr.class == AIR_PTR_SAMPLER) {
+         struct air_val *hv = load_handle_val(c, p->ptr, in->base.type);
+         if (hv) {
+            air_set(c, &in->base, hv);
+            return true;
          }
-         air_set(c, &in->base, air_val_ptr(c, h));
-         return true;
+         if (c->error[0])
+            return false;
       }
       nir_def *res = air_load_ptr(c, p->ptr, in->base.type, in->align);
       if (!res)

@@ -1,0 +1,165 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index bd25679..ff82882 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -1662,7 +1662,9 @@ struct rodin_i2c {
+ 	int state;                              /* 0 untried, 1 ready, -1 unusable */
+ };
+ static struct rodin_i2c i2c_gauge = { "I2C10", 0x11280000u, 0x11284000u, 0, 0, 0, 0 };    /* bq28z610 */
+-static struct rodin_i2c i2c_chg = { "I2C5", 0x11f01000u, 0x11f02000u, 1, 0, 0, 0 };       /* MT6375 */
++static struct rodin_i2c i2c_chg = { "I2C5", 0x11f01000u, 0x11f02000u, 1, 0, 0, 0 };       /* MT6375, rt6160 */
++static LCK_GRP_DECLARE(rodin_i2c5_grp, "rodin_i2c5");
++static LCK_MTX_DECLARE(rodin_i2c5_lock, &rodin_i2c5_grp);
+ static unsigned batt_reads, batt_errors;
+ 
+ static uint16_t
+@@ -1777,7 +1779,9 @@ rodin_charger_log(void)
+ 		"done", "fault", "?9", "?10", "?11", "?12", "?13", "?14", "otg",
+ 	};
+ 	uint8_t vid = 0, top1 = 0, aicr = 0, mivr = 0, vchg = 0, ichg = 0, wdt = 0, stat = 0;
++	lck_mtx_lock(&rodin_i2c5_lock);
+ 	if (!i2c_bus_ready(&i2c_chg)) {
++		lck_mtx_unlock(&rodin_i2c5_lock);
+ 		return;
+ 	}
+ 	int e = i2c_wrrd(&i2c_chg, 0x34, 0x00, &vid, 1);
+@@ -1788,6 +1792,7 @@ rodin_charger_log(void)
+ 	e = e ? e : i2c_wrrd(&i2c_chg, 0x34, 0x26, &ichg, 1);
+ 	e = e ? e : i2c_wrrd(&i2c_chg, 0x34, 0x2a, &wdt, 1);
+ 	e = e ? e : i2c_wrrd(&i2c_chg, 0x34, 0x34, &stat, 1);
++	lck_mtx_unlock(&rodin_i2c5_lock);
+ 	if (e) {
+ 		printf("RODIN CHARGER: MT6375 read error %d\n", e);
+ 		return;
+@@ -2785,12 +2790,50 @@ rodin_conn_wr(uint32_t pa, uint32_t v)
+ 
+ static void rodin_wifi_snapshot(const char *tag);
+ 
++/*
++ * 0402: RT6160 buck-boost at 0x75 on I2C5 feeds MT6368 VCN33_1 & VCN33_2. Power-on reset leaves
++ * reg 0x05 at 0x39 (3450 mV); at low VBAT (< 3.70 V) VCN33 drops out unless reg 0x05 is raised to
++ * 0x41 (3650 mV = 2025 + 65 * 25 mV), matching HyperOS trace1.txt before VCN33_1/VCN33_2 enable.
++ */
++static void
++rodin_wifi_buckboost(void)
++{
++	uint32_t bb = 1;
++	(void)PE_parse_boot_argn("rodinwifibb", &bb, sizeof(bb));
++	uint8_t r4 = 0, old5 = 0, new5 = 0;
++	lck_mtx_lock(&rodin_i2c5_lock);
++	if (!i2c_bus_ready(&i2c_chg)) {
++		lck_mtx_unlock(&rodin_i2c5_lock);
++		printf("RODIN WIFI: rt6160@75 I2C5 not ready\n");
++		return;
++	}
++	int er4 = i2c_wrrd(&i2c_chg, 0x75, 0x04, &r4, 1);
++	int er5 = i2c_wrrd(&i2c_chg, 0x75, 0x05, &old5, 1);
++	int ew = 0;
++	new5 = old5;
++	if (!er5 && bb && (old5 & 0x7fu) != 0x41u) {
++		uint8_t want = (uint8_t)((old5 & 0x80u) | 0x41u);
++		ew = i2c_wr_reg(&i2c_chg, 0x75, 0x05, want);
++		if (!ew) {
++			(void)i2c_wrrd(&i2c_chg, 0x75, 0x05, &new5, 1);
++		}
++	}
++	lck_mtx_unlock(&rodin_i2c5_lock);
++	printf("RODIN WIFI: rt6160@75 reg4=0x%02x(rc=%d) reg5=0x%02x(%u mV,rc=%d) -> 0x%02x(%u mV,wr=%d,bb=%u)\n",
++	    r4, er4, old5, 2025u + (unsigned)(old5 & 0x7fu) * 25u, er5,
++	    new5, 2025u + (unsigned)(new5 & 0x7fu) * 25u, ew, bb);
++	if (!er5 && bb) {
++		delay(500);
++	}
++}
++
+ static void
+ rodin_wifi_wf_on(void)
+ {
+ 	uint32_t v = 0;
+-	/* Wi-Fi supplies: VANT18, VCN33_1, VCN33_2 on (voltages as set: 1.8 V, 0x0d) */
++	/* Wi-Fi supplies: VANT18, rt6160 buck-boost 3.65 V, VCN33_1, VCN33_2 on (voltages as set: 1.8 V, 0x0d) */
+ 	(void)rodin_pmic_update(MT6368_SID, MT6368_VANT18_EN, 0x03, 0x01, "VANT18 on");
++	rodin_wifi_buckboost();
+ 	(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_1_EN, 0x03, 0x01, "VCN33_1 on");
+ 	(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_2_EN, 0x03, 0x01, "VCN33_2 on");
+ 	delay(1000);
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 77f930f..7ede81f 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7533,6 +7533,10 @@ process_signature(proc_t p, struct image_params *imgp)
+ 				 * (xnu157 panicked: "kern_exec.c:7697 Assertion failed: signature_failure_reason != OS_REASON_NULL"). */
+ 				printf("exec %s refused (rodinnoexec)\n", p->p_name);
+ 				signature_failure_reason = os_reason_create(OS_REASON_EXEC, EXEC_EXIT_REASON_SECURITY_POLICY);
++				if (signature_failure_reason != OS_REASON_NULL) {
++					os_reason_set_flags(signature_failure_reason,
++					    OS_REASON_FLAG_NO_CRASH_REPORT | OS_REASON_FLAG_CONSISTENT_FAILURE);
++				}
+ 				error = EPERM;
+ 				goto done;
+ 			}
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 484d1d6..48de403 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -3030,8 +3030,15 @@ stall_report(RMGroup *g, uint32_t s, uint32_t i, uint64_t done)
+ 	uint32_t as = vm->hw_as, a = kAs0 + as * kAsStride;
+ 	uint64_t cmd = (uint64_t)o[0x40 / 4] | (uint64_t)o[0x44 / 4] << 32;
+ 	uint64_t syncp = (uint64_t)o[0x50 / 4] | (uint64_t)o[0x54 / 4] << 32;
+-	IOLog("RODIN MALI GPU: group %u (hw %d) queue %u stalled %u s at job %llu of %llu (status update %s): CS_REQ %08x ACK "
+-	    "%08x, INSERT 0x%llx EXTRACT 0x%llx ACTIVE %u, CMD_PTR 0x%llx\n", s + 1, g->hw_slot, i, q->stalled ? 6 : 2,
++	uint64_t stall_ns = 0;
++	if (q->progress_at) {
++		uint64_t now_t = mach_absolute_time();
++		if (now_t > q->progress_at) {
++			absolutetime_to_nanoseconds(now_t - q->progress_at, &stall_ns);
++		}
++	}
++	IOLog("RODIN MALI GPU: group %u (hw %d) queue %u stalled %llu ms at job %llu of %llu (status update %s): CS_REQ %08x ACK "
++	    "%08x, INSERT 0x%llx EXTRACT 0x%llx ACTIVE %u, CMD_PTR 0x%llx\n", s + 1, g->hw_slot, i, stall_ns / 1000000ULL,
+ 	    done + 1, q->submitted, upd ? "done" : "NOT DONE", q->cs_in[0], o[0],
+ 	    q->insert, *(const volatile uint64_t *)q->uout, q->uout[2], cmd);
+ 	IOLog("RODIN MALI GPU:   WAIT %08x REQ_RESOURCE %08x SYNC 0x%llx value %08x%08x SCOREBOARDS %08x BLOCKED %08x, "
+@@ -3106,25 +3113,25 @@ rodin_mali_complete(void)
+ 	if (!stall_abs) {
+ 		nanoseconds_to_absolutetime(2000000000ULL, &stall_abs);
+ 		nanoseconds_to_absolutetime(1000000000ULL, &app_stall_abs);
+-		nanoseconds_to_absolutetime(100000000ULL, &mmu_grace_abs);
++		nanoseconds_to_absolutetime(25000000ULL, &mmu_grace_abs);
+ 	}
+ 	bool retired = false;
+ 	IOLockLock(dev_lock);
+-	/* GPU page faults and bus errors (MMU_IRQ_RAWSTAT: bit n page fault on AS n, 16 + n bus error): told once */
+-	uint32_t mmu = rd(kMmuIrqRaw);
+-	if (mmu != mmu_seen) {
++	/* GPU page faults (MMU_IRQ_RAWSTAT: bit n page fault on AS n; bits 16+n on CSF are COMMAND_COMPLETED): told once */
++	uint32_t mmu = rd(kMmuIrqRaw), mmu_pf = mmu & 0xffffu;
++	if (mmu_pf != mmu_seen) {
+ 		for (uint32_t as = 1; as <= kHwAs; as++) {
+-			if (mmu & (0x10001u << as) & ~mmu_seen) {
++			if (mmu_pf & (1u << as) & ~mmu_seen) {
+ 				uint32_t a = kAs0 + as * kAsStride;
+ 				uint32_t fs = rd(a + 0x1c);
+-				if ((mmu & (1u << as)) || (fs & 0xffu) != 0) {
++				if ((fs & 0xffu) != 0) {
+ 					IOLog("RODIN MALI GPU: AS%u (VM %u) fault: MMU_IRQ %08x FAULTSTATUS %08x at 0x%llx EXTRA %08x STATUS %08x\n",
+ 					    as, hw_as_vm[as], mmu, fs,
+ 					    (uint64_t)rd(a + 0x20) | (uint64_t)rd(a + 0x24) << 32, rd(a + 0x38), rd(a + 0x28));
+ 				}
+ 			}
+ 		}
+-		mmu_seen = mmu;
++		mmu_seen = mmu_pf;
+ 	}
+ 	/* the MCU's state (MCU_STATUS 0 disabled, 1 enabled, 2 halted, 3 fatal) and GPU_IRQ_RAWSTAT bit 19
+ 	 * (MCU_STATUS_CHANGED, cleared here) when they change: told up to 16 times */
+@@ -3267,8 +3274,8 @@ rodin_mali_complete(void)
+ 			if (log_stall) {
+ 				for (uint32_t i = 0; i < g->nq; i++) {
+ 					if (g->q[i].completed < g->q[i].published && !g->q[i].stalled) {
+-						g->q[i].stalled = 1;
+ 						stall_report(g, s, i, seq[2 * i]);
++						g->q[i].stalled = 1;
+ 					}
+ 				}
+ 			}

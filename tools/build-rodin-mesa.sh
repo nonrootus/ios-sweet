@@ -37,6 +37,8 @@ patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-scratch-clear.patch"
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-pass-times.patch"
 # the last 8 surfaces made into EGL images are kept (no import and VM_BIND of the same surface each time)
 patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-surface-cache.patch"
+# guard 32-UBO shift in bifrost_nir and avoid NULL tiler heap deref when CSF context re-init is refused
+patch -d "$mesa" -p1 --batch < "$here/mesa/rodin-panfrost-ubo-reinit.patch"
 # Metal: hakios-klimt's AIR frontend and its panfrost backend (userland/rodin/metal/README.md)
 cp -R "$here/metal/air" "$mesa/src/compiler/air"
 cp -R "$here/metal/air-panfrost" "$mesa/src/gallium/drivers/panfrost/hakios-air"

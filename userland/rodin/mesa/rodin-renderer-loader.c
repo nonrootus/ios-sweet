@@ -437,13 +437,18 @@ load_rodin_renderer(void)
 	if (!wait_for_gpu(seconds)) {
 		return;
 	}
-	/* rodinmetal=3: CoreAnimation on Metal alone, no OpenGL ES library beside it in this process (the tests still run) */
-	if (bootarg("rodinmetal", value, sizeof(value)) && strcmp(value, "3") == 0) {
-		pthread_t thread;
-		if (pthread_create(&thread, NULL, metal_tests, NULL) == 0) {
-			pthread_detach(thread);
+	/* rodinmetal=3 or 4: CoreAnimation on Metal alone, no OpenGL ES library beside it (4 skips boot tests) */
+	if (bootarg("rodinmetal", value, sizeof(value)) &&
+	    (strcmp(value, "3") == 0 || strcmp(value, "4") == 0)) {
+		if (strcmp(value, "3") == 0) {
+			pthread_t thread;
+			if (pthread_create(&thread, NULL, metal_tests, NULL) == 0) {
+				pthread_detach(thread);
+			}
+			fputs("RODIN METAL: rodinmetal=3: no EAGL, CoreAnimation on Metal; tests in 20 s\n", stderr);
+		} else {
+			fputs("RODIN METAL: rodinmetal=4: no EAGL, CoreAnimation on Metal\n", stderr);
 		}
-		fputs("RODIN METAL: rodinmetal=3: no EAGL, CoreAnimation on Metal; tests in 20 s\n", stderr);
 		return;
 	}
 	void *library = dlopen("/sweet/lib/libSweetEAGL.dylib", RTLD_NOW | RTLD_LOCAL);

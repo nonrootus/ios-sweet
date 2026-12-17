@@ -195,7 +195,7 @@ struct air_varying {
 
 /* The constant buffer a load of the shader's constant data becomes on a driver without
  * load_constant (air_shader_info.constant_data): past Metal's 31 buffer indices. */
-#define AIR_CONSTANT_DATA_UBO 31
+#define AIR_CONSTANT_DATA_UBO 29
 
 enum air_tess_domain {
    AIR_TESS_NONE = 0,
@@ -524,7 +524,7 @@ air_panfrost_takes_intrinsic(nir_intrinsic_op op)
  * the vertex stage's base instance (offset 0), and the compute stage's dispatch sizes: the groups
  * (offset 0, three uints) and the threadgroup size (offset 12, three uints). Bound at draw and at
  * dispatch as a user buffer, so the values need no upload. */
-#define AIR_SYSVAL_UBO 30
+#define AIR_SYSVAL_UBO 28
 #define AIR_SYSVAL_BASE_INSTANCE 0
 #define AIR_SYSVAL_NUM_WORKGROUPS 0
 #define AIR_SYSVAL_WORKGROUP_SIZE 12

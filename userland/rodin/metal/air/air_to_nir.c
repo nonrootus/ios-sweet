@@ -7755,13 +7755,14 @@ run_static_initializers(struct air_ctx *c)
  * its vertices through such a pointer at offsets like 2080. A store whose buffer index is
  * not a constant counts as a store to every buffer.
  */
-/* Which textures, images and samplers the shader as translated actually reaches (nir_air.h,
- * air_resource.unused). Everything counts as reached when one index is not a constant. */
+/* Which textures, images, samplers and buffers the shader as translated actually reaches
+ * (nir_air.h, air_resource.unused). Everything of a kind counts as reached when one index
+ * of that kind is not a constant. */
 static void
 air_find_unused_resources(nir_shader *nir, struct air_shader_info *info)
 {
-   uint64_t tex = 0, samp = 0;
-   bool dynamic = false;
+   uint64_t tex = 0, samp = 0, ubo = 0, ssbo = 0;
+   bool dynamic = false, dyn_ubo = false, dyn_ssbo = false;
 
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
@@ -7784,6 +7785,30 @@ air_find_unused_resources(nir_shader *nir, struct air_shader_info *info)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_ubo:
+               if (nir_src_is_const(intr->src[0]) && nir_src_as_uint(intr->src[0]) < 64)
+                  ubo |= 1ull << nir_src_as_uint(intr->src[0]);
+               else
+                  dyn_ubo = true;
+               continue;
+            case nir_intrinsic_load_ssbo:
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+               if (nir_src_is_const(intr->src[0]) && nir_src_as_uint(intr->src[0]) < 64)
+                  ssbo |= 1ull << nir_src_as_uint(intr->src[0]);
+               else
+                  dyn_ssbo = true;
+               continue;
+            case nir_intrinsic_store_ssbo:
+               if (nir_src_is_const(intr->src[1]) && nir_src_as_uint(intr->src[1]) < 64)
+                  ssbo |= 1ull << nir_src_as_uint(intr->src[1]);
+               else
+                  dyn_ssbo = true;
+               continue;
+            default:
+               break;
+            }
             const char *iname = nir_intrinsic_infos[intr->intrinsic].name;
             if (strncmp(iname, "image_", 6) && strncmp(iname, "bindless_image_", 15))
                continue;
@@ -7795,17 +7820,30 @@ air_find_unused_resources(nir_shader *nir, struct air_shader_info *info)
          }
       }
    }
-   if (dynamic)
-      return;
    for (unsigned i = 0; i < info->num_resources; i++) {
       struct air_resource *r = &info->resources[i];
       if (r->argbuf_set != ~0u || r->index >= 64)
          continue;
-      if (r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE)
+      if ((r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE) && !dynamic)
          r->unused = !(tex & (1ull << r->index));
-      else if (r->kind == AIR_RESOURCE_SAMPLER && !r->inline_sampler)
+      else if (r->kind == AIR_RESOURCE_SAMPLER && !r->inline_sampler && !dynamic)
          r->unused = !(samp & (1ull << r->index));
+      else if (r->kind == AIR_RESOURCE_CONSTANT_BUFFER && !dyn_ubo) {
+         bool is_argbuf = false;
+         for (unsigned j = 0; j < info->num_argbuf_sets; j++)
+            is_argbuf |= info->argbuf_sets[j].set == r->index;
+         if (!is_argbuf)
+            r->unused = !(ubo & (1ull << r->index));
+      } else if (r->kind == AIR_RESOURCE_DEVICE_BUFFER && !dyn_ssbo) {
+         bool is_argbuf = false;
+         for (unsigned j = 0; j < info->num_argbuf_sets; j++)
+            is_argbuf |= info->argbuf_sets[j].set == r->index;
+         if (!is_argbuf)
+            r->unused = !(ssbo & (1ull << r->index));
+      }
    }
+   if (dynamic)
+      return;
 
    /* An inline sampler goes after the API's samplers (plan_globals), and RenderBox's uber
     * shaders declare all sixteen of those: its own samplers came out at 16 and up, past the

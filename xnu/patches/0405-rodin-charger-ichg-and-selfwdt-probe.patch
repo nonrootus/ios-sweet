@@ -1,0 +1,103 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 816a318..2a6fd7e 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -206,7 +206,8 @@ rodin_pmic_readable(uint8_t sid, uint16_t addr)
+ 	}
+ 	switch (sid) {
+ 	case MT6363_SID:
+-		return addr == MT6363_TOPSTATUS || addr == 0x08 || addr == 0x09 ||      /* + chip id */
++		return addr == MT6363_TOPSTATUS || (addr >= 0x0008 && addr <= 0x0025) ||
++		       (addr >= 0x0130 && addr <= 0x0145) || (addr >= 0x0a08 && addr <= 0x0a27) ||
+ 		       addr == 0x24e ||                 /* 0373: VBUCK2's voltage (Vcore) */
+ 		       addr == MT6363_VRFIO18_MON || addr == MT6363_VRFIO18_RC67_EN || addr == MT6363_VRFIO18_RC89_EN ||
+ 		       addr == MT6363_VRFIO18_RC67_CFG || addr == MT6363_VRFIO18_RC89_CFG ||
+@@ -2102,6 +2103,60 @@ rodin_battery_read(unsigned *percent, unsigned *mv, int *ma, unsigned *decikelvi
+ 	if (previous != rodin_supply_low) {
+ 		printf("RODIN POWER: low supply %u at %u mV\n", rodin_supply_low, volt);
+ 	}
++	/* 0405: raise MT6375 ICHG from LK's 500 mA to 1500 mA (boot-arg rodinchgma=, 0 off, max 2000)
++	 * with a 42 C battery thermal ceiling (hysteresis back to 40 C). */
++	{
++		static int chg_ma = -1;
++		static bool chg_hot;
++		static uint8_t chg_last_code = 0xff;
++		if (chg_ma < 0) {
++			chg_ma = 1500;
++			PE_parse_boot_argn("rodinchgma", &chg_ma, sizeof(chg_ma));
++			if (chg_ma > 2000) {
++				chg_ma = 2000;
++			} else if (chg_ma > 0 && chg_ma < 500) {
++				chg_ma = 500;
++			}
++		}
++		if (chg_ma > 0) {
++			if (temp >= 3152) {
++				chg_hot = true;
++			} else if (temp > 0 && temp < 3132) {
++				chg_hot = false;
++			}
++			unsigned want_ma = chg_hot ? 500u : (unsigned)chg_ma;
++			uint8_t want_c = (uint8_t)(((want_ma - 300u) / 50u) + 6u);
++			if (want_c != chg_last_code || batt_reads % 12 == 0) {
++				uint8_t vid = 0, top1 = 0, ichg = 0, after = 0;
++				lck_mtx_lock(&rodin_i2c5_lock);
++				if (i2c_bus_ready(&i2c_chg) &&
++				    i2c_wrrd(&i2c_chg, 0x34, 0x00, &vid, 1) == 0 && vid == 0x72 &&
++				    i2c_wrrd(&i2c_chg, 0x34, 0x20, &top1, 1) == 0 &&
++				    (top1 & 0x81u) == 0x81u &&
++				    i2c_wrrd(&i2c_chg, 0x34, 0x26, &ichg, 1) == 0) {
++					uint8_t cur_c = ichg & 0x3fu;
++					if (cur_c != want_c) {
++						uint8_t nv = (uint8_t)((ichg & 0xc0u) | want_c);
++						int wrc = i2c_wr_reg(&i2c_chg, 0x34, 0x26, nv);
++						(void)i2c_wrrd(&i2c_chg, 0x34, 0x26, &after, 1);
++						lck_mtx_unlock(&rodin_i2c5_lock);
++						unsigned old_ma = cur_c >= 6 ? 300u + (cur_c - 6u) * 50u : 300u;
++						unsigned new_ma = (after & 0x3fu) >= 6 ? 300u + ((after & 0x3fu) - 6u) * 50u : 300u;
++						printf("RODIN CHARGER: MT6375 ICHG %u -> %u mA (reg 0x26: 0x%02x -> 0x%02x, rc=%d, dk=%u)\n",
++						    old_ma, new_ma, ichg, after, wrc, temp);
++						if (wrc == 0) {
++							chg_last_code = after & 0x3fu;
++						}
++					} else {
++						chg_last_code = cur_c;
++						lck_mtx_unlock(&rodin_i2c5_lock);
++					}
++				} else {
++					lck_mtx_unlock(&rodin_i2c5_lock);
++				}
++			}
++		}
++	}
+ 	if (batt_reads++ % 60 == 0) {
+ 		rodin_charger_log();
+ 	}
+@@ -5562,6 +5617,27 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 				last_mode = mode;
+ 				last_status = status;
+ 			}
++			/* 0405: read-only MT6363 TOP/RST/STRUP snapshot to locate SELFWDT (0x40/0x41) */
++			if (observations == 1 || observations % 60 == 0) {
++				uint8_t top[16] = { 0 }, rst[16] = { 0 }, st0[16] = { 0 }, st1[16] = { 0 };
++				for (uint16_t k = 0; k < 16; k++) {
++					(void)rodin_pmic_read(MT6363_SID, (uint16_t)(0x000c + k), &top[k]);
++					(void)rodin_pmic_read(MT6363_SID, (uint16_t)(0x0130 + k), &rst[k]);
++					(void)rodin_pmic_read(MT6363_SID, (uint16_t)(0x0a08 + k), &st0[k]);
++					(void)rodin_pmic_read(MT6363_SID, (uint16_t)(0x0a18 + k), &st1[k]);
++				}
++				printf("RODIN PMIC: MT6363 poll %u 000c: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++				    observations, top[0], top[1], top[2], top[3], top[4], top[5], top[6], top[7],
++				    top[8], top[9], top[10], top[11], top[12], top[13], top[14], top[15]);
++				printf("RODIN PMIC: MT6363 poll %u 0130: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++				    observations, rst[0], rst[1], rst[2], rst[3], rst[4], rst[5], rst[6], rst[7],
++				    rst[8], rst[9], rst[10], rst[11], rst[12], rst[13], rst[14], rst[15]);
++				printf("RODIN PMIC: MT6363 poll %u 0a08: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x | 0a18: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++				    observations, st0[0], st0[1], st0[2], st0[3], st0[4], st0[5], st0[6], st0[7],
++				    st0[8], st0[9], st0[10], st0[11], st0[12], st0[13], st0[14], st0[15],
++				    st1[0], st1[1], st1[2], st1[3], st1[4], st1[5], st1[6], st1[7],
++				    st1[8], st1[9], st1[10], st1[11], st1[12], st1[13]);
++			}
+ 		}
+ 		uint32_t dk = rodin_batt_dk;
+ 		if (dk >= 3192) {

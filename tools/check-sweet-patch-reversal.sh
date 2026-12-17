@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0405-rodin-charger-ichg-and-selfwdt-probe.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0404-rodin-wifi-coldboot-touch-fb-memfloor.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0403-rodin-wifi-timing-and-power.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0402-rodin-wifi-buckboost-mali-fixes.patch"
@@ -600,3 +601,8 @@ git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0404-rodin-wifi-coldboot-tou
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0404-rodin-wifi-coldboot-touch-fb-memfloor.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN WIFI: cal EMI +0xb701a0 after:' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MEMFLOOR:' > /dev/null
+# 0405 raises MT6375 ICHG to 1500 mA (<42 C guard) and logs read-only MT6363 TOP/RST/STRUP registers to locate SELFWDT.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0405-rodin-charger-ichg-and-selfwdt-probe.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0405-rodin-charger-ichg-and-selfwdt-probe.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN CHARGER: MT6375 ICHG %u -> %u mA' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PMIC: MT6363 poll %u 0a08:' > /dev/null

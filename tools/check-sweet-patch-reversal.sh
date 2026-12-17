@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0407-rodin-apps-rpath-keychain-fsapfs-fbalign.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0406-rodin-disarm-pmic-selfwdt.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0405-rodin-charger-ichg-and-selfwdt-probe.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0404-rodin-wifi-coldboot-touch-fb-memfloor.patch"
@@ -611,3 +612,10 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0406-rodin-disarm-pmic-selfwdt.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0406-rodin-disarm-pmic-selfwdt.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN PMIC: MT6363 SELFWDT 0x0a14:' > /dev/null
+# 0407 enables @rpath for all apps, 3rd-party Photos TCC token redemption, FileProvider APFS/HFS compat, AKS Keychain wrap, and DisplayPipe alignment dicts.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0407-rodin-apps-rpath-keychain-fsapfs-fbalign.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0407-rodin-apps-rpath-keychain-fsapfs-fbalign.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN AKS: compat key sel=%u' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN HFSAPFS: HFS vnop_ioctl wrapped' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN FSAPFS: %s exec' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: DisplayPipe alignment dictionaries published' > /dev/null

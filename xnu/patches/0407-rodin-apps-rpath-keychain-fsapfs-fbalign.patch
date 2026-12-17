@@ -1,0 +1,464 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index aaec0d7..8364fec 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -40,9 +40,13 @@
+ #include <sys/proc.h>
+ #include <sys/proc_internal.h>
+ #include <kern/kalloc.h>
++#include <sys/ioccom.h>
++#include <sys/sysctl.h>
+ #include <sys/systm.h>
+ #include <sys/ubc_internal.h>
+ #include <sys/vnode.h>
++#include <sys/vnode_if.h>
++#include <sys/vnode_internal.h>
+ #include <security/mac_policy.h>
+ 
+ /* iokit/Kernel/arm/SweetEntitlements.cpp */
+@@ -264,6 +268,165 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, sweet_amfi_register);
+  * platform binary. New signatures (ubc_cs_blob_add passes its writable copy;
+  * revalidation passes the read-only blob itself) get their entitlements here.
+  */
++/*
++ * 0407 (rodin): FileProvider APFS compatibility on HFS+ root (from ios-denniz
++ * 0733/0734, own code / APSL-2.0):
++ *  1) Wrap HFS vnop_ioctl once at first exec to answer APFS 'J' fsctls from
++ *     fileproviderd / LocalStorageFileProvider / Files (IOC_OUT <= 64 B -> 0,
++ *     other 'J' -> ENOTSUP). Toggle: kern.rodinhfsapfs / boot-arg rodinhfsapfs=0.
++ *  2) Override root mount statfs type name to "apfs" once /fileproviderd runs
++ *     so FPDVolume marks /dev/ufsroot0 eligible ("On My iPhone" in Files and
++ *     DocumentPicker in TrollStore). Toggle: kern.rodinfsapfs / rodinfsapfs=0.
++ */
++static int (*rodin_hfsapfs_orig)(void *);
++static unsigned int rodin_hfsapfs_mode = 1;
++static uint32_t rodin_hfsapfs_seen[16];
++static unsigned int rodin_hfsapfs_nseen, rodin_hfsapfs_calls;
++SYSCTL_UINT(_kern, OID_AUTO, rodinhfsapfs, CTLFLAG_RW | CTLFLAG_LOCKED, &rodin_hfsapfs_mode, 0,
++    "0407: HFS answers APFS 'J' fsctls for FileProvider (0 off, 1 on)");
++
++static int
++rodin_hfsapfs_watched(const char *n)
++{
++	return strcmp(n, "fileproviderd") == 0 ||
++	       strncmp(n, "LocalStorageFile", 16) == 0 ||
++	       strcmp(n, "Files") == 0;
++}
++
++static int
++rodin_hfsapfs_ioctl(void *v)
++{
++	struct vnop_ioctl_args *ap = (struct vnop_ioctl_args *)v;
++	int rc = rodin_hfsapfs_orig(v), out = rc;
++	u_long cmd = ap->a_command;
++	char name[32];
++
++	if (rc != ENOTTY || rodin_hfsapfs_mode == 0 || IOCGROUP(cmd) != 'J') {
++		return rc;
++	}
++	proc_selfname(name, sizeof(name));
++	if (!rodin_hfsapfs_watched(name)) {
++		return rc;
++	}
++	if ((cmd & IOC_DIRMASK) == IOC_OUT && IOCPARM_LEN(cmd) <= 64 && ap->a_data != NULL) {
++		bzero(ap->a_data, IOCPARM_LEN(cmd));
++		out = 0;
++	} else {
++		out = ENOTSUP;
++	}
++	unsigned int calls = __sync_add_and_fetch(&rodin_hfsapfs_calls, 1);
++	int fresh = 1;
++	unsigned int nseen = __atomic_load_n(&rodin_hfsapfs_nseen, __ATOMIC_ACQUIRE);
++	for (unsigned int i = 0; i < nseen && i < 16; i++) {
++		if (rodin_hfsapfs_seen[i] == (uint32_t)cmd) {
++			fresh = 0;
++			break;
++		}
++	}
++	if (fresh && nseen < 16) {
++		unsigned int slot = __sync_fetch_and_add(&rodin_hfsapfs_nseen, 1);
++		if (slot < 16) {
++			rodin_hfsapfs_seen[slot] = (uint32_t)cmd;
++		}
++	}
++	if (fresh || (calls % 64) == 0) {
++		printf("RODIN HFSAPFS: %s[%d] cmd 0x%lx ('J' %lu, len %lu, dir 0x%lx) -> %d (call %u)\n",
++		    name, proc_selfpid(), cmd,
++		    (unsigned long)(cmd & 0xff), (unsigned long)IOCPARM_LEN(cmd),
++		    (unsigned long)(cmd & IOC_DIRMASK), out, calls);
++	}
++	return out;
++}
++
++static void
++rodin_hfsapfs_install(struct vnode *vp)
++{
++	static int done;
++	unsigned int v;
++	int (**ops)(void *);
++	mount_t mp;
++
++	if (done || vp == NULL || vnode_vtype(vp) != VREG ||
++	    (mp = vnode_mount(vp)) == NULL || !(vfs_flags(mp) & MNT_ROOTFS)) {
++		return;
++	}
++	if (strncmp(vfs_statfs(mp)->f_fstypename, "hfs", MFSNAMELEN) != 0) {
++		return;
++	}
++	if (!__sync_bool_compare_and_swap(&done, 0, 1)) {
++		return;
++	}
++	if (PE_parse_boot_argn("rodinhfsapfs", &v, sizeof(v))) {
++		rodin_hfsapfs_mode = v ? 1 : 0;
++	}
++	ops = vp->v_op;
++	if (ops == NULL || ops[vnop_ioctl_desc.vdesc_offset] == NULL) {
++		printf("RODIN HFSAPFS: no HFS vnode-op vector, not installed\n");
++		return;
++	}
++	rodin_hfsapfs_orig = ops[vnop_ioctl_desc.vdesc_offset];
++	ops[vnop_ioctl_desc.vdesc_offset] = rodin_hfsapfs_ioctl;
++	printf("RODIN HFSAPFS: HFS vnop_ioctl wrapped (slot %d), mode %u\n",
++	    vnop_ioctl_desc.vdesc_offset, rodin_hfsapfs_mode);
++}
++
++static unsigned int rodin_fsapfs_mode = 1;
++static int rodin_fsapfs_done;
++static mount_t rodin_fsapfs_mp;
++
++static int
++rodin_fsapfs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
++    __unused int arg2, struct sysctl_req *req)
++{
++	unsigned int v = rodin_fsapfs_mode;
++	int error = sysctl_handle_int(oidp, &v, 0, req);
++	if (error || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	rodin_fsapfs_mode = v ? 1 : 0;
++	if (rodin_fsapfs_mp != NULL) {
++		vfs_mount_override_type_name(rodin_fsapfs_mp, v ? "apfs" : "hfs");
++		printf("RODIN FSAPFS: root type name now %s (sysctl)\n", v ? "apfs" : "hfs");
++	}
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, rodinfsapfs, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, rodin_fsapfs_sysctl, "I",
++    "0407: report HFS root as apfs to statfs once fileproviderd runs (0 off)");
++
++static void
++rodin_fsapfs_check(struct vnode *vp)
++{
++	char path[256];
++	int len = sizeof(path);
++	mount_t mp;
++	unsigned int v;
++
++	if (rodin_fsapfs_done || vp == NULL || vnode_vtype(vp) != VREG ||
++	    (mp = vnode_mount(vp)) == NULL || !(vfs_flags(mp) & MNT_ROOTFS) ||
++	    vn_getpath(vp, path, &len) != 0) {
++		return;
++	}
++	len = (int)strlen(path);
++	if (len < 14 || strcmp(path + len - 14, "/fileproviderd") != 0 ||
++	    !__sync_bool_compare_and_swap(&rodin_fsapfs_done, 0, 1)) {
++		return;
++	}
++	if (PE_parse_boot_argn("rodinfsapfs", &v, sizeof(v))) {
++		rodin_fsapfs_mode = v ? 1 : 0;
++	}
++	if (strncmp(vfs_statfs(mp)->f_fstypename, "hfs", MFSNAMELEN) != 0) {
++		printf("RODIN FSAPFS: root fs is '%s', nothing done\n", vfs_statfs(mp)->f_fstypename);
++		return;
++	}
++	rodin_fsapfs_mp = mp;
++	if (rodin_fsapfs_mode) {
++		vfs_mount_override_type_name(mp, "apfs");
++	}
++	printf("RODIN FSAPFS: %s exec'd: root type name reported as %s\n",
++	    path, rodin_fsapfs_mode ? "apfs" : "hfs (disabled)");
++}
++
+ static int
+ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+     __unused cpu_type_t cpu_type, struct cs_blob *cs_blob,
+@@ -273,6 +436,8 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+ {
+ 	mount_t mp = vnode_mount(vp);
+ 	*cs_flags |= CS_SIGNED;
++	rodin_hfsapfs_install(vp);
++	rodin_fsapfs_check(vp);
+ 	if (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS)) {
+ 		*cs_flags |= CS_PLATFORM_BINARY;
+ 	}
+@@ -328,18 +493,22 @@ rodin_photo_role(proc_t p, bool broker, unsigned service)
+ 	if (broker) {
+ 		return strcmp(id, "com.apple.tccd") == 0;
+ 	}
+-	/* Keep screenshot creation independent of read access to Photos.
+-	 * Only redeem the broker's own decision for the service in question. */
++	/* Only tccd can issue a token (after checking TCC.db). For Photos/PhotosAdd,
++	 * any process holding the single-use 128-bit random token issued by tccd may
++	 * redeem it (so third-party apps authorized in TCC can access Photos). */
+ 	switch (service) {
+ 	case RODIN_ADD:
+-		return strcmp(id, "com.apple.springboard") == 0;
++		return strcmp(id, "com.apple.springboard") == 0 ||
++		       strcmp(id, "com.apple.mobileslideshow") == 0 ||
++		       strncmp(id, "com.apple.", 10) != 0;
+ 	case RODIN_MUSIC:
+ 		return strcmp(id, "com.apple.Music") == 0 ||
+ 		       strcmp(id, "com.apple.iBooks.BooksWidget") == 0 ||
+ 		       strcmp(id, "com.apple.Preferences") == 0;
+ 	case RODIN_PHOTOS:
+ 		return strcmp(id, "com.apple.assetsd") == 0 ||
+-		       strcmp(id, "com.apple.mobileslideshow") == 0;
++		       strcmp(id, "com.apple.mobileslideshow") == 0 ||
++		       strncmp(id, "com.apple.", 10) != 0;
+ 	default:
+ 		return false;
+ 	}
+@@ -418,30 +587,30 @@ rodin_photo_consume(proc_t p, user_addr_t arg)
+ {
+ 	uint64_t args[3], handle;
+ 	char name[sizeof(rodin_pending[0][0].name)];
+-	unsigned service;
+-	for (service = 0; service < RODIN_SERVICES; service++) {
+-		if (rodin_photo_role(p, false, service)) {
+-			break;
+-		}
+-	}
+-	if (service == RODIN_SERVICES || !proc_is64bit(p) ||
++	unsigned service, found_service = RODIN_SERVICES;
++	if (!proc_is64bit(p) ||
+ 	    copyin(arg, args, sizeof(args)) || args[1] != sizeof(name) ||
+ 	    !args[0] || !args[2] || copyin(args[0], name, sizeof(name)) || name[sizeof(name) - 1]) {
+ 		return ENOENT;
+ 	}
+-	struct rodin_photo_pending *pool = rodin_pending[service];
+ 	uint64_t now = mach_absolute_time();
+ 	lck_mtx_lock(&rodin_photo_lock);
+-	unsigned i;
+-	for (i = 0; i < RODIN_PHOTO_SLOTS; i++) {
+-		if (pool[i].expires > now &&
+-		    memcmp(name, pool[i].name, sizeof(name)) == 0) {
+-			bzero(&pool[i], sizeof(pool[i]));
+-			break;
++	for (service = 0; service < RODIN_SERVICES && found_service == RODIN_SERVICES; service++) {
++		if (!rodin_photo_role(p, false, service)) {
++			continue;
++		}
++		struct rodin_photo_pending *pool = rodin_pending[service];
++		for (unsigned i = 0; i < RODIN_PHOTO_SLOTS; i++) {
++			if (pool[i].expires > now &&
++			    memcmp(name, pool[i].name, sizeof(name)) == 0) {
++				bzero(&pool[i], sizeof(pool[i]));
++				found_service = service;
++				break;
++			}
+ 		}
+ 	}
+ 	lck_mtx_unlock(&rodin_photo_lock);
+-	if (i == RODIN_PHOTO_SLOTS) {
++	if (found_service == RODIN_SERVICES) {
+ 		return ENOENT;
+ 	}
+ 	/* No kernel resource or filesystem access survives redemption. */
+@@ -449,8 +618,9 @@ rodin_photo_consume(proc_t p, user_addr_t arg)
+ 	handle = (handle & 0x7fffffffffffffffULL) | 1;
+ 	int err = copyout(&handle, args[2], sizeof(handle));
+ 	static unsigned consumed[RODIN_SERVICES];
+-	if (!err && os_atomic_inc_orig(&consumed[service], relaxed) < 16) {
+-		printf("RODIN MEDIA: service %u received by %s\n", service, csproc_get_identity(p));
++	if (!err && os_atomic_inc_orig(&consumed[found_service], relaxed) < 16) {
++		const char *cid = csproc_get_identity(p);
++		printf("RODIN MEDIA: service %u received by %s\n", found_service, cid ? cid : "(unknown)");
+ 	}
+ 	return err;
+ }
+@@ -686,16 +856,15 @@ sweet_renderer_dyld_policy(proc_t p, int call, user_addr_t arg)
+ 	if (error != 0) {
+ 		return error;
+ 	}
+-	/* Allow DYLD path variables, and let the window server start if the
+-	 * optional inserted library cannot load. Leave other policy bits clear. */
+-	uint64_t flags = (1ULL << 1) | (1ULL << 5);
+-	/* These signed system bundles ship private frameworks with declared
+-	 * @executable_path and @loader_path runpaths. No fallback directories. */
++	/* 0407: Allow @rpath/@executable_path/@loader_path (bit 0) and fallback
++	 * paths (bit 3) for all apps (bundled Frameworks/ in Music, Books, and
++	 * third-party IPAs such as Telegram/Nagram), plus DYLD path vars (bit 1)
++	 * and optional inserted library tolerance (bit 5). */
++	uint64_t flags = (1ULL << 0) | (1ULL << 1) | (1ULL << 3) | (1ULL << 5);
+ 	const char *id = csproc_get_identity(p);
+ 	if (id && csproc_get_platform_binary(p) &&
+ 	    (!strcmp(id, "com.apple.Music") || !strcmp(id, "com.apple.iBooks") ||
+ 	    !strcmp(id, "com.apple.iBooks.BooksWidget"))) {
+-		flags |= 1ULL; /* dyld: resolve bundle-relative install names */
+ 		printf("RODIN APPS: bundled frameworks for %s\n", id);
+ 	}
+ 	error = copyout(&flags, query.output_flags, sizeof(flags));
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 8b0df13..3ee926c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -668,7 +668,28 @@ AppleCLCD::start(IOService *provider)
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/*
++	 * 0407 (from ios-denniz 0289): QuartzCore and VideoToolbox (iOS 16.7,
++	 * FigGetAlignmentForIOSurfaceOutputToDisplayService) read these two as
++	 * dictionaries; a bare OSNumber throws an ObjC exception in mediaserverd.
++	 */
++	{
++		static const char *const pipe_keys[2][2] = {
++			{ "DisplayPipePlaneBaseAlignment", "PlaneBaseAlignmentLinear" },
++			{ "DisplayPipeStrideRequirements", "StrideLinearHorizontal" },
++		};
++		for (unsigned i = 0; i < 2; i++) {
++			OSDictionary *d = OSDictionary::withCapacity(1);
++			OSNumber *n = OSNumber::withNumber(64ULL, 32);
++			if (d != NULL && n != NULL) {
++				d->setObject(pipe_keys[i][1], n);
++				setProperty(pipe_keys[i][0], d);
++			}
++			OSSafeReleaseNULL(n);
++			OSSafeReleaseNULL(d);
++		}
++		IOLog("SWEET FB: DisplayPipe alignment dictionaries published (64 B)\n");
++	}
+ 	if (hz == 120 && fTimer.period) {
+ 		rodin_publish_refresh(this, fTimer.period);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index d11fe26..acb23b1 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -170,11 +170,125 @@ sweet_aks_struct_out_size(IOExternalMethodArguments *args)
+ 	       (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
+ }
+ 
++/*
++ * 0407 (rodin): bring-up Keychain compatibility for kAKSWrapKey/kAKSUnwrapKey,
++ * derived from HackiOS MiniAppleKeyStore (oosexgang/hackios-xnu-kernel 8e611870,
++ * APSL 2.0) via ios-denniz 0083. Exact HKwr/class/zero-reserved/fixed-XOR format.
++ * NOTE: provides NO hardware encryption, authentication, or SEP protection;
++ * enables local securityd Keychain persistence across boots without SEP.
++ */
++static void
++sweet_aks_compat_wipe(void *buffer, size_t length)
++{
++	volatile uint8_t *p = (volatile uint8_t *)buffer;
++	while (length-- != 0) {
++		*p++ = 0;
++	}
++}
++
++static IOReturn
++sweet_aks_compat_key(uint32_t selector, IOExternalMethodArguments *args,
++    uint8_t scratch[72])
++{
++	sweet_aks_compat_wipe(scratch, 72);
++	if (args == NULL || args->version != kIOExternalMethodArgumentsCurrentVersion ||
++	    args->selector != selector || (selector != kAKSWrapKey && selector != kAKSUnwrapKey) ||
++	    args->scalarInputCount != 2 || args->scalarInput == NULL ||
++	    args->scalarInput[0] != SWEET_AKS_SYSTEM_HANDLE ||
++	    args->scalarOutputCount > (selector == kAKSWrapKey ? 1u : 0u) ||
++	    (args->scalarOutputCount != 0 && args->scalarOutput == NULL) ||
++	    args->asyncReferenceCount != 0 || args->asyncWakePort != 0 ||
++	    args->structureVariableOutputData != NULL ||
++	    args->structureInputDescriptor != NULL || args->structureInput == NULL) {
++		return kIOReturnBadArgument;
++	}
++	const uint8_t *input = (const uint8_t *)args->structureInput;
++	size_t length = args->structureInputSize;
++	const bool wrap = (selector == kAKSWrapKey);
++	if (wrap ? (length == 0 || length > 64) : (length <= 8 || length > 72)) {
++		return kIOReturnBadArgument;
++	}
++	if (!wrap && (memcmp(input, "HKwr", 4) != 0 ||
++	    input[4] != (uint8_t)args->scalarInput[1] || input[5] || input[6] || input[7])) {
++		return kIOReturnBadArgument;
++	}
++	const size_t used = wrap ? length + 8 : length - 8;
++	IOMemoryDescriptor *output = args->structureOutputDescriptor;
++	if (output != NULL) {
++		if (args->structureOutputSize != 0 ||
++		    args->structureOutputDescriptorSize != output->getLength()) {
++			return kIOReturnBadArgument;
++		}
++		if (args->structureOutputDescriptorSize < used) {
++			return kIOReturnNoSpace;
++		}
++	} else {
++		if (args->structureOutputDescriptorSize != 0) {
++			return kIOReturnBadArgument;
++		}
++		if (args->structureOutput == NULL || args->structureOutputSize < used) {
++			return kIOReturnNoSpace;
++		}
++	}
++	if (wrap) {
++		memcpy(scratch, "HKwr", 4);
++		scratch[4] = (uint8_t)args->scalarInput[1];
++		memcpy(scratch + 8, input, length);
++	} else {
++		memcpy(scratch, input + 8, used);
++	}
++	for (size_t i = 0, n = wrap ? length : used; i < n; i++) {
++		scratch[(wrap ? 8 : 0) + i] ^= (uint8_t)(0x5a + 37 * i);
++	}
++	IOReturn result = kIOReturnSuccess;
++	if (output != NULL) {
++		result = output->prepare(kIODirectionIn);
++		if (result == kIOReturnSuccess) {
++			IOByteCount copied = output->writeBytes(0, scratch, used);
++			IOReturn completed = output->complete(kIODirectionIn);
++			if (completed != kIOReturnSuccess) {
++				result = completed;
++			} else if (copied != used) {
++				result = kIOReturnIOError;
++			}
++		}
++	} else {
++		memcpy(args->structureOutput, scratch, used);
++	}
++	sweet_aks_compat_wipe(scratch, 72);
++	if (result == kIOReturnSuccess) {
++		if (output != NULL) {
++			args->structureOutputDescriptorSize = (uint32_t)used;
++		} else {
++			args->structureOutputSize = (uint32_t)used;
++		}
++		if (wrap && args->scalarOutputCount == 1) {
++			args->scalarOutput[0] = args->scalarInput[1];
++		}
++	}
++	return result;
++}
++
+ IOReturn
+ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+     __unused void *reference)
+ {
++	if (selector == kAKSWrapKey || selector == kAKSUnwrapKey) {
++		uint8_t scratch[72];
++		IOReturn result = sweet_aks_compat_key(selector, args, scratch);
++		static uint32_t compat_logged;
++		uint32_t n = __sync_fetch_and_add(&compat_logged, 1);
++		if (n < 16 || result != kIOReturnSuccess) {
++			IOLog("RODIN AKS: compat key sel=%u in=%llu out=%llu status=%#x\n",
++			    selector,
++			    args ? (unsigned long long)args->structureInputSize : 0ULL,
++			    args ? (unsigned long long)(args->structureOutputDescriptor ?
++			    args->structureOutputDescriptorSize : args->structureOutputSize) : 0ULL,
++			    (unsigned int)result);
++		}
++		return result;
++	}
+ 	IOReturn ret = kIOReturnSuccess;
+ 	uint32_t in_scalars = args->scalarInputCount;
+ 	uint32_t in_struct = args->structureInputDescriptor != NULL ?

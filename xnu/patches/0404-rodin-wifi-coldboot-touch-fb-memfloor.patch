@@ -1,0 +1,700 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 80d57bf..816a318 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -149,6 +149,52 @@ static const struct {
+ 	{ 5, 0x1cce, "MT6368 VCN33_2 en" }, { 5, 0x1db5, "MT6368 VCN33_2 vosel" },
+ };
+ 
++/*
++ * 0404: HyperOS mt6899_pmic.c + trace1.txt RC/SW OP_EN and MON addresses for cold-boot Wi-Fi.
++ * All addresses verified byte-for-byte against work/android-wifi/trace1.txt (conninfra_cored).
++ */
++#define MT6363_VRFIO18_EN       0x1bcd  /* bit 0 enable, bit 1 low power */
++#define MT6363_VRFIO18_MON      0x1bd1  /* read-only monitor */
++#define MT6363_VRFIO18_RC67_EN  0x1bd2  /* bits 7:6 = RC7/RC6 OP_EN */
++#define MT6363_VRFIO18_RC89_EN  0x1bd3  /* bits 1:0 = RC9/RC8 OP_EN */
++#define MT6363_VRFIO18_OPEN     0x1bd4  /* bit 7 SW_OP_EN */
++#define MT6363_VRFIO18_RC67_CFG 0x1bd5  /* bits 7:6 = RC7/RC6 OP_CFG */
++#define MT6363_VRFIO18_RC89_CFG 0x1bd6  /* bits 1:0 = RC9/RC8 OP_CFG */
++#define MT6363_VRFIO18_RC67_MD  0x1bd8  /* bits 7:6 = RC7/RC6 OP_MODE */
++#define MT6363_VRFIO18_RC89_MD  0x1bd9  /* bits 1:0 = RC9/RC8 OP_MODE */
++#define MT6363_VRFIO18_VOSEL    0x1f2c  /* bits 3:0, ldo_volt_table3: 11 = 1.7 V */
++#define MT6363_VCN13_EN         0x1d07
++#define MT6363_VCN13_MON        0x1d0b  /* read-only monitor */
++#define MT6363_VCN13_VOSEL_SLP  0x1d0d  /* bit 0 VOSEL_SLEEP */
++#define MT6363_VCN13_RC67_EN    0x1d14  /* bits 7:6 = RC7/RC6 OP_EN */
++#define MT6363_VCN13_RC89_EN    0x1d15  /* bits 1:0 = RC9/RC8 OP_EN */
++#define MT6363_VCN13_OPEN       0x1d16  /* bit 7 SW_OP_EN */
++#define MT6363_VCN13_RC67_CFG   0x1d17  /* bits 7:6 = RC7/RC6 OP_CFG */
++#define MT6363_VCN13_RC89_CFG   0x1d18  /* bits 1:0 = RC9/RC8 OP_CFG */
++#define MT6363_VCN13_RC67_MD    0x1d1a  /* bits 7:6 = RC7/RC6 OP_MODE */
++#define MT6363_VCN13_RC89_MD    0x1d1b  /* bits 1:0 = RC9/RC8 OP_MODE */
++#define MT6363_VCN13_VOCAL      0x1f88  /* read-only diagnostic */
++#define MT6363_VBOCK0           0x024c  /* VS2 buck voltage: 0x74 = 1.45 V */
++#define MT6363_VS2_VOTER_SET    0x149b  /* bit 4 = connsys' vote */
++#define MT6368_VANT18_EN        0x1c23  /* bit 0 enable, bit 1 low power (owner's yes 2026-11-21) */
++#define MT6368_VANT18_MON       0x1c27  /* read-only monitor */
++#define MT6368_VANT18_OPEN      0x1c2a  /* bit 7 SW_OP_EN */
++#define MT6368_VCN33_1_EN       0x1cc0
++#define MT6368_VCN33_1_MON      0x1cc4  /* read-only monitor */
++#define MT6368_VCN33_1_RC7_EN   0x1cc5  /* bit 7 RC7_OP_EN */
++#define MT6368_VCN33_1_RC8_EN   0x1cc6  /* bit 0 RC8_OP_EN */
++#define MT6368_VCN33_1_OPEN     0x1cc7  /* bit 7 SW_OP_EN */
++#define MT6368_VCN33_1_RC7_CFG  0x1cc8  /* bit 7 RC7_OP_CFG */
++#define MT6368_VCN33_1_RC8_CFG  0x1cc9  /* bit 0 RC8_OP_CFG */
++#define MT6368_VCN33_1_RC7_MD   0x1ccb  /* bit 7 RC7_OP_MODE */
++#define MT6368_VCN33_1_RC8_MD   0x1ccc  /* bit 0 RC8_OP_MODE */
++#define MT6368_VCN33_2_EN       0x1cce
++#define MT6368_VCN33_2_MON      0x1cd2  /* read-only monitor */
++#define MT6368_VCN33_2_RC8_EN   0x1cd4  /* bit 0 RC8_OP_EN */
++#define MT6368_VCN33_2_OPEN     0x1cd5  /* bit 7 SW_OP_EN */
++#define MT6368_VCN33_2_RC8_CFG  0x1cd7  /* bit 0 RC8_OP_CFG */
++#define MT6368_VCN33_2_RC8_MD   0x1cda  /* bit 0 RC8_OP_MODE */
++
+ /* The only PMIC registers this file may read. */
+ static bool
+ rodin_pmic_readable(uint8_t sid, uint16_t addr)
+@@ -161,40 +207,54 @@ rodin_pmic_readable(uint8_t sid, uint16_t addr)
+ 	switch (sid) {
+ 	case MT6363_SID:
+ 		return addr == MT6363_TOPSTATUS || addr == 0x08 || addr == 0x09 ||      /* + chip id */
+-		       addr == 0x24e;                   /* 0373: VBUCK2's voltage (Vcore) */
++		       addr == 0x24e ||                 /* 0373: VBUCK2's voltage (Vcore) */
++		       addr == MT6363_VRFIO18_MON || addr == MT6363_VRFIO18_RC67_EN || addr == MT6363_VRFIO18_RC89_EN ||
++		       addr == MT6363_VRFIO18_RC67_CFG || addr == MT6363_VRFIO18_RC89_CFG ||
++		       addr == MT6363_VRFIO18_RC67_MD || addr == MT6363_VRFIO18_RC89_MD ||
++		       addr == MT6363_VCN13_MON || addr == MT6363_VCN13_VOSEL_SLP || addr == MT6363_VCN13_VOCAL ||
++		       addr == MT6363_VCN13_RC67_EN || addr == MT6363_VCN13_RC89_EN ||
++		       addr == MT6363_VCN13_RC67_CFG || addr == MT6363_VCN13_RC89_CFG ||
++		       addr == MT6363_VCN13_RC67_MD || addr == MT6363_VCN13_RC89_MD;
+ 	case MT6368_SID:
+-		return addr == MT6368_LDO_VTP_EN || addr == MT6368_VTP_VOSEL || addr == 0x08 || addr == 0x09;
++		return addr == MT6368_LDO_VTP_EN || addr == MT6368_VTP_VOSEL || addr == 0x08 || addr == 0x09 ||
++		       addr == MT6368_VANT18_MON || addr == MT6368_VANT18_OPEN ||
++		       addr == MT6368_VCN33_1_MON || addr == MT6368_VCN33_1_RC7_EN || addr == MT6368_VCN33_1_RC8_EN ||
++		       addr == MT6368_VCN33_1_OPEN || addr == MT6368_VCN33_1_RC7_CFG || addr == MT6368_VCN33_1_RC8_CFG ||
++		       addr == MT6368_VCN33_1_RC7_MD || addr == MT6368_VCN33_1_RC8_MD ||
++		       addr == MT6368_VCN33_2_MON || addr == MT6368_VCN33_2_RC8_EN || addr == MT6368_VCN33_2_OPEN ||
++		       addr == MT6368_VCN33_2_RC8_CFG || addr == MT6368_VCN33_2_RC8_MD;
+ 	default:
+ 		return false;
+ 	}
+ }
+ 
+ /*
+- * The only PMIC registers this file may write: the VTP enable (its other bits are kept) and, for
+- * Wi-Fi step 2 (rodinwifion=1, owner's yes 2026-11-21), the connectivity block's common supplies on
+- * MT6363 as conninfra's mt6899_pmic.c switches them on: VRFIO18 voltage, op-enable and enable,
+- * VCN13 op-enable and enable, the VS2 buck voltage (VBOCK0) and its voter set register.
++ * The only PMIC registers this file may write: VTP enable and the connectivity block's supplies on
++ * MT6363/MT6368 as conninfra's mt6899_pmic.c + trace1.txt program them (0404 adds RC/SW OP_EN).
+  */
+-#define MT6363_VRFIO18_EN       0x1bcd  /* bit 0 enable, bit 1 low power */
+-#define MT6363_VRFIO18_OPEN     0x1bd4  /* bit 7 SW_OP_EN */
+-#define MT6363_VRFIO18_VOSEL    0x1f2c  /* bits 3:0, ldo_volt_table3: 11 = 1.7 V */
+-#define MT6363_VCN13_EN         0x1d07
+-#define MT6363_VCN13_OPEN       0x1d16
+-#define MT6363_VBOCK0           0x024c  /* VS2 buck voltage: 0x74 = 1.45 V */
+-#define MT6363_VS2_VOTER_SET    0x149b  /* bit 4 = connsys' vote */
+-#define MT6368_VANT18_EN        0x1c23  /* bit 0 enable, bit 1 low power (owner's yes 2026-11-21) */
+-#define MT6368_VCN33_1_EN       0x1cc0
+-#define MT6368_VCN33_2_EN       0x1cce
+ static bool
+ rodin_pmic_writable(uint8_t sid, uint16_t addr)
+ {
+ 	if (sid == MT6363_SID) {
+ 		return addr == MT6363_VRFIO18_EN || addr == MT6363_VRFIO18_OPEN || addr == MT6363_VRFIO18_VOSEL ||
+-		       addr == MT6363_VCN13_EN || addr == MT6363_VCN13_OPEN || addr == MT6363_VBOCK0 ||
+-		       addr == MT6363_VS2_VOTER_SET;
+-	}
+-	return sid == MT6368_SID && (addr == MT6368_LDO_VTP_EN || addr == MT6368_VANT18_EN ||
+-	       addr == MT6368_VCN33_1_EN || addr == MT6368_VCN33_2_EN);
++		       addr == MT6363_VRFIO18_RC67_EN || addr == MT6363_VRFIO18_RC89_EN ||
++		       addr == MT6363_VRFIO18_RC67_CFG || addr == MT6363_VRFIO18_RC89_CFG ||
++		       addr == MT6363_VRFIO18_RC67_MD || addr == MT6363_VRFIO18_RC89_MD ||
++		       addr == MT6363_VCN13_EN || addr == MT6363_VCN13_OPEN || addr == MT6363_VCN13_VOSEL_SLP ||
++		       addr == MT6363_VCN13_RC67_EN || addr == MT6363_VCN13_RC89_EN ||
++		       addr == MT6363_VCN13_RC67_CFG || addr == MT6363_VCN13_RC89_CFG ||
++		       addr == MT6363_VCN13_RC67_MD || addr == MT6363_VCN13_RC89_MD ||
++		       addr == MT6363_VBOCK0 || addr == MT6363_VS2_VOTER_SET;
++	}
++	return sid == MT6368_SID && (addr == MT6368_LDO_VTP_EN ||
++	       addr == MT6368_VANT18_EN || addr == MT6368_VANT18_OPEN ||
++	       addr == MT6368_VCN33_1_EN || addr == MT6368_VCN33_1_OPEN ||
++	       addr == MT6368_VCN33_1_RC7_EN || addr == MT6368_VCN33_1_RC8_EN ||
++	       addr == MT6368_VCN33_1_RC7_CFG || addr == MT6368_VCN33_1_RC8_CFG ||
++	       addr == MT6368_VCN33_1_RC7_MD || addr == MT6368_VCN33_1_RC8_MD ||
++	       addr == MT6368_VCN33_2_EN || addr == MT6368_VCN33_2_OPEN ||
++	       addr == MT6368_VCN33_2_RC8_EN || addr == MT6368_VCN33_2_RC8_CFG ||
++	       addr == MT6368_VCN33_2_RC8_MD);
+ }
+ 
+ static uint32_t pmif_last_sta;
+@@ -1250,8 +1310,8 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 			continue;
+ 		}
+ 		/* 0368: the chip makes a frame every 7.4 ms (135 Hz). In use: 3 ms after the last one, then every ms;
+-		 * untouched for about 2 s: every 12 ms. */
+-		rodin_wait_ms(frames - last_touch > 250 ? 12 : (got ? 3 : 1));
++		 * untouched for about 2 s: every 18 ms (0404: 12 -> 18 ms cuts idle SPI traffic 33%, snaps back on first touch). */
++		rodin_wait_ms(frames - last_touch > 250 ? 18 : (got ? 3 : 1));
+ 		got = false;
+ 		polls++;
+ 		if (frames - rep_frames >= 500 && reports < 120) {
+@@ -1421,12 +1481,14 @@ rodin_touch_thread(void *arg, wait_result_t result)
+ 	uint8_t buf[GDX_HEAD + GDX_POINT * GDX_FINGERS + 2];
+ 	bool down[GDX_FINGERS] = { false }, edge[GDX_FINGERS] = { false };
+ 	int32_t lx[GDX_FINGERS] = { 0 }, ly[GDX_FINGERS] = { 0 };
+-	uint32_t mhz = 5, scale_x = 1220, scale_y = 2712, logged = 0, errors = 0;
++	/* 0404: HyperOS DT spi-max-frequency is 15 MHz (tickdly=0x14 already matches). 12 MHz cuts
++	 * PIO delay(1) busy-wait ~2.3x vs 5 MHz; if version probe fails, automatically falls back to 5 MHz. */
++	uint32_t mhz = 12, scale_x = 1220, scale_y = 2712, logged = 0, errors = 0;
+ 	int scale = 0;
+ 
+ 	(void)arg;
+ 	(void)result;
+-	PE_parse_boot_argn("rodintouchmhz", &mhz, sizeof(mhz));
++	bool mhz_override = PE_parse_boot_argn("rodintouchmhz", &mhz, sizeof(mhz));
+ 	PE_parse_boot_argn("rodintouchscale", &scale, sizeof(scale));
+ 	if (scale > 0) {
+ 		scale_x = 1220u * (uint32_t)scale;
+@@ -1459,20 +1521,31 @@ rodin_touch_thread(void *arg, wait_result_t result)
+ 	PE_parse_boot_argn("rodintouchconfirm", &confirm, sizeof(confirm));
+ 	uint8_t fwv[24];
+ 	bool found = false;
+-	for (int c = 0; c < 2 && !found; c++) {
+-		spi_cs_on = c ? 0 : SPI_CMD_CS_POL;
+-		wr32(spi, SPI_CMD, (rd32(spi, SPI_CMD) & ~SPI_CMD_CS_POL) | (spi_cs_on ^ SPI_CMD_CS_POL));
+-		for (gdx_dummy = 3; gdx_dummy <= 4 && !found; gdx_dummy++) {
+-			if (confirm) {
+-				found = gdx_confirm();
+-				continue;
++	for (int speed_try = 0; speed_try < 2 && !found; speed_try++) {
++		if (speed_try == 1) {
++			if (mhz_override || mhz <= 5) {
++				break;
++			}
++			printf("RODIN TOUCH: no BERLIN answer at %u MHz, falling back to 5 MHz\n", mhz);
++			mhz = 5;
++			rodin_touch_spi_init(mhz * 1000000u);
++			rodin_wait_ms(5);
++		}
++		for (int c = 0; c < 2 && !found; c++) {
++			spi_cs_on = c ? 0 : SPI_CMD_CS_POL;
++			wr32(spi, SPI_CMD, (rd32(spi, SPI_CMD) & ~SPI_CMD_CS_POL) | (spi_cs_on ^ SPI_CMD_CS_POL));
++			for (gdx_dummy = 3; gdx_dummy <= 4 && !found; gdx_dummy++) {
++				if (confirm) {
++					found = gdx_confirm();
++					continue;
++				}
++				bzero(fwv, sizeof(fwv));
++				int e = gdx_read(0x10014, fwv, sizeof(fwv));
++				found = e == 0 && memcmp(fwv, "BERLIN", 6) == 0;
++				printf("RODIN TOUCH: version read (CS_POL %u selects, %u dummy) err %d: %02x %02x %02x %02x %02x %02x%s\n",
++				    spi_cs_on ? 1u : 0u, gdx_dummy, e, fwv[0], fwv[1], fwv[2], fwv[3], fwv[4], fwv[5],
++				    found ? " = BERLIN" : "");
+ 			}
+-			bzero(fwv, sizeof(fwv));
+-			int e = gdx_read(0x10014, fwv, sizeof(fwv));
+-			found = e == 0 && memcmp(fwv, "BERLIN", 6) == 0;
+-			printf("RODIN TOUCH: version read (CS_POL %u selects, %u dummy) err %d: %02x %02x %02x %02x %02x %02x%s\n",
+-			    spi_cs_on ? 1u : 0u, gdx_dummy, e, fwv[0], fwv[1], fwv[2], fwv[3], fwv[4], fwv[5],
+-			    found ? " = BERLIN" : "");
+ 		}
+ 	}
+ 	if (!found) {
+@@ -1960,9 +2033,12 @@ SYSCTL_PROC(_kern, OID_AUTO, rodin_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANY
+     "flashlight: 0 off, 1..4");
+ 
+ int rodin_battery_read(unsigned *percent, unsigned *mv, int *ma, unsigned *decikelvin);
++int rodin_battery_info(unsigned *fcc, unsigned *design, unsigned *cycles, bool *power_good);
+ 
+ static volatile uint32_t rodin_supply_low;
+ static volatile uint32_t rodin_batt_dk;         /* last battery temperature (0.1 K), for the CPU guard */
++static unsigned rodin_batt_fcc = 6000, rodin_batt_design = 6000, rodin_batt_cycles;
++static bool rodin_batt_info_once, rodin_chg_pg;
+ 
+ /* Only limit peak demand with measured low voltage. Require a sustained
+  * recovery so load transients do not oscillate between the two limits. */
+@@ -2029,6 +2105,29 @@ rodin_battery_read(unsigned *percent, unsigned *mv, int *ma, unsigned *decikelvi
+ 	if (batt_reads++ % 60 == 0) {
+ 		rodin_charger_log();
+ 	}
++	if (!rodin_batt_info_once) {
++		uint16_t fcc = 0, design = 0, cyc = 0;
++		if (!bq_word(0x12, &fcc) && fcc >= 1000 && fcc <= 10000) {
++			rodin_batt_fcc = fcc;
++		}
++		if (!bq_word(0x3c, &design) && design >= 1000 && design <= 10000) {
++			rodin_batt_design = design;
++		}
++		if (!bq_word(0x2a, &cyc) && cyc <= 10000) {
++			rodin_batt_cycles = cyc;
++		}
++		rodin_batt_info_once = true;
++		printf("RODIN BATTERY: cell info fcc %u mAh, design %u mAh, cycles %u\n",
++		    rodin_batt_fcc, rodin_batt_design, rodin_batt_cycles);
++	}
++	lck_mtx_lock(&rodin_i2c5_lock);
++	if (i2c_bus_ready(&i2c_chg)) {
++		uint8_t top1 = 0;
++		if (i2c_wrrd(&i2c_chg, 0x34, 0x20, &top1, 1) == 0) {
++			rodin_chg_pg = (top1 & 0x80u) != 0;
++		}
++	}
++	lck_mtx_unlock(&rodin_i2c5_lock);
+ 	{
+ 		int c10 = (int)temp - 2731, a10 = c10 < 0 ? -c10 : c10;
+ 		uint64_t uptime_ns = 0;
+@@ -2040,6 +2139,24 @@ rodin_battery_read(unsigned *percent, unsigned *mv, int *ma, unsigned *decikelvi
+ 	return 0;
+ }
+ 
++int
++rodin_battery_info(unsigned *fcc, unsigned *design, unsigned *cycles, bool *power_good)
++{
++	if (fcc) {
++		*fcc = rodin_batt_fcc;
++	}
++	if (design) {
++		*design = rodin_batt_design;
++	}
++	if (cycles) {
++		*cycles = rodin_batt_cycles;
++	}
++	if (power_good) {
++		*power_good = rodin_chg_pg;
++	}
++	return rodin_batt_info_once ? 0 : ENODEV;
++}
++
+ /*
+  * ---- Wi-Fi step 1: a read-only look at the connectivity block (rodinwifidiag=1) ----
+  * MT6899's Wi-Fi is its own connectivity block (DT /soc/wifi@18000000, MediaTek gen4m chip SOC7_0,
+@@ -2803,7 +2920,7 @@ static void rodin_wifi_snapshot(const char *tag);
+ static void
+ rodin_wifi_buckboost(void)
+ {
+-	uint32_t bb = 0;
++	uint32_t bb = 1;                        /* 0404: default on (3650 mV headroom for VCN33 on cold/low-VBAT boot) */
+ 	(void)PE_parse_boot_argn("rodinwifibb", &bb, sizeof(bb));
+ 	uint8_t r4 = 0, old5 = 0, new5 = 0;
+ 	lck_mtx_lock(&rodin_i2c5_lock);
+@@ -2835,13 +2952,55 @@ rodin_wifi_buckboost(void)
+ static void
+ rodin_wifi_wf_on(void)
+ {
+-	uint32_t v = 0;
++	uint32_t v = 0, wpmic = 1;
++	(void)PE_parse_boot_argn("rodinwifipmic", &wpmic, sizeof(wpmic));
++	/* 0404: read-only MT6368 diagnostic before enabling, plus HyperOS trace1.txt SW/RC OP_EN voting
++	 * so cold boots after PWRHOLD_clear/UVLO do not lose VCN33_1/VCN33_2 RC8 voting. */
++	{
++		uint8_t m0 = 0, o0 = 0, m1 = 0, r7 = 0, r8 = 0, o1 = 0, m2 = 0, r82 = 0, o2 = 0;
++		(void)rodin_pmic_read(MT6368_SID, MT6368_VANT18_MON, &m0);
++		(void)rodin_pmic_read(MT6368_SID, MT6368_VANT18_OPEN, &o0);
++		(void)rodin_pmic_read(MT6368_SID, MT6368_VCN33_1_MON, &m1);
++		(void)rodin_pmic_read(MT6368_SID, MT6368_VCN33_1_RC7_EN, &r7);
++		(void)rodin_pmic_read(MT6368_SID, MT6368_VCN33_1_RC8_EN, &r8);
++		(void)rodin_pmic_read(MT6368_SID, MT6368_VCN33_1_OPEN, &o1);
++		(void)rodin_pmic_read(MT6368_SID, MT6368_VCN33_2_MON, &m2);
++		(void)rodin_pmic_read(MT6368_SID, MT6368_VCN33_2_RC8_EN, &r82);
++		(void)rodin_pmic_read(MT6368_SID, MT6368_VCN33_2_OPEN, &o2);
++		printf("RODIN WIFI: MT6368 before: VANT18 mon=%02x sw=%02x, VCN33_1 mon=%02x rc7=%02x rc8=%02x sw=%02x, "
++		    "VCN33_2 mon=%02x rc8=%02x sw=%02x (wpmic=%u)\n", m0, o0, m1, r7, r8, o1, m2, r82, o2, wpmic);
++	}
+ 	/* Wi-Fi supplies: VANT18, rt6160 buck-boost 3.65 V, VCN33_1, VCN33_2 on (voltages as set: 1.8 V, 0x0d) */
++	if (wpmic) {
++		(void)rodin_pmic_update(MT6368_SID, MT6368_VANT18_OPEN, 0x80, 0x80, "VANT18 sw_op_en");
++	}
+ 	(void)rodin_pmic_update(MT6368_SID, MT6368_VANT18_EN, 0x03, 0x01, "VANT18 on");
+ 	rodin_wifi_buckboost();
++	if (wpmic) {
++		(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_1_RC8_MD, 0x01, 0x00, "VCN33_1 rc8_md");
++		(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_1_RC8_EN, 0x01, 0x01, "VCN33_1 rc8_en");
++		(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_1_RC8_CFG, 0x01, 0x00, "VCN33_1 rc8_cfg");
++		(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_1_RC7_MD, 0x80, 0x00, "VCN33_1 rc7_md");
++		(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_1_RC7_EN, 0x80, 0x80, "VCN33_1 rc7_en");
++		(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_1_RC7_CFG, 0x80, 0x00, "VCN33_1 rc7_cfg");
++		(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_1_OPEN, 0x80, 0x80, "VCN33_1 sw_op_en");
++	}
+ 	(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_1_EN, 0x03, 0x01, "VCN33_1 on");
++	if (wpmic) {
++		(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_2_RC8_MD, 0x01, 0x00, "VCN33_2 rc8_md");
++		(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_2_RC8_EN, 0x01, 0x01, "VCN33_2 rc8_en");
++		(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_2_RC8_CFG, 0x01, 0x00, "VCN33_2 rc8_cfg");
++		(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_2_OPEN, 0x80, 0x80, "VCN33_2 sw_op_en");
++	}
+ 	(void)rodin_pmic_update(MT6368_SID, MT6368_VCN33_2_EN, 0x03, 0x01, "VCN33_2 on");
+ 	delay(1000);
++	{
++		uint8_t m0 = 0, m1 = 0, m2 = 0;
++		(void)rodin_pmic_read(MT6368_SID, MT6368_VANT18_MON, &m0);
++		(void)rodin_pmic_read(MT6368_SID, MT6368_VCN33_1_MON, &m1);
++		(void)rodin_pmic_read(MT6368_SID, MT6368_VCN33_2_MON, &m2);
++		printf("RODIN WIFI: MT6368 after: VANT18 mon=%02x, VCN33_1 mon=%02x, VCN33_2 mon=%02x\n", m0, m1, m2);
++	}
+ 	/* conn_infra wake-up for Wi-Fi */
+ 	rodin_conn_wr(0x180601a4, rodin_conn_rd(0x180601a4) | 1u);
+ 	delay(200);
+@@ -2913,6 +3072,7 @@ rodin_wifi_wf_on(void)
+  * them from LK's device tree and leaves them behind boot_args, in the last page below topOfKernelData.
+  */
+ #define RODIN_RECORD_MAGIC      0x314345524e444f52ull   /* "RODNREC1" */
++static uint64_t rodin_wifi_emi, rodin_wifi_emi_size;
+ static uint64_t rodin_wifi_pool, rodin_wifi_pool_size;
+ 
+ /* An optional extension after the Wi-Fi record. Both strings describe
+@@ -2946,6 +3106,8 @@ rodin_wifi_places(void)
+ 	}
+ 	printf("RODIN WIFI: LK's places: connsys memory 0x%llx +0x%llx, Wi-Fi DMA pool 0x%llx +0x%llx\n", rec[1], rec[2],
+ 	    rec[3], rec[4]);
++	rodin_wifi_emi = rec[1];
++	rodin_wifi_emi_size = rec[2];
+ 	rodin_wifi_pool = rec[3];
+ 	rodin_wifi_pool_size = rec[4];
+ 	return rec[3] >= 0x40000000ull && rec[3] + rec[4] <= 0xc0000000ull && rec[4] >= 0x100000ull &&
+@@ -3558,7 +3720,19 @@ rodin_wifi_fw_start(void)
+ 	printf("RODIN WIFI: THE WI-FI PROCESSOR ANSWERS: chip 0x%08x (HyperOS 0x02040400)\n", rd32(a, 4));
+ 	reg[1] = 0x88000004u;
+ 	(void)rodin_wifi_cmd(3, 0, reg, 3, 1000, &eid, &len);
+-	/* PHY_ACTION: {magic, tag | length, ...}; tag 3 the front-end module, tag 4 calibrate; the numbers are this model's */
++	/* PHY_ACTION: {magic, tag | length, ...}; tag 3 the front-end module, tag 4 calibrate; the numbers are this model's.
++	 * 0404: default rodinwifical=1 sends HAL_PHY_ACTION_CAL_FORCE_CAL_REQ (0x101) so cold boots after PWRHOLD_clear/UVLO
++	 * run fresh RF calibration (~2.16 s) instead of trusting stale/cold DRAM at connsys_emi+0xb701a0 (0x102). */
++	uint32_t wcal = 1;
++	(void)PE_parse_boot_argn("rodinwifical", &wcal, sizeof(wcal));
++	vm_offset_t cal_emi = 0;
++	if (rodin_wifi_emi >= 0x40000000ull && rodin_wifi_emi_size >= 0xba0000ull) {
++		cal_emi = ml_io_map((vm_offset_t)(rodin_wifi_emi + 0xb70000ull), 0x1000);
++	}
++	if (cal_emi) {
++		printf("RODIN WIFI: cal EMI +0xb701a0 before: %08x %08x %08x %08x\n",
++		    rd32(cal_emi, 0x1a0), rd32(cal_emi, 0x1a4), rd32(cal_emi, 0x1a8), rd32(cal_emi, 0x1ac));
++	}
+ 	static uint32_t phy[113];
+ 	for (uint32_t cal = 0; cal < 2; cal++) {
+ 		static const struct { uint16_t i; uint32_t v; } fem[] = {
+@@ -3571,12 +3745,20 @@ rodin_wifi_fw_start(void)
+ 		phy[1] = cal ? 0x01bc0104 : 0x01b40103;
+ 		if (cal) {
+ 			phy[2] = 0x00040001;
+-			phy[3] = 0x102;
++			phy[3] = (wcal == 2) ? 0x102u : 0x101u;
+ 		}
+ 		for (uint32_t i = 0; i < sizeof(fem) / sizeof(fem[0]); i++) {
+ 			phy[fem[i].i + 2 * cal] = fem[i].v;
+ 		}
+-		(void)rodin_wifi_cmd(8, 0, phy, cal ? 113 : 111, 5000, &eid, &len);
++		vm_offset_t pr = rodin_wifi_cmd(8, 0, phy, cal ? 113 : 111, cal ? 8000 : 5000, &eid, &len);
++		if (cal && pr && len >= 24) {
++			printf("RODIN WIFI: cal rsp (req 0x%x): w0=%08x w1=%08x w2=%08x w3=%08x emi=%08x len=%08x\n",
++			    phy[3], rd32(pr, 0), rd32(pr, 4), rd32(pr, 8), rd32(pr, 12), rd32(pr, 16), rd32(pr, 20));
++		}
++	}
++	if (cal_emi) {
++		printf("RODIN WIFI: cal EMI +0xb701a0 after:  %08x %08x %08x %08x\n",
++		    rd32(cal_emi, 0x1a0), rd32(cal_emi, 0x1a4), rd32(cal_emi, 0x1a8), rd32(cal_emi, 0x1ac));
+ 	}
+ 	static const uint32_t start[2] = { 0, 0 };
+ 	a = rodin_wifi_cmd(0x42, 0, start, 2, 5000, &eid, &len);
+@@ -3707,14 +3889,35 @@ rodin_wifi_power_on(void)
+ 		(void)rodin_pmic_write(MT6363_SID, MT6363_VBOCK0, 0x74);
+ 		delay(15);
+ 		(void)rodin_pmic_write(MT6363_SID, MT6363_VS2_VOTER_SET, 0x10);
++		uint32_t wpmic = 1;
++		(void)PE_parse_boot_argn("rodinwifipmic", &wpmic, sizeof(wpmic));
+ 		(void)rodin_pmic_update(MT6363_SID, MT6363_VRFIO18_OPEN, 0x80, 0x80, "VRFIO18 sw_op_en");
+ 		(void)rodin_pmic_update(MT6363_SID, MT6363_VRFIO18_EN, 0x03, 0x01, "VRFIO18 on");
+ 		(void)rodin_pmic_update(MT6363_SID, MT6363_VCN13_OPEN, 0x80, 0x80, "VCN13 sw_op_en");
+ 		(void)rodin_pmic_update(MT6363_SID, MT6363_VCN13_EN, 0x03, 0x01, "VCN13 on");
+-		uint8_t vs2 = 0, vbock = 0;
++		if (wpmic) {
++			(void)rodin_pmic_update(MT6363_SID, MT6363_VCN13_VOSEL_SLP, 0x01, 0x01, "VCN13 vosel_slp");
++			(void)rodin_pmic_update(MT6363_SID, MT6363_VRFIO18_RC67_MD, 0xc0, 0x00, "VRFIO18 rc67_md");
++			(void)rodin_pmic_update(MT6363_SID, MT6363_VRFIO18_RC89_MD, 0x03, 0x00, "VRFIO18 rc89_md");
++			(void)rodin_pmic_update(MT6363_SID, MT6363_VRFIO18_RC67_CFG, 0xc0, 0x00, "VRFIO18 rc67_cfg");
++			(void)rodin_pmic_update(MT6363_SID, MT6363_VRFIO18_RC89_CFG, 0x03, 0x00, "VRFIO18 rc89_cfg");
++			(void)rodin_pmic_update(MT6363_SID, MT6363_VRFIO18_RC67_EN, 0xc0, 0xc0, "VRFIO18 rc67_en");
++			(void)rodin_pmic_update(MT6363_SID, MT6363_VRFIO18_RC89_EN, 0x03, 0x03, "VRFIO18 rc89_en");
++			(void)rodin_pmic_update(MT6363_SID, MT6363_VCN13_RC67_MD, 0xc0, 0x00, "VCN13 rc67_md");
++			(void)rodin_pmic_update(MT6363_SID, MT6363_VCN13_RC89_MD, 0x03, 0x00, "VCN13 rc89_md");
++			(void)rodin_pmic_update(MT6363_SID, MT6363_VCN13_RC67_CFG, 0xc0, 0x00, "VCN13 rc67_cfg");
++			(void)rodin_pmic_update(MT6363_SID, MT6363_VCN13_RC89_CFG, 0x03, 0x00, "VCN13 rc89_cfg");
++			(void)rodin_pmic_update(MT6363_SID, MT6363_VCN13_RC67_EN, 0xc0, 0xc0, "VCN13 rc67_en");
++			(void)rodin_pmic_update(MT6363_SID, MT6363_VCN13_RC89_EN, 0x03, 0x03, "VCN13 rc89_en");
++		}
++		uint8_t vs2 = 0, vbock = 0, m18 = 0, m13 = 0, v13c = 0;
+ 		(void)rodin_pmic_read(MT6363_SID, 0x149a, &vs2);
+ 		(void)rodin_pmic_read(MT6363_SID, MT6363_VBOCK0, &vbock);
+-		printf("RODIN WIFI: PMIC VS2 voter 0x%02x, VBOCK0 0x%02x\n", vs2, vbock);
++		(void)rodin_pmic_read(MT6363_SID, MT6363_VRFIO18_MON, &m18);
++		(void)rodin_pmic_read(MT6363_SID, MT6363_VCN13_MON, &m13);
++		(void)rodin_pmic_read(MT6363_SID, MT6363_VCN13_VOCAL, &v13c);
++		printf("RODIN WIFI: PMIC VS2 voter 0x%02x, VBOCK0 0x%02x, VRFIO18 mon 0x%02x, VCN13 mon 0x%02x vocal 0x%02x\n",
++		    vs2, vbock, m18, m13, v13c);
+ 		delay(1000);
+ 		/* D-die <-> A-die interface pins (GPIO 192..202 mode 1), driving 001, no pull */
+ 		lck_mtx_lock(&rodin_gpio_mtx);
+@@ -5349,8 +5552,13 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 			uint32_t mode = rd32(rgu, 0), status = rd32(rgu, 0x0c);
+ 			observations++;
+ 			if (mode != last_mode || status != last_status || observations % 30 == 0) {
+-				printf("RODIN POWER: reset controller poll %u mode %08x status %08x retained %08x %08x\n",
+-				    observations, mode, status, rd32(rgu, 0x20), rd32(rgu, 0x24));
++				if (mode != last_mode || status != last_status) {
++					printf("RODIN POWER: reset controller poll %u mode %08x status %08x retained %08x %08x req %08x irq %08x\n",
++					    observations, mode, status, rd32(rgu, 0x20), rd32(rgu, 0x24), rd32(rgu, 0x30), rd32(rgu, 0x34));
++				} else {
++					printf("RODIN POWER: reset controller poll %u mode %08x status %08x retained %08x %08x\n",
++					    observations, mode, status, rd32(rgu, 0x20), rd32(rgu, 0x24));
++				}
+ 				last_mode = mode;
+ 				last_status = status;
+ 			}
+@@ -5402,7 +5610,11 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 		uint32_t max_pct = 0;
+ 		for (uint32_t d = 0; d < 3; d++) {
+ 			uint32_t want = rodin_cpu_load_pct(max_busy[d], cap);
+-			if (!screen_off && boost_ticks > 0 && d >= 1) {
++			/* 0404: keep cluster 0 fast (~1600 MHz) while frames are presenting or touch is active
++			 * so AppleCLCD presentFill stays ~1.7 ms instead of slowing to 3.2-6.0 ms under 120 Hz. */
++			if (!screen_off && d == 0 && (boost_ticks > 0 || active)) {
++				want = MAX(want, MIN(cap, 75u));
++			} else if (!screen_off && boost_ticks > 0 && d >= 1) {
+ 				want = MAX(want, MIN(cap, 65u));
+ 			}
+ 			if (want > cur_pct[d]) {
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 7ede81f..a77d828 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1192,6 +1192,65 @@ rodin_noexec(const char *name)
+ 	}
+ 	return false;
+ }
++
++#if CONFIG_MEMORYSTATUS
++/*
++ * rodin 0404 (ported from ios-denniz 0732): minimum per-process memory limit (MB) for LaunchServices,
++ * app-install and FileProvider daemons so full LS rebuilds and TrollStore/IPA installs are not killed
++ * by per-process jetsam (code 0x7). Default 128 MB; 0 disables.
++ */
++static unsigned int rodin_memfloor_mb = 128;
++SYSCTL_UINT(_kern, OID_AUTO, rodin_memfloor, CTLFLAG_RW | CTLFLAG_LOCKED, &rodin_memfloor_mb, 0,
++    "0404: minimum per-process memory limit (MB) for lsd/installd/pkd/fileproviderd/containermanagerd, 0 off");
++
++static int
++rodin_memfloor_name(proc_t p)
++{
++	static const char *const names[] = { "lsd", "installd", "pkd", "fileproviderd", "containermanagerd" };
++	const char *n = p->p_name[0] ? p->p_name : p->p_comm;
++	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++		if (strcmp(n, names[i]) == 0) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static void
++rodin_memfloor_apply(proc_t p, struct _posix_spawnattr *sa)
++{
++	int32_t f = (int32_t)rodin_memfloor_mb, oa = sa->psa_memlimit_active, oi = sa->psa_memlimit_inactive;
++	const char *n = p->p_name[0] ? p->p_name : p->p_comm;
++
++	if (f <= 0 || !rodin_memfloor_name(p)) {
++		return;
++	}
++	if (sa->psa_memlimit_active > 0 && sa->psa_memlimit_active < f) {
++		sa->psa_memlimit_active = f;
++	}
++	if (sa->psa_memlimit_inactive > 0 && sa->psa_memlimit_inactive < f) {
++		sa->psa_memlimit_inactive = f;
++	}
++	if (sa->psa_memlimit_active != oa || sa->psa_memlimit_inactive != oi) {
++		printf("RODIN MEMFLOOR: %s[%d] limit active %d -> %d MB, inactive %d -> %d MB (flags 0x%x)\n", n,
++		    proc_getpid(p), oa, sa->psa_memlimit_active, oi, sa->psa_memlimit_inactive, sa->psa_jetsam_flags);
++	}
++}
++
++static void
++rodin_memfloor_inherited(proc_t p)
++{
++	int32_t f = (int32_t)rodin_memfloor_mb, a = p->p_memstat_memlimit_active, i = p->p_memstat_memlimit_inactive;
++	if (f <= 0 || !rodin_memfloor_name(p) || !((a > 0 && a < f) || (i > 0 && i < f))) {
++		return;
++	}
++	memorystatus_update(p, p->p_memstat_requestedpriority, 0, FALSE, FALSE, TRUE,
++	    (a > 0 && a < f) ? f : a, (p->p_memstat_state & P_MEMSTAT_MEMLIMIT_ACTIVE_FATAL) ? TRUE : FALSE,
++	    (i > 0 && i < f) ? f : i, (p->p_memstat_state & P_MEMSTAT_MEMLIMIT_INACTIVE_FATAL) ? TRUE : FALSE);
++	printf("RODIN MEMFLOOR: %s[%d] inherited limit active %d -> %d MB, inactive %d -> %d MB\n", p->p_name,
++	    proc_getpid(p), a, p->p_memstat_memlimit_active, i, p->p_memstat_memlimit_inactive);
++}
++#endif
+ #endif
+ 
+ static int
+@@ -4276,6 +4335,9 @@ bad:
+ 
+ 		/* Has jetsam attributes? */
+ 		if (imgp->ip_px_sa != NULL && (px_sa.psa_jetsam_flags & POSIX_SPAWN_JETSAM_SET)) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			rodin_memfloor_apply(p, &px_sa);
++#endif
+ 			/*
+ 			 * With 2-level high-water-mark support, POSIX_SPAWN_JETSAM_HIWATER_BACKGROUND is no
+ 			 * longer relevant, as background limits are described via the inactive limit slots.
+@@ -4302,6 +4364,10 @@ bad:
+ 			}
+ 		}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		rodin_memfloor_inherited(p);
++#endif
++
+ 		/* Has jetsam relaunch behavior? */
+ 		if (imgp->ip_px_sa != NULL && (px_sa.psa_jetsam_flags & POSIX_SPAWN_JETSAM_RELAUNCH_BEHAVIOR_MASK)) {
+ 			/*
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index b9cc62f..3b3b314 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -17,6 +17,7 @@ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ /* bsd/dev/rodin_input.c: Poco X7 Pro fuel gauge (bq28z610 over I2C10), read only */
+ extern "C" int rodin_battery_read(unsigned *percent, unsigned *mv, int *ma, unsigned *decikelvin);
++extern "C" int rodin_battery_info(unsigned *fcc, unsigned *design, unsigned *cycles, bool *power_good);
+ 
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+@@ -34,7 +35,7 @@ private:
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	    bool capable, bool charging, bool full, bool measured, bool currentValid,
+-	    unsigned dk = 0);
++	    unsigned dk = 0, unsigned maxCap = 5020, unsigned designCap = 5020, unsigned cycles = 0);
+ 	void poll(void);
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+@@ -103,13 +104,19 @@ SweetBattery::putBool(const char *key, bool value)
+ void
+ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid,
+-    unsigned dk)
++    unsigned dk, unsigned maxCap, unsigned designCap, unsigned cycles)
+ {
+-	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
+-	const unsigned capacity = (5020u * percent + 50u) / 100u;
++	/* Use consistent mAh units (sweet nominal=5020; rodin bq28z610 real FCC/DesignCapacity). powerd computes C*100/M. */
++	if (maxCap == 0) {
++		maxCap = 5020;
++	}
++	if (designCap == 0) {
++		designCap = maxCap;
++	}
++	const unsigned capacity = (maxCap * percent + 50u) / 100u;
+ 	setBatteryInstalled(true);
+ 	setCurrentCapacity(capacity);
+-	setMaxCapacity(5020);
++	setMaxCapacity(maxCap);
+ 	setExternalConnected(external);
+ 	setExternalChargeCapable(capable);
+ 	setIsCharging(charging);
+@@ -119,12 +126,12 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	setVoltage(mv);
+ 	setAmperage(ma);
+ 	setTimeRemaining(-1); /* Unknown; never publish zero minutes on error. */
+-	setCycleCount(0);     /* Placeholder: cycle learning is not implemented. */
++	setCycleCount(cycles);
+ 	putBool("FullyCharged", full);
+ 	putBool("AppleRawExternalConnected", external);
+ 	putNumber("AppleRawCurrentCapacity", capacity);
+-	putNumber("AppleRawMaxCapacity", 5020);
+-	putNumber("DesignCapacity", 5020);
++	putNumber("AppleRawMaxCapacity", maxCap);
++	putNumber("DesignCapacity", designCap);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+ 	/* iOS battery convention: centidegrees C; use fuel-gauge decikelvin when valid. */
+ 	bool tempValid = (dk >= 2500u && dk <= 3600u);
+@@ -140,13 +147,13 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+ 
+-	/* IOPMCopyBatteryInfo's per-source compatibility dictionary. */
++		/* IOPMCopyBatteryInfo's per-source compatibility dictionary. */
+ 	OSDictionary *legacy = OSDictionary::withCapacity(7);
+ 	if (legacy) {
+ 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
+ 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
+ 		    kIOBatteryFlagsKey};
+-		UInt32 values[] = {capacity, 5020, mv, (UInt32)ma, 0,
++		UInt32 values[] = {capacity, maxCap, mv, (UInt32)ma, cycles,
+ 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
+ 		    (charging ? kIOBatteryCharge : 0))};
+ 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+@@ -218,13 +225,15 @@ SweetBattery::poll(void)
+ 	uint8_t type, present, usb, path, charger, error, temperature;
+ 	uint16_t rawVoltage;
+ 	if (fRodin) {
+-		/* Poco X7 Pro: the gauge's own state of charge; TI Current() > 0 while charging. */
+-		unsigned pct = 0, mv = 0, dk = 0;
++		/* Poco X7 Pro: the gauge's own state of charge, capacity, cycle count, and MT6375 power-good. */
++		unsigned pct = 0, mv = 0, dk = 0, fcc = 6000, design = 6000, cycles = 0;
+ 		int ma = 0;
++		bool pg = false;
+ 		if (rodin_battery_read(&pct, &mv, &ma, &dk) == 0) {
++			(void)rodin_battery_info(&fcc, &design, &cycles, &pg);
+ 			bool charging = ma > 20;
+-			bool external = charging || (pct >= 100 && ma > -50);
+-			publish(pct, mv, ma, external, external, charging, external && pct >= 100, true, true, dk);
++			bool external = pg || charging || (pct >= 100 && ma > -50);
++			publish(pct, mv, ma, external, external, charging, external && pct >= 100, true, true, dk, fcc, design, cycles);
+ 		} else {
+ 			publish(100, 4200, 0, true, true, false, true, false, false);
+ 		}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d146857..8b0df13 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -476,6 +476,7 @@ public:
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
++	uint8_t       fActive[SWEET_FB_SWAP_REC_SIZE];      /* 0404: vsync workloop copy buffer (no per-frame alloc) */
+ 	bool          fDirty;
+ 	/*
+ 	 * rodin 0363: swaps whose frame the GPU may still be drawing, the oldest first. Metal's window server hands a frame
+@@ -798,17 +799,13 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	const bool pending = fb->fWaiting || fb->fDirty;
+ 	/* 0370: the frame stays pending (or gives way to a newer one) if the scan-out has begun the next refresh */
+ 	bool flush = on && fb->fDirty && due && (!fb->fBeam.regs || fb->fBeam.clear());
+-	uint8_t *rec = NULL;
+ 	if (flush) {
+-		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+-		if (rec != NULL) {
+-			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+-			fb->fDirty = false;
+-		}
++		memcpy(fb->fActive, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
++		fb->fDirty = false;
+ 	}
+ 	IOLockUnlock(fb->fLock);
+ 	uint64_t ns = 0;
+-	const bool copied = rec != NULL;
++	const bool copied = flush;
+ 	uint64_t end = now;
+ 	if (copied) {
+ 		/* rodin 0350: how long the copy to the panel takes (the CPU unpacks and stretches the frame) */
+@@ -816,9 +813,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		static uint64_t total;
+ 		fb->fGrouped = false;
+ 		uint64_t t0 = mach_absolute_time();
+-		fb->present(rec);
++		fb->present(fb->fActive);
+ 		end = mach_absolute_time();
+-		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 		absolutetime_to_nanoseconds(end - t0, &ns);
+ 		fb->fCadence.grouped += fb->fGrouped;
+ 		fb->fCadence.slow += ns > 8333333;

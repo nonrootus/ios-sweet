@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0404-rodin-wifi-coldboot-touch-fb-memfloor.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0403-rodin-wifi-timing-and-power.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0402-rodin-wifi-buckboost-mali-fixes.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0401-rodin-mali-fault-reset-and-wifi-init.patch"
@@ -594,3 +595,8 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0403-rodin-wifi-timing-and-power.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0403-rodin-wifi-timing-and-power.patch"
 grep -F 'rodin_touch_activity' dxb/xnu/bsd/dev/rodin_input.c > /dev/null
+# 0404 fixes Wi-Fi cold-boot RF cal + MT6363/MT6368 PMIC OP_EN, raises touch SPI1 to 12 MHz, boosts cluster 0 during swaps, adds battery info & memfloor.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0404-rodin-wifi-coldboot-touch-fb-memfloor.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0404-rodin-wifi-coldboot-touch-fb-memfloor.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN WIFI: cal EMI +0xb701a0 after:' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN MEMFLOOR:' > /dev/null

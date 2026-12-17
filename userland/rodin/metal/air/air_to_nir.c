@@ -98,6 +98,50 @@ ptr_slot_of(const struct air_ptr *p, uint64_t *slot)
    return true;
 }
 
+static bool
+same_handle_val(const struct air_val *a, const struct air_val *b)
+{
+   if (a == b)
+      return true;
+   if (!a || !b || a->kind != AIR_VAL_PTR || b->kind != AIR_VAL_PTR)
+      return false;
+   return a->fn == b->fn && a->ptr.class == b->ptr.class && a->ptr.binding == b->ptr.binding &&
+          a->ptr.is_image == b->ptr.is_image && a->ptr.index == b->ptr.index &&
+          a->ptr.offset == b->ptr.offset && a->ptr.var == b->ptr.var;
+}
+
+struct air_val *
+air_ptr_slot_load(struct air_ctx *c, struct air_ptr ptr)
+{
+   uint64_t slot;
+   if (!c->ptr_slots || ptr.class != AIR_PTR_SCRATCH || !ptr_slot_of(&ptr, &slot))
+      return NULL;
+   return _mesa_hash_table_u64_search(c->ptr_slots, slot);
+}
+
+bool
+air_ptr_slot_store(struct air_ctx *c, struct air_ptr ptr, struct air_val *sv)
+{
+   uint64_t slot;
+   if (ptr.class != AIR_PTR_SCRATCH || !ptr_slot_of(&ptr, &slot)) {
+      if (c->num && ptr.class == AIR_PTR_SCRATCH)
+         c->num->want = true;
+      return air_error(c, "instruction: a store of a pointer into memory, which this "
+                          "frontend has no address to write");
+   }
+   if (!c->ptr_slots)
+      c->ptr_slots = _mesa_hash_table_u64_create(c->mem_ctx);
+   struct air_val *had = _mesa_hash_table_u64_search(c->ptr_slots, slot);
+   if (had && !same_handle_val(had, sv)) {
+      if (c->num)
+         c->num->want = true;
+      return air_error(c, "instruction: two different pointers stored into one "
+                          "local, which a load would have to choose between at run time");
+   }
+   _mesa_hash_table_u64_insert(c->ptr_slots, slot, sv);
+   return true;
+}
+
 /* Whether a pointer argument's byte offset goes to the callee as a parameter: one that is not a
  * constant. A constant offset is built again inside the specialised callee (translate_callee). */
 static bool
@@ -3555,7 +3599,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    /* resources */
    if (md_key(node, "air.buffer") >= 0) {
       uint64_t as = 0, index = 0, size = 0;
-      md_key_int(node, "air.address_space", &as);
+      /* Metal 2.3 modules (VectorKit/MapKit AlloyCommonLibrary) omit air.address_space:
+       * fall back to the parameter's pointer type address space (1=device, 2=constant, 3=threadgroup). */
+      if (!md_key_int(node, "air.address_space", &as) && t && t->kind == AIR_TYPE_POINTER)
+         as = t->addrspace;
       md_key_int(node, "air.location_index", &index);
       md_key_int(node, "air.buffer_size", &size);
       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
@@ -5103,6 +5150,39 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
                                 "computed, in a callee shared between call sites");
          air_set(c, &in->base, had);
          return true;
+      }
+      /* a handle or metal:: wrapper struct/array read back from a local populated by
+       * llvm.memcpy or ptr store (iOS 16 MobileSlideShow PXGMetalRenderer) */
+      if (p->ptr.class == AIR_PTR_SCRATCH && c->ptr_slots) {
+         const struct air_type *lt = in->base.type;
+         if (lt->kind == AIR_TYPE_INT && lt->bits == 64) {
+            struct air_val *had = air_ptr_slot_load(c, p->ptr);
+            if (had) {
+               if (!(had = import_val(c, had)))
+                  return air_error(c, "instruction: a handle loaded in a callee from a local its "
+                                      "caller stored it into");
+               air_set(c, &in->base, had);
+               return true;
+            }
+         } else if (lt->kind == AIR_TYPE_STRUCT && lt->num_members == 1 &&
+                    (lt->members[0]->kind == AIR_TYPE_POINTER ||
+                     (lt->members[0]->kind == AIR_TYPE_INT && lt->members[0]->bits == 64))) {
+            uint64_t slot;
+            struct air_val *had = NULL;
+            if (!ptr_slot_of(&p->ptr, &slot) && lt->members[0]->kind == AIR_TYPE_POINTER)
+               had = fn_table_load(c, p->ptr.offset);
+            else
+               had = air_ptr_slot_load(c, p->ptr);
+            if (had) {
+               if (!(had = import_val(c, had)))
+                  return air_error(c, "instruction: a handle wrapper loaded in a callee from a local "
+                                      "its caller stored it into");
+               struct air_val *agg = air_val_agg(c, 1);
+               agg->elems[0] = had;
+               air_set(c, &in->base, agg);
+               return true;
+            }
+         }
       }
       /* An argument buffer resolves before it loads: the byte offset names a
        * member and the member's descriptor names a binding, so this load

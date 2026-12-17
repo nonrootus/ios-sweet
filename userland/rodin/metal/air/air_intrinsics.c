@@ -1781,6 +1781,59 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       uint64_t bytes;
       if (!air_const_uint(in->operands[3], &bytes))
          return memcpy_runtime(c, dst->ptr, src->ptr, in->operands[3]);
+      if (bytes == 0)
+         return true;
+      /* iOS 16 MobileSlideShow (PXGMetalRenderer) copies metal::texture / metal::sampler
+       * handle(s) or arrays into a local alloca via llvm.memcpy: mirror each 8-byte handle
+       * slot into c->ptr_slots so subsequent loads resolve to the texture/sampler binding. */
+      if (src->ptr.class == AIR_PTR_TEXTURE || src->ptr.class == AIR_PTR_SAMPLER) {
+         if (dst->ptr.class != AIR_PTR_SCRATCH || (bytes % 8) != 0 || bytes > 1024)
+            return air_error(c, "intrinsic: memcpy of %llu bytes from a %s pointer",
+                             (unsigned long long)bytes,
+                             src->ptr.class == AIR_PTR_TEXTURE ? "texture" : "sampler");
+         struct air_ptr base = src->ptr;
+         base.offset = NULL;
+         base.pointee = NULL;
+         if (src->ptr.offset && nir_src_is_const(nir_src_for_ssa(src->ptr.offset))) {
+            uint64_t boff = nir_src_as_uint(nir_src_for_ssa(src->ptr.offset));
+            if (boff % 8)
+               return air_error(c, "intrinsic: memcpy from byte %u of a handle array",
+                                (unsigned)boff);
+            base.binding += (unsigned)(boff / 8);
+         } else if (src->ptr.offset) {
+            nir_def *k = nir_ushr_imm(&c->b, nir_u2u32(&c->b, src->ptr.offset), 3);
+            base.index = base.index ? nir_iadd(&c->b, base.index, k) : k;
+         }
+         bool single_sampler_pair =
+            src->ptr.class == AIR_PTR_SAMPLER && bytes == 16 && !src->ptr.offset &&
+            src->ptr.pointee && src->ptr.pointee->kind == AIR_TYPE_ARRAY &&
+            src->ptr.pointee->count == 2 && src->ptr.pointee->elem &&
+            src->ptr.pointee->elem->kind == AIR_TYPE_INT && src->ptr.pointee->elem->bits == 64;
+         for (uint64_t off = 0; off < bytes; off += 8) {
+            struct air_ptr d = off ? air_ptr_add(c, dst->ptr, nir_imm_int(&c->b, (int)off)) : dst->ptr;
+            if (single_sampler_pair && off == 8) {
+               if (!air_store_ptr(c, d, nir_imm_int64(&c->b, 0), 8))
+                  return false;
+               continue;
+            }
+            struct air_ptr h = base;
+            h.binding += (unsigned)(off / 8);
+            if (!air_ptr_slot_store(c, d, air_val_ptr(c, h)))
+               return false;
+         }
+         return true;
+      }
+      if (src->ptr.class == AIR_PTR_SCRATCH && dst->ptr.class == AIR_PTR_SCRATCH && c->ptr_slots) {
+         for (uint64_t off = 0; off + 8 <= bytes; off += 8) {
+            struct air_ptr s = off ? air_ptr_add(c, src->ptr, nir_imm_int(&c->b, (int)off)) : src->ptr;
+            struct air_val *had = air_ptr_slot_load(c, s);
+            if (had) {
+               struct air_ptr d = off ? air_ptr_add(c, dst->ptr, nir_imm_int(&c->b, (int)off)) : dst->ptr;
+               if (!air_ptr_slot_store(c, d, had))
+                  return false;
+            }
+         }
+      }
       /* in 4-byte pieces, which is what most memcpys are a multiple of (they copy float vectors
        * out of constant buffers), and the bytes after the last whole word one at a time: a
        * struct of 30 bytes copied (NRFV1, the camera's noise reduction) */

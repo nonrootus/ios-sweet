@@ -131,7 +131,7 @@ air_cache_store(const char *path, const nir_shader *nir, const struct air_shader
 {
    struct blob b;
    blob_init(&b);
-   blob_write_uint32(&b, 0x52414333);   /* 'RAC3' */
+   blob_write_uint32(&b, 0x52414334);   /* 'RAC4' */
    struct air_shader_info raw = *info;
    blob_write_bytes(&b, &raw, sizeof(raw));
    blob_str(&b, info->entry_point);
@@ -203,7 +203,7 @@ air_cache_load(const char *path, void *mem, const nir_shader_compiler_options *o
    blob_reader_init(&r, data, st.st_size);
    nir_shader *nir = NULL;
    struct air_shader_info in;
-   if (blob_read_uint32(&r) != 0x52414333)
+   if (blob_read_uint32(&r) != 0x52414334)
       goto out;
    blob_copy_bytes(&r, &in, sizeof(in));
    in.entry_point = blob_read_str(&r, mem);

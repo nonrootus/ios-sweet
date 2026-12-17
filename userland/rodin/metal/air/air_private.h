@@ -362,6 +362,8 @@ void air_note(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
 nir_def *air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
                       unsigned align);
 bool air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned align);
+struct air_val *air_ptr_slot_load(struct air_ctx *c, struct air_ptr ptr);
+bool air_ptr_slot_store(struct air_ctx *c, struct air_ptr ptr, struct air_val *sv);
 /* A pointer into an argument buffer's VALUES as the pointer into the set's own buffer it
  * is; false and an error for a set that has none. */
 bool air_argbuf_data_ptr(struct air_ctx *c, struct air_ptr *ptr);

@@ -1308,6 +1308,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
 	       __builtin_offsetof(struct MTLTargetDeviceArch, name) == 0x10,
 	       "Metal reads the name at +0x10 (0x181a3ca3c) and the version at +0x8");
 
+@class HakiosMetalBuffer;
+
 @interface HakiosMetalDevice : _MTLDevice {
 	io_service_t _acceleratorService;   /* the IOAcceleratorES service Metal handed us */
 	io_connect_t _gpu;                  /* this port's own gpu client, or IO_OBJECT_NULL */
@@ -1316,9 +1318,16 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
 	struct MTLTargetDeviceArch _target;     /* answered by pointer; see -targetDeviceInfo */
 	char _targetName[96];               /* the bytes _target.name points at, inside the object */
 	id _architecture;                   /* Darwin 26: -targetDeviceArchitecture's object, made once */
+	pthread_mutex_t _slabLock;          /* rodin: transient set*Bytes slab pool */
+	HakiosMetalBuffer *_slabPool[8];
+	unsigned _slabCount;
 }
 /* Not part of any Metal protocol: how this driver's own objects reach the compiler. */
 - (struct rwa_device *)mesaDevice;
+- (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options;
+- (id)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(NSUInteger)options;
+- (HakiosMetalBuffer *)rodinTakeSlab;
+- (void)rodinReturnSlab:(HakiosMetalBuffer *)slab;
 /* and the argument encoder of one function's `[[buffer(n)]]` set, which the method this
  * driver installs into Metal's own _MTLFunction forwards to (the end of this file says
  * why it has to): the layout is read out of the function's own bitcode, which is the one
@@ -1498,6 +1507,7 @@ rw_function_handle(id device, NSArray *linked, id function)
 }
 - (instancetype)initWithHakiosQueue:(HakiosMetalCommandQueue *)queue;
 - (void)recordWork:(HakiosMetalWork *)work;
+- (id)rodinCopyTransientBytes:(const void *)bytes length:(NSUInteger)length outOffset:(NSUInteger *)outOffset;
 - (id)device;
 - (void)rodinEnd;
 - (void)rodinFinished:(int)unfinished why:(const char *)why;
@@ -1737,10 +1747,12 @@ rw_bisect_within(void)
 	NSUInteger _copiedPlane;   /* rodin: the plane copied (a YCbCr picture's CbCr is plane 1) */
 	BOOL _copiedYCbCr;         /* rodin: a 4:2:0 biplanar surface converted to BGRA8 on every copy */
 	IOSurfaceRef _surface;     /* the IOSurface this texture IS (shared, not a copy): the drawable check */
+	HakiosMetalTexture *_parent; /* rodin: parent texture of a view, so copied surfaces/buffers stay in sync */
 	BOOL _swizzled;            /* rodin: a swizzle of the channels given by the descriptor or the view */
 	MTLTextureSwizzleChannels _swz;
 }
 - (void)rodinSetSwizzle:(MTLTextureSwizzleChannels)swizzle;
+- (void)rodinSetParent:(HakiosMetalTexture *)parent;
 - (void)hakiosNoteSurface:(IOSurfaceRef)surface;
 - (IOSurfaceRef)hakiosSurface;
 - (void)copyFromSurface:(IOSurfaceRef)surface;
@@ -1813,6 +1825,8 @@ rw_bisect_within(void)
 	unsigned _callerEpoch;    /* ... and the command buffer that last looked */
 }
 @property (readonly) struct rwa_buffer *mesaBuffer;
+- (void *)contents;
+- (NSUInteger)length;
 - (void)followCallerBytes:(const void *)bytes;
 - (instancetype)initWithDevice:(HakiosMetalDevice *)device
 			   gpu:(io_connect_t)gpu
@@ -1848,19 +1862,18 @@ rw_draw_chosen(const char *key, const char *names, unsigned vertices)
 			if (sysctlbyname("kern.bootargs", args, &sz, NULL, 0) == 0 && (at = strstr(args, key)) != NULL) {
 				at += strlen(key);
 				memcpy(seen[i].list, at, MIN(strcspn(at, " "), sizeof(seen[i].list) - 1));
-			} else if (!strcmp(key, "metal_skip=")) {
-				/* by default, RenderBox's paths drawn by its uber shader: uber_fragment stops the
-				 * Adreno 830 in them, every time and for the rest of the boot (runs glass25-32;
-				 * the GPU's not-yet-understood half of it). Text and shapes drawn that way are
-				 * missing instead. metal_skip=none draws them. */
-				strlcpy(seen[i].list, "uber_vertex:4", sizeof(seen[i].list));
 			}
+			/* rodin: do not default metal_skip= to Adreno's uber_vertex:4 workaround on Mali,
+			 * which dropped RenderBox text/shapes and parsed strings on every draw. */
 			seen[i].key = key;
 			list = seen[i].list;
 			break;
 		}
 	}
-	for (const char *name = list ?: ""; *name;) {
+	if (list == NULL || list[0] == '\0') {
+		return NO;
+	}
+	for (const char *name = list; *name;) {
 		size_t n = strcspn(name, ",");
 		char want[96] = { 0 };
 		unsigned most = ~0u;
@@ -1993,10 +2006,8 @@ rw_layer_format(id layer, SEL sel, NSUInteger format)
 static void
 rw_prepare_astronomy(void)
 {
-	const char *name = getprogname();
-	if (!name || strcmp(name, "AegirPoster") != 0) {
-		return;
-	}
+	/* rodin: negotiate SDR BGRA8 instead of unsupported 10-bit XR (552..555) for any app
+	 * (Astronomy, Photos, Telegram/Nagram) whose CAMetalLayer asks for XR without checking. */
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
 		Class cls = objc_lookUpClass("CAMetalLayer");
@@ -2081,6 +2092,7 @@ rw_metal_wanted_here(void)
 	if (self == nil) {
 		return nil;
 	}
+	pthread_mutex_init(&_slabLock, NULL);
 	rw_prepare_astronomy();
 	_acceleratorService = port;
 	if (port != IO_OBJECT_NULL) {
@@ -2140,8 +2152,50 @@ rw_metal_wanted_here(void)
 	return _mesa;
 }
 
+- (HakiosMetalBuffer *)rodinTakeSlab
+{
+	HakiosMetalBuffer *slab = nil;
+	pthread_mutex_lock(&_slabLock);
+	if (_slabCount > 0) {
+		slab = _slabPool[--_slabCount];
+		_slabPool[_slabCount] = nil;
+	}
+	pthread_mutex_unlock(&_slabLock);
+	if (slab == nil) {
+		slab = [self newBufferWithLength:65536 options:0];
+	}
+	return slab;
+}
+
+- (void)rodinReturnSlab:(HakiosMetalBuffer *)slab
+{
+	if (slab == nil) {
+		return;
+	}
+	if ([slab length] != 65536) {
+		[slab release];
+		return;
+	}
+	pthread_mutex_lock(&_slabLock);
+	if (_slabCount < 8) {
+		_slabPool[_slabCount++] = slab;
+		pthread_mutex_unlock(&_slabLock);
+		return;
+	}
+	pthread_mutex_unlock(&_slabLock);
+	[slab release];
+}
+
 - (void)dealloc
 {
+	pthread_mutex_lock(&_slabLock);
+	for (unsigned i = 0; i < _slabCount; i++) {
+		[_slabPool[i] release];
+		_slabPool[i] = nil;
+	}
+	_slabCount = 0;
+	pthread_mutex_unlock(&_slabLock);
+	pthread_mutex_destroy(&_slabLock);
 	if (_mesa != NULL) {
 		MESA_VOID(device_close, _mesa);
 	}
@@ -3478,7 +3532,8 @@ rw_apply_descriptor_swizzle(id texture, MTLTextureDescriptor *d)
 			 IOSurfaceGetHeightOfPlane((IOSurfaceRef)s, 1), (unsigned long)[d pixelFormat]);
 	}
 	if (ycbcr420 && p == 0 && [d textureType] == MTLTextureType2D &&
-	    ([d pixelFormat] == 500 || [d pixelFormat] == 520 || [d pixelFormat] == 80 || [d pixelFormat] == 81)) {
+	    ([d pixelFormat] == 80 || [d pixelFormat] == 81 ||
+	     ([d pixelFormat] >= 500 && [d pixelFormat] <= 629))) {
 		MTLTextureDescriptor *rgb = [[d copy] autorelease];
 		id copy;
 
@@ -4211,6 +4266,7 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 	if (_texture != NULL) {
 		MESA_VOID(texture_destroy, _texture);
 	}
+	[_parent release];
 	[_copiedFromBuffer release];
 	if (_copiedFrom != NULL) {
 		CFRelease(_copiedFrom);
@@ -4221,26 +4277,33 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 	[super dealloc];
 }
 
+- (void)rodinSetParent:(HakiosMetalTexture *)parent
+{
+	if (_parent != parent) {
+		[_parent release];
+		_parent = [parent retain];
+	}
+}
+
 /*
- * A copied surface is looked at again when it is used (a sampled hash of its pixels) and copied again when it
- * changed: a surface copied once was copied before its owner had drawn it (black).
+ * Full-coverage 4-lane hash of a copied surface's pixels: the earlier sparse sampler
+ * (every 3rd row, every 5th 8-byte word) skipped over newly typed letters and narrow textures (< 8 B).
  */
 static uint64_t
-rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
+rw_surface_hash_full(const uint8_t *base, size_t row, size_t rows, size_t bytes)
 {
-	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
-	size_t row = IOSurfaceGetBytesPerRow(surface);
+	const uint64_t k = 1099511628211ull;
 	uint64_t h = 1469598103934665603ull;
 
-	if (base == NULL) {
+	if (base == NULL || bytes == 0 || rows == 0) {
 		return 0;
 	}
-	for (size_t y = 0; y < rows; y += 3) {
-		const uint64_t *w = (const uint64_t *)(base + y * row);
-
-		for (size_t x = 0; x < bytes / 8; x += 5) {
-			h = (h ^ w[x]) * 1099511628211ull;
-		}
+	if (bytes == row) {
+		return rw_bytes_hash_all(base, row * rows);
+	}
+	for (size_t y = 0; y < rows; y++) {
+		uint64_t rh = rw_bytes_hash_all(base + y * row, bytes);
+		h = (h ^ rh) * k;
 	}
 	return h;
 }
@@ -4297,6 +4360,7 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
 - (void)copyFromSurface:(IOSurfaceRef)surface
 {
 	BOOL locked = IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
+	BOOL seedChanged = (_copiedFrom != NULL && IOSurfaceGetSeed(surface) != _copiedSeed);
 	const void *base = IOSurfaceGetBaseAddress(surface);
 	size_t row = IOSurfaceGetBytesPerRow(surface);
 
@@ -4305,7 +4369,7 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
 		size_t lrow = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
 		uint64_t h = luma != NULL ? rw_bytes_hash_all(luma, lrow * (_shape.height ? _shape.height : 1)) : 0;
 
-		if (_copiedFrom != NULL && h == _copiedHash) {
+		if (!seedChanged && _copiedFrom != NULL && h == _copiedHash) {
 			_copiedStable++;
 		} else if (luma != NULL) {
 			size_t w = MIN((size_t)_shape.width, IOSurfaceGetWidth(surface));
@@ -4327,16 +4391,10 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
 		base = IOSurfaceGetBaseAddressOfPlane(surface, _copiedPlane);
 		row = IOSurfaceGetBytesPerRowOfPlane(surface, _copiedPlane);
 	}
-
-	/* rodin: a planar surface (a YCbCr picture: Y in plane 0, CbCr in plane 1) is copied plane by plane */
-	if (IOSurfaceGetPlaneCount(surface) > 0) {
-		base = IOSurfaceGetBaseAddressOfPlane(surface, _copiedPlane);
-		row = IOSurfaceGetBytesPerRowOfPlane(surface, _copiedPlane);
-	}
 	if (_copiedPlane != 0 && base != NULL && row != 0) {
 		uint64_t h = rw_bytes_hash_all((const uint8_t *)base, row * (_shape.height ? _shape.height : 1));
 
-		if (_copiedFrom != NULL && h == _copiedHash) {
+		if (!seedChanged && _copiedFrom != NULL && h == _copiedHash) {
 			_copiedStable++;
 		} else {
 			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0
@@ -4345,9 +4403,15 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
 			_copiedHash = h;
 		}
 	} else if (base != NULL && row != 0) {
-		uint64_t h = rw_surface_hash(surface, _shape.height, MIN(row, (size_t)_shape.width * 4));
+		size_t bpe = IOSurfaceGetPlaneCount(surface) > 0
+		    ? IOSurfaceGetBytesPerElementOfPlane(surface, _copiedPlane) : IOSurfaceGetBytesPerElement(surface);
+		if (bpe == 0) {
+			bpe = 4;
+		}
+		uint64_t h = rw_surface_hash_full((const uint8_t *)base, row, _shape.height,
+						  MIN(row, (size_t)_shape.width * bpe));
 
-		if (_copiedFrom != NULL && h == _copiedHash) {
+		if (!seedChanged && _copiedFrom != NULL && h == _copiedHash) {
 			_copiedStable++;
 		} else {
 			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0
@@ -4377,11 +4441,18 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
  */
 - (BOOL)needsWriteBack
 {
+	if (_parent != nil) {
+		return [_parent needsWriteBack];
+	}
 	return _copiedFromBuffer != nil || (_copiedFrom != NULL && _copiedPlane == 0 && !_copiedYCbCr);
 }
 
 - (void)writeBackToSurface
 {
+	if (_parent != nil) {
+		[_parent writeBackToSurface];
+		return;
+	}
 	if (_copiedFromBuffer != nil) {
 		uint8_t *base = [_copiedFromBuffer contents];
 		size_t rows = _shape.height ? _shape.height : 1;
@@ -4389,7 +4460,7 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
 		if (base != NULL) {
 			[self getBytes:base + _bufferOffset bytesPerRow:_bufferRow
 			    fromRegion:MTLRegionMake2D(0, 0, _shape.width, rows) mipmapLevel:0];
-			_copiedHash = rw_bytes_hash(base + _bufferOffset, _bufferRow * rows);
+			_copiedHash = rw_bytes_hash_all(base + _bufferOffset, _bufferRow * rows);
 		}
 		return;
 	}
@@ -4410,7 +4481,12 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
 		IOSurfaceUnlock(_copiedFrom, 0, NULL);
 	}
 	if (base != NULL && row != 0) {
-		_copiedHash = rw_surface_hash(_copiedFrom, _shape.height, MIN(row, (size_t)_shape.width * 4));
+		size_t bpe = IOSurfaceGetBytesPerElement(_copiedFrom);
+		if (bpe == 0) {
+			bpe = 4;
+		}
+		_copiedHash = rw_surface_hash_full((const uint8_t *)base, row, _shape.height,
+						   MIN(row, (size_t)_shape.width * bpe));
 	}
 	_copiedSeed = IOSurfaceGetSeed(_copiedFrom);
 	_copiedAt = mach_absolute_time();
@@ -4453,18 +4529,7 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 	         (unsigned long long)lit, (unsigned long long)n);
 }
 
-/* the FNV-1a of a run of bytes, every fifth word: what tells a changed buffer from one that has not */
-static uint64_t
-rw_bytes_hash(const uint8_t *bytes, size_t length)
-{
-	const uint64_t *w = (const uint64_t *)bytes;
-	uint64_t h = 1469598103934665603ull;
-
-	for (size_t x = 0; x < length / 8; x += 5) {
-		h = (h ^ w[x]) * 1099511628211ull;
-	}
-	return h;
-}
+/* buffer-backed textures now use rw_bytes_hash_all (full 4-lane hash) so small glyph updates are never missed */
 
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row
 {
@@ -4484,7 +4549,7 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 		return;
 	}
 	_bufferEpoch = rw_commit_epoch;
-	uint64_t h = rw_bytes_hash(base + offset, row * (_shape.height ? _shape.height : 1));
+	uint64_t h = rw_bytes_hash_all(base + offset, row * (_shape.height ? _shape.height : 1));
 	if (_copiedAt != 0 && h == _copiedHash) {
 		return;
 	}
@@ -4496,6 +4561,9 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 
 - (struct rwa_texture *)mesaTexture
 {
+	if (_parent != nil) {
+		[_parent mesaTexture];
+	}
 	if (_copiedFromBuffer != nil) {
 		[self copyFromBuffer:_copiedFromBuffer offset:_bufferOffset bytesPerRow:_bufferRow];
 	}
@@ -4528,7 +4596,7 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 - (NSUInteger)usage                { return _shape.usage; }
 - (BOOL)isFramebufferOnly          { return NO; }
 - (BOOL)allowGPUOptimizedContents  { return NO; }
-- (id)parentTexture                { return nil; }
+- (id)parentTexture                { return _parent; }
 - (NSUInteger)parentRelativeLevel  { return 0; }
 - (NSUInteger)parentRelativeSlice  { return 0; }
 - (id)buffer                       { return nil; }
@@ -4691,7 +4759,9 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 	struct rwa_texture_shape shape = _shape;
 
 	shape.pixel_format = (unsigned)format;
-	return [[HakiosMetalTexture alloc] initWithHakiosDevice:_owner texture:view shape:&shape];
+	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:_owner texture:view shape:&shape];
+	[made rodinSetParent:self];
+	return made;
 }
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format
 			textureType:(NSUInteger)type
@@ -5261,10 +5331,19 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
  * the draw, and backboardd died sending -mesaTexture to whatever took its memory (an OS_dispatch_data).
  */
 #define RW_EACH_ID(f) do { \
-	f(pipeline); f(render); f(depth); f(depthStencilState); f(indexBuffer); f(blitFrom); f(blitTo); \
-	f(indirectBuffer); \
-	for (unsigned k_ = 0; k_ < 8; k_++) { f(color[k_]); } \
-	for (unsigned k_ = 0; k_ < RW_MAX_BUFFERS; k_++) { f(vertexBuffers[k_]); f(buffers[k_]); f(textures[k_]); f(samplers[k_]); } \
+	if (pipeline != nil) f(pipeline); \
+	if (render != nil) f(render); \
+	if (depth != nil) f(depth); \
+	if (depthStencilState != nil) f(depthStencilState); \
+	if (indexBuffer != nil) f(indexBuffer); \
+	if (blitFrom != nil) f(blitFrom); \
+	if (blitTo != nil) f(blitTo); \
+	if (indirectBuffer != nil) f(indirectBuffer); \
+	for (unsigned k_ = 0; k_ < colorCount && k_ < 8; k_++) { if (color[k_] != nil) f(color[k_]); } \
+	for (unsigned k_ = 0; k_ < vertexBufferCount && k_ < RW_MAX_BUFFERS; k_++) { if (vertexBuffers[k_] != nil) f(vertexBuffers[k_]); } \
+	for (unsigned k_ = 0; k_ < count && k_ < RW_MAX_BUFFERS; k_++) { if (buffers[k_] != nil) f(buffers[k_]); } \
+	for (unsigned k_ = 0; k_ < textureCount && k_ < RW_MAX_BUFFERS; k_++) { if (textures[k_] != nil) f(textures[k_]); } \
+	for (unsigned k_ = 0; k_ < samplerCount && k_ < RW_MAX_BUFFERS; k_++) { if (samplers[k_] != nil) f(samplers[k_]); } \
 } while (0)
 #define RW_RETAIN(x) [x retain]
 #define RW_RELEASE(x) [x release]
@@ -5808,6 +5887,9 @@ rw_end_buffer(void *buffer)
 	uint64_t _displayAt;           /* nonzero while this buffer holds a display slot */
 	BOOL _async, _done;             /* handed to the fence queue; and done with there (rw_cb_lock) */
 	BOOL _delivered;                /* the handlers were called: one added now is called at once (rw_cb_lock) */
+	NSMutableArray *_slabs;         /* rodin: transient 64 KiB buffers for set*Bytes */
+	HakiosMetalBuffer *_curSlab;
+	NSUInteger _curSlabOff;
 }
 
 /*
@@ -5912,12 +5994,55 @@ rw_end_buffer(void *buffer)
 {
 	[self hakiosReturnSlot];
 	[_work release];
+	_work = nil;
+	if (_slabs != nil) {
+		HakiosMetalDevice *dev = (HakiosMetalDevice *)[_queue device];
+		for (HakiosMetalBuffer *slab in _slabs) {
+			[dev rodinReturnSlab:[slab retain]];
+		}
+		[_slabs release];
+		_slabs = nil;
+		_curSlab = nil;
+	}
 	[_error release];
 	[_scheduled release];
 	[_completed release];
 	[_signals release];
 	[_queue release];
 	[super dealloc];
+}
+
+- (id)rodinCopyTransientBytes:(const void *)bytes length:(NSUInteger)length outOffset:(NSUInteger *)outOffset
+{
+	HakiosMetalDevice *dev = (HakiosMetalDevice *)[_queue device];
+	if (bytes == NULL || length == 0 || length > 65536 || dev == nil) {
+		*outOffset = 0;
+		return [[dev newBufferWithBytes:bytes length:length options:0] autorelease];
+	}
+	NSUInteger need = (length + 15u) & ~(NSUInteger)15u;
+	if (_curSlab == nil || _curSlabOff + need > [_curSlab length]) {
+		HakiosMetalBuffer *slab = [dev rodinTakeSlab];
+		if (slab == nil) {
+			*outOffset = 0;
+			return nil;
+		}
+		if (_slabs == nil) {
+			_slabs = [[NSMutableArray alloc] init];
+		}
+		[_slabs addObject:slab];
+		[slab release];
+		_curSlab = slab;
+		_curSlabOff = 0;
+	}
+	uint8_t *dst = (uint8_t *)[_curSlab contents];
+	if (dst == NULL) {
+		*outOffset = 0;
+		return [[dev newBufferWithBytes:bytes length:length options:0] autorelease];
+	}
+	memcpy(dst + _curSlabOff, bytes, length);
+	*outOffset = _curSlabOff;
+	_curSlabOff += need;
+	return _curSlab;
 }
 
 - (id)device       { return [_queue device]; }
@@ -6544,17 +6669,14 @@ rw_bisect_skipped_group(void)
 	unsigned stream_mask = [work->render vertexStreamMask];
 
 	for (unsigned i = 0; i < work->vertexBufferCount; i++) {
+		struct rwa_buffer *mb = work->vertexBuffers[i] != nil ? [work->vertexBuffers[i] mesaBuffer] : NULL;
 		/* Metal's own offset, for whichever of the other two things index i is: an
 		 * argument buffer (which encoding to read) or a buffer argument (which
 		 * block). The library takes it from here and judges it there, where the
 		 * shader's own address space is in hand; a stream's offset is the stream
 		 * array's below and an index is never both. */
-		if (!(stream_mask & (1u << i))) {
-			vertex_table[i].buffer = [work->vertexBuffers[i] mesaBuffer];
-			vertex_table[i].offset = work->vertexBufferOffsets[i];
-		}
 		if (i < RWA_MAX_VERTEX_BUFFERS && (stream_mask & (1u << i))) {
-			vertex_streams[i].buffer = [work->vertexBuffers[i] mesaBuffer];
+			vertex_streams[i].buffer = mb;
 			vertex_streams[i].offset = work->vertexBufferOffsets[i];
 			if (work->vertexBuffers[i] != nil &&
 			    vertex_streams[i].buffer == NULL) {
@@ -6567,7 +6689,9 @@ rw_bisect_skipped_group(void)
 			}
 			continue;
 		}
-		vertex_buffers[i] = [work->vertexBuffers[i] mesaBuffer];
+		vertex_table[i].buffer = mb;
+		vertex_table[i].offset = work->vertexBufferOffsets[i];
+		vertex_buffers[i] = mb;
 	}
 	if ([work->render vertexStreamCount] > RW_MAX_BUFFERS) {
 		snprintf(why, size, "this pipeline fetches from %u vertex stream slots and "
@@ -7345,19 +7469,21 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	id buffer = [[self device] newBufferWithBytes:bytes length:length options:0];
+	NSUInteger off = 0;
+	id buffer = [_commandBuffer rodinCopyTransientBytes:bytes length:length outOffset:&off];
 
 	if (buffer != nil) {
-		[self setVertexBuffer:[buffer autorelease] offset:0 atIndex:index];
+		[self setVertexBuffer:buffer offset:off atIndex:index];
 	}
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	id buffer = [[self device] newBufferWithBytes:bytes length:length options:0];
+	NSUInteger off = 0;
+	id buffer = [_commandBuffer rodinCopyTransientBytes:bytes length:length outOffset:&off];
 
 	if (buffer != nil) {
-		[self setFragmentBuffer:[buffer autorelease] offset:0 atIndex:index];
+		[self setFragmentBuffer:buffer offset:off atIndex:index];
 	}
 }
 
@@ -9078,10 +9204,11 @@ rw_blit_unknown(id self, SEL sel, ...)
  * the shader's binding is. */
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	id buffer = [[self device] newBufferWithBytes:bytes length:length options:0];
+	NSUInteger off = 0;
+	id buffer = [_commandBuffer rodinCopyTransientBytes:bytes length:length outOffset:&off];
 
 	if (buffer != nil) {
-		[self setBuffer:[buffer autorelease] offset:0 atIndex:index];
+		[self setBuffer:buffer offset:off atIndex:index];
 	}
 }
 

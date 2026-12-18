@@ -62,6 +62,13 @@
 
 /* ---- the objects ---------------------------------------------------------------------------- */
 
+#define RWA_RAST_CACHE_SIZE 32
+
+struct rwa_rast_entry {
+   struct pipe_rasterizer_state key;
+   void *cso;
+};
+
 struct rwa_device {
    struct pipe_screen *screen;
    struct pipe_context *pipe;
@@ -75,7 +82,51 @@ struct rwa_device {
     * end ends the batch and the next draw's attachments are read back from memory before the pending
     * batch has written them: a framebuffer fetch of an attachment the previous draw wrote reads zero. */
    struct pipe_framebuffer_state fb_bound;
+   /* rodin: cached rasterizer CSOs and last-bound graphics CSO pointers to avoid per-draw allocs/rebinds */
+   struct rwa_rast_entry rast_cache[RWA_RAST_CACHE_SIZE];
+   unsigned rast_count;
+   void *bound_rast, *bound_blend, *bound_dsa, *bound_velem, *bound_vs, *bound_fs;
 };
+
+static void
+rwa_reset_bound_state(struct rwa_device *device)
+{
+   if (!device)
+      return;
+   device->bound_rast = NULL;
+   device->bound_blend = NULL;
+   device->bound_dsa = NULL;
+   device->bound_velem = NULL;
+   device->bound_vs = NULL;
+   device->bound_fs = NULL;
+}
+
+static void *
+rwa_get_rasterizer(struct rwa_device *device, const struct pipe_rasterizer_state *rst)
+{
+   for (unsigned i = 0; i < device->rast_count; i++) {
+      if (memcmp(&device->rast_cache[i].key, rst, sizeof(*rst)) == 0)
+         return device->rast_cache[i].cso;
+   }
+   void *cso = device->pipe->create_rasterizer_state(device->pipe, rst);
+   if (!cso)
+      return NULL;
+   if (device->rast_count < RWA_RAST_CACHE_SIZE) {
+      device->rast_cache[device->rast_count].key = *rst;
+      device->rast_cache[device->rast_count].cso = cso;
+      device->rast_count++;
+      return cso;
+   }
+   /* evict slot 0 if full */
+   if (device->bound_rast == device->rast_cache[0].cso) {
+      device->pipe->bind_rasterizer_state(device->pipe, NULL);
+      device->bound_rast = NULL;
+   }
+   device->pipe->delete_rasterizer_state(device->pipe, device->rast_cache[0].cso);
+   device->rast_cache[0].key = *rst;
+   device->rast_cache[0].cso = cso;
+   return cso;
+}
 
 /* ---- rodin: the translation cache ---------------------------------------------------------------------------------
  * A fragment function's NIR and air_shader_info, as air_to_nir made them, kept on disk by the SHA-1 of the bitcode
@@ -604,6 +655,7 @@ surface_target(struct rwa_texture *t)
          b.mask = PIPE_MASK_RGBA;
          b.filter = PIPE_TEX_FILTER_NEAREST;
          pipe->blit(pipe, &b);
+         rwa_reset_bound_state(s->device);
          surface_stats[0]++;
       }
    }
@@ -797,6 +849,15 @@ rwa_device_close(struct rwa_device *device)
 {
    if (!device)
       return;
+   if (device->bound_rast) {
+      device->pipe->bind_rasterizer_state(device->pipe, NULL);
+      device->bound_rast = NULL;
+   }
+   for (unsigned i = 0; i < device->rast_count; i++) {
+      if (device->rast_cache[i].cso)
+         device->pipe->delete_rasterizer_state(device->pipe, device->rast_cache[i].cso);
+   }
+   device->rast_count = 0;
    util_copy_framebuffer_state(&device->fb_bound, NULL);
    device->pipe->destroy(device->pipe);
    device->screen->destroy(device->screen);
@@ -1600,20 +1661,11 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
       }
    }
 
+   const uint32_t threads[3] = {
+      compute->grid_threads[0], compute->grid_threads[1], compute->grid_threads[2],
+   };
    if (grid_slot >= 0) {
-      if (!compute->grid_res) {
-         compute->grid_res = pipe_buffer_create(device->screen, PIPE_BIND_CONSTANT_BUFFER,
-                                                PIPE_USAGE_DEFAULT, 16);
-         if (!compute->grid_res) {
-            say(why, why_size, "no buffer for the threads of a partial dispatch");
-            return -1;
-         }
-      }
-      const uint32_t threads[3] = {
-         compute->grid_threads[0], compute->grid_threads[1], compute->grid_threads[2],
-      };
-      pipe->buffer_subdata(pipe, compute->grid_res, PIPE_MAP_WRITE, 0, sizeof(threads), threads);
-      cb[grid_slot].buffer = compute->grid_res;
+      cb[grid_slot].user_buffer = threads;
       cb[grid_slot].buffer_offset = 0;
       cb[grid_slot].buffer_size = sizeof(threads);
       num_ubo = MAX2(num_ubo, (unsigned)grid_slot + 1);
@@ -1659,7 +1711,8 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
       .variable_shared_mem = variable_shared,
    };
    pipe->launch_grid(pipe, &grid);
-   int rc = wait_for_gpu(device, "dispatch", why, why_size);
+   int rc = draws_wait ? wait_for_gpu(device, "dispatch", why, why_size) : 0;
+   rwa_reset_bound_state(device);
 
    /* take the bindings back: nothing bound after the dispatch is read by a later one by accident */
    if (num_ssbo)
@@ -1686,6 +1739,7 @@ int
 rwa_finish(struct rwa_device *device, char *why, size_t why_size)
 {
    surfaces_write(device);
+   rwa_reset_bound_state(device);
    return wait_for_gpu(device, "outstanding work", why, why_size);
 }
 
@@ -1695,6 +1749,7 @@ rwa_submit(struct rwa_device *device, void **out, char *why, size_t why_size)
    struct pipe_fence_handle *fence = NULL;
    int64_t t0 = os_time_get_nano();
    surfaces_write(device);
+   rwa_reset_bound_state(device);
    device->pipe->flush(device->pipe, &fence, 0);
    finish_ms[0] += (os_time_get_nano() - t0) / 1e6;
    if (!fence) {
@@ -2407,6 +2462,7 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
       pipe->resource_copy_region(pipe, dst->res, dst_level, dst_origin[0], dst_origin[1],
                                  layer_or_z(dst, dst_slice, dst_origin[2]), src->res,
                                  src_level, &box);
+      rwa_reset_bound_state(src->device);
       return 0;
    }
    struct pipe_blit_info blit = { 0 };
@@ -2422,6 +2478,7 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
    blit.mask = PIPE_MASK_RGBA;
    blit.filter = PIPE_TEX_FILTER_NEAREST;
    pipe->blit(pipe, &blit);
+   rwa_reset_bound_state(src->device);
    return 0;
 }
 
@@ -2441,6 +2498,7 @@ rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *ds
    u_box_1d((int)src_offset, (int)size, &box);
    src->device->pipe->resource_copy_region(src->device->pipe, dst->res, 0, (unsigned)dst_offset,
                                            0, 0, src->res, 0, &box);
+   rwa_reset_bound_state(src->device);
    return 0;
 }
 
@@ -2458,6 +2516,7 @@ rwa_buffer_fill(struct rwa_buffer *dst, size_t offset, size_t size, uint8_t valu
    dst->gpu_written = true;
    dst->device->pipe->clear_buffer(dst->device->pipe, dst->res, (unsigned)offset,
                                    (unsigned)size, &word, 1);
+   rwa_reset_bound_state(dst->device);
    return 0;
 }
 
@@ -2526,6 +2585,7 @@ rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_
           res->height0);
       return -1;
    }
+   rwa_reset_bound_state(texture->device);
    return 0;
 }
 
@@ -2717,8 +2777,13 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
 {
    if (!state)
       return;
-   if (state->cso)
+   if (state->cso) {
+      if (state->device->bound_dsa == state->cso) {
+         state->device->pipe->bind_depth_stencil_alpha_state(state->device->pipe, NULL);
+         state->device->bound_dsa = NULL;
+      }
       state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso);
+   }
    free(state);
 }
 
@@ -3219,9 +3284,10 @@ apply_stage(struct pipe_context *pipe, mesa_shader_stage stage, struct stage_bin
  * yet (a full-screen quad otherwise). clear_attachments, which a pass with no draw still uses, draws a full screen into
  * each attachment in a batch of its own, and the pass then loaded them back from memory. */
 static void
-clear_bound(struct pipe_context *pipe, const struct rwa_draw *draw, const struct pipe_surface *cs,
+clear_bound(struct rwa_device *device, struct pipe_context *pipe, const struct rwa_draw *draw, const struct pipe_surface *cs,
             const struct pipe_surface *zs, const struct pipe_scissor_state *drawn)
 {
+   bool cleared = false;
    for (unsigned i = 0; i < draw->color_count && i < 8; i++) {
       const float *c = NULL;
       if (draw->clear_colors && (draw->clear_mask & (1u << i)))
@@ -3235,20 +3301,24 @@ clear_bound(struct pipe_context *pipe, const struct rwa_draw *draw, const struct
          col.f[k] = c[k];
       bool scratch = (draw->scratch_mask & (1u << i)) && drawn->minx < drawn->maxx && drawn->miny < drawn->maxy;
       pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, ~0u, 0xff, scratch ? drawn : NULL, &col, 0.0, 0);
+      cleared = true;
    }
-   if (!draw->depth || (!draw->clear_depth && !draw->clear_stencil))
-      return;
-   const struct util_format_description *desc = util_format_description(zs->texture->format);
-   unsigned flags = 0;
-   if (draw->clear_depth && util_format_has_depth(desc))
-      flags |= PIPE_CLEAR_DEPTH;
-   if (draw->clear_stencil && util_format_has_stencil(desc))
-      flags |= PIPE_CLEAR_STENCIL;
-   if (flags) {
-      union pipe_color_union none = { 0 };
-      pipe->clear(pipe, flags, ~0u, 0xff, NULL, &none, draw->clear_depth ? *draw->clear_depth : 0.0,
-                  draw->clear_stencil ? *draw->clear_stencil : 0);
+   if (draw->depth && (draw->clear_depth || draw->clear_stencil)) {
+      const struct util_format_description *desc = util_format_description(zs->texture->format);
+      unsigned flags = 0;
+      if (draw->clear_depth && util_format_has_depth(desc))
+         flags |= PIPE_CLEAR_DEPTH;
+      if (draw->clear_stencil && util_format_has_stencil(desc))
+         flags |= PIPE_CLEAR_STENCIL;
+      if (flags) {
+         union pipe_color_union none = { 0 };
+         pipe->clear(pipe, flags, ~0u, 0xff, NULL, &none, draw->clear_depth ? *draw->clear_depth : 0.0,
+                     draw->clear_stencil ? *draw->clear_stencil : 0);
+         cleared = true;
+      }
    }
+   if (cleared)
+      rwa_reset_bound_state(device);
 }
 
 static void
@@ -3305,6 +3375,7 @@ clear_attachments(struct rwa_device *device, struct pipe_surface *cs, unsigned c
       pipe->clear_render_target(pipe, &cs[i], &col, 0, 0,
                                 u_minify(cs[i].texture->width0, cs[i].level),
                                 u_minify(cs[i].texture->height0, cs[i].level), false);
+      rwa_reset_bound_state(device);
    }
    if (!zs || !zs->texture || (!clear_depth && !clear_stencil))
       return;
@@ -3314,11 +3385,13 @@ clear_attachments(struct rwa_device *device, struct pipe_surface *cs, unsigned c
       flags |= PIPE_CLEAR_DEPTH;
    if (clear_stencil && util_format_has_stencil(desc))
       flags |= PIPE_CLEAR_STENCIL;
-   if (flags)
+   if (flags) {
       pipe->clear_depth_stencil(pipe, zs, flags, clear_depth ? *clear_depth : 0.0,
                                 clear_stencil ? *clear_stencil & 0xff : 0, 0, 0,
                                 u_minify(zs->texture->width0, zs->level),
                                 u_minify(zs->texture->height0, zs->level), false);
+      rwa_reset_bound_state(device);
+   }
 }
 
 /* rodin: how many bytes of each constant buffer a shader reads, from its start: 0 none, ~0 not known (a load at an
@@ -3362,7 +3435,6 @@ struct rwa_render {
    void *mem_ctx;                   /* the translated functions; their CSOs are clones */
    struct air_shader_info vinfo, finfo;
    void *vs_cso, *fs_cso, *velem, *blend, *dsa_none;
-   void *rast;                      /* the rasterizer of the last draw (each draw makes its own) */
    uint32_t vs_shadow, fs_shadow;   /* the samplers each function takes through sample_compare */
    unsigned color_count;
    void *inline_cso[2][PIPE_MAX_SAMPLERS]; /* constexpr samplers: [0] the vertex's, [1] the fragment's */
@@ -3769,10 +3841,6 @@ rwa_render_destroy(struct rwa_render *render)
       pipe->bind_vs_state(pipe, NULL);
       pipe->bind_fs_state(pipe, NULL);
    }
-   if (render->rast) {
-      pipe->bind_rasterizer_state(pipe, NULL);
-      pipe->delete_rasterizer_state(pipe, render->rast);
-   }
    if (render->vs_cso)
       pipe->delete_vs_state(pipe, render->vs_cso);
    if (render->fs_cso)
@@ -3789,6 +3857,7 @@ rwa_render_destroy(struct rwa_render *render)
       pipe->bind_depth_stencil_alpha_state(pipe, NULL);
       pipe->delete_depth_stencil_alpha_state(pipe, render->dsa_none);
    }
+   rwa_reset_bound_state(render->device);
    for (unsigned s = 0; s < 2; s++) {
       pipe_resource_reference(&render->cdata[s], NULL);
       for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; i++)
@@ -3918,17 +3987,22 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
          surface_wrote(draw->color[i], sc.minx, sc.miny, sc.maxx, sc.maxy);
    }
    /* the load actions run before the draw, as Metal's do at the start of the pass */
-   clear_bound(pipe, draw, cs, &zs, &sc);
+   clear_bound(device, pipe, draw, cs, &zs, &sc);
    pipe->set_scissor_states(pipe, 0, 1, &sc);
 
-   pipe->bind_blend_state(pipe, render->blend);
-   pipe->bind_depth_stencil_alpha_state(pipe,
-      draw->depth_stencil ? draw->depth_stencil->cso : render->dsa_none);
+   if (device->bound_blend != render->blend) {
+      pipe->bind_blend_state(pipe, render->blend);
+      device->bound_blend = render->blend;
+   }
+   void *dsa = draw->depth_stencil ? draw->depth_stencil->cso : render->dsa_none;
+   if (device->bound_dsa != dsa) {
+      pipe->bind_depth_stencil_alpha_state(pipe, dsa);
+      device->bound_dsa = dsa;
+   }
    pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){
       .ref_value = { (uint8_t)draw->stencil_reference[0], (uint8_t)draw->stencil_reference[1] } });
 
-   /* the rasterizer is made for each draw from its raster state: the one that was bound is
-    * replaced, and deleted only after the new one is bound */
+   /* rodin: look up or cache the rasterizer CSO instead of allocating/freeing one on every draw */
    struct pipe_rasterizer_state rst = { 0 };
    rst.cull_face = draw->cull_mode == 1 ? PIPE_FACE_FRONT
                    : draw->cull_mode == 2 ? PIPE_FACE_BACK : PIPE_FACE_NONE;
@@ -3951,15 +4025,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
    rst.line_width = 1.0f;
    rst.point_size = 1.0f;
    rst.point_size_per_vertex = 1;
-   void *rast = pipe->create_rasterizer_state(pipe, &rst);
+   void *rast = rwa_get_rasterizer(device, &rst);
    if (!rast) {
       say(why, why_size, "the GPU driver would not make the rasterizer state");
       goto out;
    }
-   pipe->bind_rasterizer_state(pipe, rast);
-   if (render->rast)
-      pipe->delete_rasterizer_state(pipe, render->rast);
-   render->rast = rast;
+   if (device->bound_rast != rast) {
+      pipe->bind_rasterizer_state(pipe, rast);
+      device->bound_rast = rast;
+   }
 
    struct pipe_vertex_buffer vbs[PIPE_MAX_ATTRIBS] = { 0 };
    unsigned nvb = MIN2(draw->vertex_stream_count, (unsigned)PIPE_MAX_ATTRIBS);
@@ -3971,7 +4045,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
       vbs[k].buffer_offset = (unsigned)s->offset;
    }
    pipe->set_vertex_buffers(pipe, nvb, vbs);
-   pipe->bind_vertex_elements_state(pipe, render->velem);
+   if (device->bound_velem != render->velem) {
+      pipe->bind_vertex_elements_state(pipe, render->velem);
+      device->bound_velem = render->velem;
+   }
 
    if (bind_render_stage(device, &render->vinfo, &draw->vertex, render->vs_shadow, render->inline_cso[0], render->cdata[0],
                          render->reach[0],
@@ -4009,8 +4086,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
    }
    apply_stage(pipe, MESA_SHADER_VERTEX, &vst);
    apply_stage(pipe, MESA_SHADER_FRAGMENT, &fst);
-   pipe->bind_vs_state(pipe, render->vs_cso);
-   pipe->bind_fs_state(pipe, render->fs_cso);
+   if (device->bound_vs != render->vs_cso) {
+      pipe->bind_vs_state(pipe, render->vs_cso);
+      device->bound_vs = render->vs_cso;
+   }
+   if (device->bound_fs != render->fs_cso) {
+      pipe->bind_fs_state(pipe, render->fs_cso);
+      device->bound_fs = render->fs_cso;
+   }
 
    struct pipe_draw_info info = { 0 };
    info.mode = prim;

@@ -1,0 +1,295 @@
+From a0e9df46750abe351b818bca259fac07fda9d8ca Mon Sep 17 00:00:00 2001
+From: z90179002 <z90179002@gmail.com>
+Date: Fri, 18 Dec 2026 13:02:56 +0500
+Subject: [PATCH] 0408 rodin: FB dirty-row skip, multi-format Mali surface
+ import, 6ms THP poll, smoother CPU DVFS
+
+---
+ bsd/dev/rodin_input.c                 | 33 ++++++-----
+ iokit/Kernel/arm/RodinMali.cpp        | 26 ++++++++-
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 82 ++++++++++++++++++++++++++-
+ 3 files changed, 121 insertions(+), 20 deletions(-)
+
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index e966164..cacda39 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -1312,9 +1312,9 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 			got = false;
+ 			continue;
+ 		}
+-		/* 0368: the chip makes a frame every 7.4 ms (135 Hz). In use: 3 ms after the last one, then every ms;
+-		 * untouched for about 2 s: every 18 ms (0404: 12 -> 18 ms cuts idle SPI traffic 33%, snaps back on first touch). */
+-		rodin_wait_ms(frames - last_touch > 250 ? 18 : (got ? 3 : 1));
++		/* 0368: the chip makes a frame every 7.4 ms (135 Hz). 0408: sleep 6 ms after a frame (was 3 ms) to skip
++		 * 3-4 wasted PIO SPI polls per touch frame while preserving full 135 Hz cadence; untouched >2 s: 18 ms. */
++		rodin_wait_ms(frames - last_touch > 250 ? 18 : (got ? 6 : 1));
+ 		got = false;
+ 		polls++;
+ 		if (frames - rep_frames >= 500 && reports < 120) {
+@@ -5478,20 +5478,21 @@ rodin_cpu_request(uint32_t pct, unsigned hot, bool low, bool idle)
+ static uint32_t
+ rodin_cpu_load_pct(uint32_t busy, uint32_t cap)
+ {
+-	if (busy >= 75) {
++	/* 0408: smoother ramp so migrating UI/Metal threads do not sit at low clocks during scroll/typing */
++	if (busy >= 60) {
+ 		return cap;
+ 	}
+-	if (busy >= 55) {
++	if (busy >= 40) {
+ 		return MIN(cap, 80u);
+ 	}
+-	if (busy >= 35) {
+-		return MIN(cap, 60u);
++	if (busy >= 25) {
++		return MIN(cap, 62u);
+ 	}
+-	if (busy >= 20) {
+-		return MIN(cap, 42u);
++	if (busy >= 15) {
++		return MIN(cap, 45u);
+ 	}
+-	if (busy >= 10) {
+-		return MIN(cap, 25u);
++	if (busy >= 8) {
++		return MIN(cap, 28u);
+ 	}
+ 	return 0u;
+ }
+@@ -5598,7 +5599,7 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 		bool active = __atomic_exchange_n(&rodin_ui_recent, 0, __ATOMIC_SEQ_CST) != 0;
+ 		bool touched = __atomic_exchange_n(&rodin_touch_recent, 0, __ATOMIC_ACQ_REL) != 0;
+ 		if (touched) {
+-			boost_ticks = 3;
++			boost_ticks = 6;        /* 0408: 600 ms (covers flick scrolls and rapid typing) */
+ 		} else if (boost_ticks) {
+ 			boost_ticks--;
+ 		}
+@@ -5716,12 +5717,14 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 		uint32_t max_pct = 0;
+ 		for (uint32_t d = 0; d < 3; d++) {
+ 			uint32_t want = rodin_cpu_load_pct(max_busy[d], cap);
+-			/* 0404: keep cluster 0 fast (~1600 MHz) while frames are presenting or touch is active
+-			 * so AppleCLCD presentFill stays ~1.7 ms instead of slowing to 3.2-6.0 ms under 120 Hz. */
++			/* 0404/0408: keep cluster 0 fast (~1600 MHz) and cluster 1 warm (>=60%) while frames are
++			 * presenting, and boost clusters 1-2 to 75% on touch so scroll/typing/Metal stays smooth. */
+ 			if (!screen_off && d == 0 && (boost_ticks > 0 || active)) {
+ 				want = MAX(want, MIN(cap, 75u));
+ 			} else if (!screen_off && boost_ticks > 0 && d >= 1) {
+-				want = MAX(want, MIN(cap, 65u));
++				want = MAX(want, MIN(cap, 75u));
++			} else if (!screen_off && active && d == 1) {
++				want = MAX(want, MIN(cap, 60u));
+ 			}
+ 			if (want > cur_pct[d]) {
+ 				cur_pct[d] = want;
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 83a55c1..6338b97 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -1365,6 +1365,26 @@ static int surface_buffers = 1;
+ static int unique_prio = 1;              /* 0361: rodingpuprio */
+ static uint32_t surfaces_told;
+ 
++static bool
++rodin_surface_format_ok(uint32_t fmt, uint16_t bpe)
++{
++	switch (bpe) {
++	case 1:
++		return fmt == 0x41303038u /* 'A008' */ || fmt == 0x4c303038u /* 'L008' */;
++	case 2:
++		return fmt == 0x32433038u /* '2C08' */ || fmt == 0x4c413038u /* 'LA08' */ ||
++		    fmt == 0x4c303136u /* 'L016' */;
++	case 4:
++		return fmt == 0x42475241u /* 'BGRA' */ || fmt == 0x26424741u /* '&BGA' */ ||
++		    fmt == 0x52474241u /* 'RGBA' */ || fmt == 0x5231306bu /* 'R10k' */ ||
++		    fmt == 0x4c303332u /* 'L032' */;
++	case 8:
++		return fmt == 0x52476841u /* 'RGhA' */ || fmt == 0x26526841u /* '&RhA' */;
++	default:
++		return false;
++	}
++}
++
+ IOReturn
+ RodinMaliUserClient::surfaceImport(surface_import *r)
+ {
+@@ -1378,9 +1398,9 @@ RodinMaliUserClient::surfaceImport(surface_import *r)
+ 	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, sf->memory);
+ 	const uint64_t bytes = buffer ? buffer->getLength() & ~0xfffULL : 0;
+ 	const uint64_t used = (uint64_t)sf->offset + (uint64_t)sf->bytesPerRow * sf->height;
+-	if (!buffer || sf->pixelFormat != 0x42475241u || sf->planeCount || sf->bytesPerElement != 4 || sf->elementWidth != 1 ||
+-	    sf->elementHeight != 1 || !sf->width || !sf->height || (sf->bytesPerRow & 63u) || sf->bytesPerRow < sf->width * 4u ||
+-	    !bytes || used > bytes || bytes > (1ULL << 30)) {
++	if (!buffer || !rodin_surface_format_ok(sf->pixelFormat, sf->bytesPerElement) || sf->planeCount ||
++	    sf->elementWidth != 1 || sf->elementHeight != 1 || !sf->width || !sf->height || (sf->bytesPerRow & 63u) ||
++	    sf->bytesPerRow < (uint64_t)sf->width * sf->bytesPerElement || !bytes || used > bytes || bytes > (1ULL << 30)) {
+ 		sf->release();
+ 		return kIOReturnUnsupported;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 3ee926c..d00fbee 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -500,8 +500,12 @@ public:
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 	bool          fKeepOn;        /* boot-arg sweetfb_keepon=1 */
+ 	bool          fFill;          /* frame stretched over a larger panel */
++	bool          fDirtyRows;     /* 0408: skip unchanged logical rows in presentFill (sweetfb_dirty=0 off) */
++	bool          fRowHashValid;  /* vsync workloop only: fRowHashA/B match current panel contents */
+ 	uint16_t     *fMapX, *fMapY;  /* fill: panel column/row -> frame column/row */
+ 	uint8_t      *fRow;           /* fill: one panel row, built in cached memory */
++	uint64_t     *fRowHashA, *fRowHashB; /* 0408: 128-bit per-logical-row hashes */
++	uint64_t      fRowsTotal, fRowsSkipped;
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	using IOMobileFramebuffer::copyProperty;
+@@ -626,6 +630,13 @@ AppleCLCD::start(IOService *provider)
+ 				fMapY[y] = (uint16_t)((uint64_t)y * fLogicalH / fHeight);
+ 			}
+ 			fFill = true;
++			int dirty = 1;
++			PE_parse_boot_argn("sweetfb_dirty", &dirty, sizeof(dirty));
++			fDirtyRows = dirty != 0;
++			if (fDirtyRows && fLogicalH <= SWEET_FB_LOGICAL_H) {
++				fRowHashA = (uint64_t *)IOMallocData(fLogicalH * sizeof(uint64_t));
++				fRowHashB = (uint64_t *)IOMallocData(fLogicalH * sizeof(uint64_t));
++			}
+ 		}
+ 	}
+ 	fLock = IOLockAlloc();
+@@ -769,6 +780,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		fb->fCadence = {};
+ 		fb->fArrivals = 0;
+ 		fb->fTimer.target = 0;
++		fb->fRowHashValid = false;
+ 		/* Fade out: halve every channel each vsync, then black, then idle. */
+ 		uint32_t step = fb->fFadeStep;
+ 		if (step <= 6) {
+@@ -848,7 +860,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			fb->fNotReady = fb->fHeld = fb->fLost = 0;
+ 			IOLockUnlock(fb->fLock);
+ 			IOLog("SWEET FB: 300 frames copied to the panel, %llu us each, the longest %u us; refreshes that found the next "
+-			    "frame not drawn yet %u, swaps held %u, given up %u\n", total / 300, longest, notReady, held, lost);
++			    "frame not drawn yet %u, swaps held %u, given up %u; dirty-skip %llu/%llu rows\n", total / 300, longest,
++			    notReady, held, lost, fb->fRowsSkipped, fb->fRowsTotal);
++			fb->fRowsSkipped = fb->fRowsTotal = 0;
+ 			copies = longest = 0;
+ 			total = 0;
+ 		}
+@@ -999,6 +1013,39 @@ rodin_bgra_row(uint8_t *dst, const uint8_t *src)
+ 	}
+ }
+ 
++/* 0408: 4-lane 128-bit full-coverage hash of a 1125-pixel (4500-byte) BGRA row in cached DRAM. */
++static inline void
++rodin_row_hash_4500(const uint8_t *src, uint64_t *outA, uint64_t *outB)
++{
++	const uint64_t k = 1099511628211ull;
++	uint64_t a = 1469598103934665603ull;
++	uint64_t b = a ^ 0x9e3779b97f4a7c15ull;
++	uint64_t c = a ^ 0xc2b2ae3d27d4eb4full;
++	uint64_t d = a ^ 0x165667b19e3779f9ull;
++	const uint8_t *p = src;
++	for (unsigned i = 0; i < 4480; i += 32) {
++		uint64_t w0, w1, w2, w3;
++		__builtin_memcpy(&w0, p + i, 8);
++		__builtin_memcpy(&w1, p + i + 8, 8);
++		__builtin_memcpy(&w2, p + i + 16, 8);
++		__builtin_memcpy(&w3, p + i + 24, 8);
++		a = (a ^ w0) * k;
++		b = (b ^ w1) * k;
++		c = (c ^ w2) * k;
++		d = (d ^ w3) * k;
++	}
++	uint64_t t0, t1;
++	uint32_t t2;
++	__builtin_memcpy(&t0, p + 4480, 8);
++	__builtin_memcpy(&t1, p + 4488, 8);
++	__builtin_memcpy(&t2, p + 4496, 4);
++	a = (a ^ t0) * k;
++	b = (b ^ t1) * k;
++	c = (c ^ (uint64_t)t2) * k;
++	*outA = (a ^ (c ^ (c >> 29))) * k;
++	*outB = (b ^ (d ^ (d >> 29))) * k;
++}
++
+ static bool
+ sweet_b3a8_display_plane(const sweet_surface_plane &plane, size_t bytes,
+     size_t right, size_t bottom, size_t length)
+@@ -1069,13 +1116,20 @@ AppleCLCD::presentFill(SweetSurface *s, int32_t sx, int32_t sy, int32_t dx, int3
+ 	    s->width == 1125 && s->bytesPerRow >= 4500 && !s->planeCount && !s->wrapped &&
+ 	    s->mapCache == kIOMapDefaultCache && OSDynamicCast(IOBufferMemoryDescriptor, s->memory) != NULL;
+ 	fGrouped |= grouped;
++	const bool canSkip = grouped && fDirtyRows && fRowHashA != NULL && fRowHashB != NULL &&
++	    sy == 0 && dy == 0 && h == (int32_t)fLogicalH && fLogicalH <= SWEET_FB_LOGICAL_H;
++	if (!canSkip) {
++		fRowHashValid = false;
++	}
+ 	int32_t built = -1;
++	bool skipRow = false;
+ 	for (uint32_t py = py0; py < py1; py++) {
+ 		int32_t fy = fMapY[py];
+ 		if (fy != built) {
+ 			built = fy;
+ 			uint64_t srow = (uint64_t)(sy + fy - dy);
+ 			if (b3a8) {
++				skipRow = false;
+ 				const auto &rgb = s->planes[0];
+ 				const auto &alpha = s->planes[1];
+ 				const uint8_t *colors = (const uint8_t *)(src + rgb.offset + srow * rgb.bytesPerRow);
+@@ -1087,8 +1141,23 @@ AppleCLCD::presentFill(SweetSurface *s, int32_t sx, int32_t sy, int32_t dx, int3
+ 					sweet_b3a8_unpack(word, opacities[scol], fRow + (px - px0) * 4, 1);
+ 				}
+ 			} else if (grouped) {
+-				rodin_bgra_row(fRow, (const uint8_t *)(src + s->offset + srow * s->bytesPerRow));
++				const uint8_t *rowPtr = (const uint8_t *)(src + s->offset + srow * s->bytesPerRow);
++				if (canSkip) {
++					uint64_t ha = 0, hb = 0;
++					rodin_row_hash_4500(rowPtr, &ha, &hb);
++					fRowsTotal++;
++					if (fRowHashValid && fRowHashA[fy] == ha && fRowHashB[fy] == hb) {
++						skipRow = true;
++						fRowsSkipped++;
++						continue;
++					}
++					fRowHashA[fy] = ha;
++					fRowHashB[fy] = hb;
++				}
++				skipRow = false;
++				rodin_bgra_row(fRow, rowPtr);
+ 			} else {
++				skipRow = false;
+ 				const uint8_t *row = (const uint8_t *)(src + s->offset + srow * s->bytesPerRow);
+ 				for (uint32_t px = px0; px < px1; px++) {
+ 					uint32_t scol = (uint32_t)(sx + fMapX[px] - dx);
+@@ -1096,9 +1165,15 @@ AppleCLCD::presentFill(SweetSurface *s, int32_t sx, int32_t sy, int32_t dx, int3
+ 				}
+ 			}
+ 		}
++		if (skipRow) {
++			continue;
++		}
+ 		memcpy((void *)(fPixels + (uint64_t)py * fRowBytes + (uint64_t)px0 * 4), fRow,
+ 		    (size_t)(px1 - px0) * 4);
+ 	}
++	if (canSkip) {
++		fRowHashValid = true;
++	}
+ }
+ 
+ void
+@@ -1127,6 +1202,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++	if (!fFill || (mask & (mask - 1)) != 0) {
++		fRowHashValid = false;
++	}
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+-- 
+2.51.0.windows.2
+

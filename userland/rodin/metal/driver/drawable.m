@@ -664,11 +664,15 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 		surface.pixelFormat = fourcc;
 	} else if (surface.pixelFormat == '&w3r' && fourcc == 'w30r') {
 		surface.pixelFormat = fourcc;
+	} else if (surface.pixelFormat == 'LA08' && fourcc == '2C08') {
+		surface.pixelFormat = fourcc;
+	} else if (surface.pixelFormat == 'L008' && fourcc == 'A008') {
+		surface.pixelFormat = fourcc;
 	}
 	if (fourcc == 0) {
 		/* an integer view: the surface's own format only has to have pixels of the same size */
 		static const struct { uint32_t fourcc; unsigned bytes; } sizes[] = {
-			{ 'A008', 1 }, { 'L008', 1 }, { '2C08', 2 }, { 'L016', 2 }, { 'BGRA', 4 }, { '&BGA', 4 },
+			{ 'A008', 1 }, { 'L008', 1 }, { '2C08', 2 }, { 'LA08', 2 }, { 'L016', 2 }, { 'BGRA', 4 }, { '&BGA', 4 },
 			{ 'RGBA', 4 }, { 'R10k', 4 }, { 'l10r', 4 }, { 'w30r', 4 }, { '&w3r', 4 }, { 'b3a8', 4 },
 			{ 'w40a', 4 }, { 'L032', 4 }, { 'RGhA', 8 }, { '&RhA', 8 },
 		};

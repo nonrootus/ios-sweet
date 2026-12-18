@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0408-rodin-opt-fb-dirty-mali-surf-touch-dvfs.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0407-rodin-apps-rpath-keychain-fsapfs-fbalign.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0406-rodin-disarm-pmic-selfwdt.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0405-rodin-charger-ichg-and-selfwdt-probe.patch"
@@ -619,3 +620,8 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN HFSAPFS: HFS vnop_ioctl wrapped' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN FSAPFS: %s exec' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: DisplayPipe alignment dictionaries published' > /dev/null
+# 0408 adds presentFill dirty-row skipping, multi-format Mali surfaceImport, 6 ms THP poll, and smoother CPU DVFS.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0408-rodin-opt-fb-dirty-mali-surf-touch-dvfs.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0408-rodin-opt-fb-dirty-mali-surf-touch-dvfs.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'sweetfb_dirty' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'dirty-skip %llu/%llu rows' > /dev/null

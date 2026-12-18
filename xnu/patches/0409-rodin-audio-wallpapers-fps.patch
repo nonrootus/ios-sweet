@@ -1,0 +1,1321 @@
+From 998a12a6c46965ded741d89934035205ef960d3e Mon Sep 17 00:00:00 2001
+From: z90179002 <z90179002@gmail.com>
+Date: Fri, 18 Dec 2026 21:15:42 +0500
+Subject: [PATCH] 0409 rodin: MT6899 audio driver + HAL auto-install, Nagram
+ Surface fix, wallpaper memfloor, FPS tuning
+
+---
+ bsd/conf/files                    |    1 +
+ bsd/dev/rodin_audio.c             | 1020 +++++++++++++++++++++++++++++
+ bsd/dev/rodin_input.c             |   26 +
+ bsd/dev/sweet_ufs.c               |    2 +-
+ bsd/kern/bsd_init.c               |    4 +
+ bsd/kern/kern_exec.c              |    5 +-
+ bsd/netinet/tcp_log.c             |    6 +-
+ iokit/Kernel/arm/RodinMali.cpp    |    2 +-
+ iokit/Kernel/arm/SweetSurface.cpp |   60 +-
+ osfmk/kern/task.c                 |   19 +-
+ 10 files changed, 1126 insertions(+), 19 deletions(-)
+ create mode 100644 bsd/dev/rodin_audio.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 5409877..c8d4755 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/rodin_input.c			standard
++bsd/dev/rodin_audio.c			standard
+ # 0384: rodin Wi-Fi station and the Nord 2 iOS Wi-Fi layer (ios-denniz, APSL-2.0)
+ bsd/dev/wifi_capability.c		standard
+ bsd/dev/wifi_ios_age.c		standard
+diff --git a/bsd/dev/rodin_audio.c b/bsd/dev/rodin_audio.c
+new file mode 100644
+index 0000000..5cfac29
+--- /dev/null
++++ b/bsd/dev/rodin_audio.c
+@@ -0,0 +1,1020 @@
++/*
++ * MT6899 (rodin / Poco X7 Pro) stereo speaker audio driver + /dev/hakios-audio
++ * + pre-launchd HakiosAudio.driver installer for iOS 16.7 (D22).
++ *
++ * Hardware path (verified against live rodin Android traces):
++ *   TOPCKGEN (0x10000000), APMIXEDSYS APLL2 196.608 MHz (0x1000c000),
++ *   IFRBUS_AO (0x1002c000), PERICFG_AO (0x11036000), SPM (0x1c001000),
++ *   MT6899 AFE (0x11050000) DL_24CH -> CONN108/109 -> ETDM_OUT0 (I2S0 48 kHz 32b stereo)
++ *   fed from 16 KiB AFE SRAM ring (0x11060000..0x11063FFF),
++ *   SmartPA pair on I2C6 (0x11e00000, IMP_IIC_WRAP_W 0x11e01000 bit 0) at 0x34 (top) & 0x35 (bottom).
++ *   Runtime chip probe supports both FourSemi FS19XX (populated on rodin) and Awinic AW88261.
++ */
++#include <arm64/sweet_early.h>
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <miscfs/devfs/devfs.h>
++#include <pexpert/pexpert.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/ioccom.h>
++#include <sys/namei.h>
++#include <sys/param.h>
++#include <sys/proc.h>
++#include <sys/sysctl.h>
++#include <sys/systm.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <sys/vnode_if.h>
++#include <sys/vnode_internal.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void rodin_gpio_pin_mode(unsigned pin, unsigned mode);
++extern void rodin_gpio_pin_out(unsigned pin, bool high);
++extern uint64_t rodin_audio_smc(uint64_t op);
++extern int sweet_kernel_rename(const char *from, const char *to);
++
++void rodin_audio_init(void);
++
++/* Shared ioctl ABI with userland HakiosAudio.driver */
++struct hakios_audio_volume {
++	uint32_t below;         /* eighths of a dB below max */
++	uint32_t muted;
++};
++#define HAKIOS_AUDIO_SET_VOLUME _IOW('r', 1, struct hakios_audio_volume)
++
++/* Physical bases (MT6899 / rodin) */
++#define TOPCK_PA                0x10000000u
++#define APMIXED_PA              0x1000c000u
++#define IFRBUS_PA               0x1002c000u
++#define PERAO_PA                0x11036000u
++#define SPM_PA                  0x1c001000u
++#define AFE_PA                  0x11050000u
++#define AFE_SIZE                0x0000a000u
++#define AFE_SRAM_PA             0x11060000u
++#define AFE_SRAM_SIZE           0x00004000u     /* 16 KiB = 2048 S32LE stereo frames (42.67 ms) */
++#define I2C6_PA                 0x11e00000u
++#define IMPW_PA                 0x11e01000u
++
++/* MTK_SIP_AUDIO_CONTROL (0xC2000517) operations */
++#define MTK_AUDIO_SMC_SRAM_REQ  3u
++#define MTK_AUDIO_SMC_SIDEBAND  7u
++
++/* MT6899 I2C v2 registers (matching rodin_input.c) */
++#define I2C_DATA_PORT           0x00u
++#define I2C_SLAVE_ADDR1         0x94u
++#define I2C_INTR_MASK           0x08u
++#define I2C_INTR_STAT           0x0cu
++#define I2C_CONTROL             0x10u
++#define I2C_TRANSFER_LEN        0x14u
++#define I2C_TRANSAC_LEN         0x18u
++#define I2C_START               0x24u
++#define I2C_FIFO_ADDR_CLR       0x38u
++#define I2C_TRANSFER_LEN_AUX    0x6cu
++#define I2C_CTL_RS              (1u << 1)
++#define I2C_CTL_DMA_EN          (1u << 2)
++#define I2C_CTL_CLK_EXT_EN      (1u << 3)
++#define I2C_CTL_DIR_CHANGE      (1u << 4)
++#define I2C_CTL_DMAACK_EN       (1u << 8)
++#define I2C_CTL_ASYNC           (1u << 9)
++#define I2C_ST_COMP             (1u << 0)
++#define I2C_ST_ACKERR           (1u << 1)
++#define I2C_ST_HS_NACKERR       (1u << 2)
++#define I2C_ST_ARB_LOST         (1u << 3)
++#define I2C_ST_RS_TRANSFER      (1u << 4)
++#define I2C_ST_CONFERR          (1u << 6)
++#define I2C_START_TRANSAC       (1u << 0)
++#define I2C_START_RS_MUL_TRIG   (1u << 15)
++
++/* Ring buffer: 32768 stereo S16LE frames (~682 ms at 48 kHz) */
++#define AUDIO_RING_FRAMES       32768u
++#define AUDIO_RING_MASK         (AUDIO_RING_FRAMES - 1u)
++#define SRAM_FRAMES             (AFE_SRAM_SIZE / 8u)    /* 2048 stereo S32LE frames */
++#define SRAM_MASK               (SRAM_FRAMES - 1u)
++#define SILENCE_THRESH          4
++#define IDLE_STOP_MS            1500u
++#define FADE_FRAMES             480u                    /* 10 ms at 48 kHz */
++
++enum rodin_pa_kind {
++	PA_NONE = 0,
++	PA_FS19XX = 1,
++	PA_AW88261 = 2,
++};
++
++static LCK_GRP_DECLARE(rodin_audio_grp, "rodin_audio");
++static LCK_MTX_DECLARE(rodin_audio_mtx, &rodin_audio_grp);
++static int rodin_audio_chan;
++
++static int16_t audio_ring[AUDIO_RING_FRAMES * 2];
++static uint32_t ring_rd, ring_wr;
++static uint32_t vol_below;              /* eighths of a dB */
++static bool vol_muted;
++static uint64_t total_written, total_dropped, total_played;
++static uint32_t last_peak;
++static uint64_t last_sound_ns;
++static bool hw_ready;
++static bool hw_running;
++static enum rodin_pa_kind pa_kind;
++static uint8_t pa_addrs[2];
++static unsigned pa_count;
++
++static vm_offset_t mm_topck, mm_apmixed, mm_ifrbus, mm_perao, mm_spm;
++static vm_offset_t mm_afe, mm_sram, mm_i2c6, mm_impw;
++
++static inline uint32_t
++aud_rd32(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++aud_wr32(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static inline uint16_t
++aud_rd16(vm_offset_t base, uint32_t off)
++{
++	uint16_t v = *(volatile uint16_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++aud_wr16(vm_offset_t base, uint32_t off, uint16_t v)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint16_t *)(base + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static void
++aud_sleep_ms(uint32_t ms)
++{
++	uint64_t deadline = 0;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline((event_t)&rodin_audio_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint64_t
++aud_now_ns(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns;
++}
++
++/* ---- Pre-launchd HakiosAudio.driver installer ---- */
++
++#define PLUGIN_MAX_BYTES        (256u * 1024u)
++
++static int
++aud_mkdir_p(const char *path, vfs_context_t ctx)
++{
++	struct nameidata nd;
++	struct vnode_attr va;
++	int e;
++
++	NDINIT(&nd, CREATE, OP_MKDIR, WANTPARENT | NOFOLLOW, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
++	nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
++	e = namei(&nd);
++	if (e != 0) {
++		return e;
++	}
++	if (nd.ni_vp != NULLVP) {
++		e = 0;          /* already exists */
++	} else {
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_type, VDIR);
++		VATTR_SET(&va, va_mode, 0755);
++		VATTR_SET(&va, va_uid, 0);
++		VATTR_SET(&va, va_gid, 0);
++		e = VNOP_MKDIR(nd.ni_dvp, &nd.ni_vp, &nd.ni_cnd, &va, ctx);
++		if (e == 0 && nd.ni_vp != NULLVP) {
++			(void)VNOP_FSYNC(nd.ni_vp, MNT_WAIT, ctx);
++		}
++		if (e == 0 && nd.ni_dvp != NULLVP) {
++			(void)VNOP_FSYNC(nd.ni_dvp, MNT_WAIT, ctx);
++		}
++	}
++	nameidone(&nd);
++	if (nd.ni_vp != NULLVP) {
++		vnode_put(nd.ni_vp);
++	}
++	if (nd.ni_dvp != NULLVP) {
++		vnode_put(nd.ni_dvp);
++	}
++	return e;
++}
++
++static int
++aud_read_whole(const char *path, uint8_t **out_buf, uint32_t *out_len, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	int e = vnode_lookup(path, 0, &vp, ctx);
++	if (e != 0) {
++		return e;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	e = vnode_getattr(vp, &va, ctx);
++	if (e != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size) ||
++	    vnode_vtype(vp) != VREG || va.va_data_size == 0 || va.va_data_size > PLUGIN_MAX_BYTES) {
++		vnode_put(vp);
++		return e != 0 ? e : EINVAL;
++	}
++	uint32_t len = (uint32_t)va.va_data_size;
++	uint8_t *buf = kalloc_data(len, Z_WAITOK);
++	if (buf == NULL) {
++		vnode_put(vp);
++		return ENOMEM;
++	}
++	int resid = (int)len;
++	e = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)len, 0, UIO_SYSSPACE, 0,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	vnode_put(vp);
++	if (e != 0 || resid != 0) {
++		kfree_data(buf, len);
++		return e != 0 ? e : EIO;
++	}
++	*out_buf = buf;
++	*out_len = len;
++	return 0;
++}
++
++static int
++aud_sync_file(const char *src_path, const char *dst_path, mode_t mode, vfs_context_t ctx)
++{
++	uint8_t *src = NULL, *cur = NULL;
++	uint32_t src_len = 0, cur_len = 0;
++	int e = aud_read_whole(src_path, &src, &src_len, ctx);
++	if (e != 0) {
++		return e;
++	}
++	if (aud_read_whole(dst_path, &cur, &cur_len, ctx) == 0) {
++		bool same = (cur_len == src_len && memcmp(cur, src, src_len) == 0);
++		kfree_data(cur, cur_len);
++		if (same) {
++			kfree_data(src, src_len);
++			return 0;
++		}
++	}
++	vnode_t vp = NULLVP;
++	int flags = FREAD | FWRITE | O_CREAT | O_TRUNC | O_NOFOLLOW_ANY;
++	e = vnode_open(dst_path, flags, (int)mode, 0, &vp, ctx);
++	if (e == 0) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_uid, 0);
++		VATTR_SET(&va, va_gid, 0);
++		VATTR_SET(&va, va_mode, mode);
++		(void)vnode_setattr(vp, &va, ctx);
++		int resid = (int)src_len;
++		e = vn_rdwr(UIO_WRITE, vp, (caddr_t)src, (int)src_len, 0, UIO_SYSSPACE,
++		    IO_SYNC | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (e == 0 && resid != 0) {
++			e = EIO;
++		}
++		if (e == 0) {
++			(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
++		}
++		int ce = vnode_close(vp, flags, ctx);
++		if (e == 0) {
++			e = ce;
++		}
++	}
++	kfree_data(src, src_len);
++	return e;
++}
++
++static void
++rodin_audio_install_plugin(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++
++	/* Ensure VirtualAudio.plugin is active if it was ever moved aside */
++	if (vnode_lookup("/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin", 0, &vp, ctx) == 0) {
++		vnode_put(vp);
++	} else {
++		int rc = sweet_kernel_rename("/Library/Audio/Plug-Ins/HAL.disabled/VirtualAudio.plugin",
++		    "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin");
++		if (rc == 0) {
++			printf("RODIN AUDIO: restored VirtualAudio.plugin from HAL.disabled\n");
++		}
++	}
++
++	int e = aud_mkdir_p("/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver", ctx);
++	if (e != 0) {
++		printf("RODIN AUDIO: mkdir HakiosAudio.driver failed rc=%d\n", e);
++		return;
++	}
++	int e1 = aud_sync_file("/sweet/lib/HakiosAudio.driver/Info.plist",
++	    "/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver/Info.plist", 0644, ctx);
++	int e2 = aud_sync_file("/sweet/lib/HakiosAudio.driver/HakiosAudio",
++	    "/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver/HakiosAudio", 0755, ctx);
++	printf("RODIN AUDIO: HakiosAudio.driver sync plist=%d bin=%d\n", e1, e2);
++}
++
++/* ---- I2C6 (16-bit big-endian SmartPA bus) ---- */
++
++static void
++i2c6_clk_enable(void)
++{
++	aud_wr32(mm_perao, 0x030u, 0x02u);      /* peraop_dma_b */
++	aud_wr32(mm_topck, 0x0c8u, 0x80u);      /* i2c_sel ungate */
++	aud_wr32(mm_impw, 0x0e04u, 0x01u);      /* impw_i2c6 ungate */
++}
++
++static void
++i2c6_init(void)
++{
++	static const struct { uint16_t reg, val; } seq[] = {
++		{ 0x24, 0 }, { 0x0c, 0 }, { 0x50, 0x21 }, { 0x50, 0 },
++		{ 0x34, 3 }, { 0x30, 0 }, { 0x2c, 0 }, { 0x28, 0xd001 },
++		{ 0x48, 0x202 }, { 0x90, 0 }, { 0x3c, 0 }, { 0x20, 0x23f },
++		{ 0x30, 0 }, { 0x2c, 0x166 }, { 0x10, 0x2c }, { 0x1c, 2 },
++	};
++	i2c6_clk_enable();
++	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
++		aud_wr16(mm_i2c6, seq[i].reg, seq[i].val);
++		delay(seq[i].reg == 0x50 ? 50 : 1);
++	}
++}
++
++static int
++i2c6_rd16(uint8_t addr7, uint8_t reg, uint16_t *out)
++{
++	const uint16_t bad = I2C_ST_ACKERR | I2C_ST_HS_NACKERR | I2C_ST_ARB_LOST;
++	uint16_t st = 0;
++
++	i2c6_clk_enable();
++	uint16_t ctl = aud_rd16(mm_i2c6, I2C_CONTROL) &
++	    (uint16_t)~(I2C_CTL_DIR_CHANGE | I2C_CTL_RS | I2C_CTL_DMA_EN | I2C_CTL_DMAACK_EN | I2C_CTL_ASYNC);
++	aud_wr16(mm_i2c6, I2C_CONTROL, (uint16_t)(ctl | I2C_CTL_CLK_EXT_EN | I2C_CTL_DIR_CHANGE | I2C_CTL_RS));
++	aud_wr16(mm_i2c6, I2C_SLAVE_ADDR1, (uint16_t)(addr7 << 1));
++	aud_wr16(mm_i2c6, I2C_INTR_STAT, I2C_ST_RS_TRANSFER | I2C_ST_CONFERR | bad | I2C_ST_COMP);
++	aud_wr16(mm_i2c6, I2C_FIFO_ADDR_CLR, 1);
++	aud_wr16(mm_i2c6, I2C_INTR_MASK, 0);
++	aud_wr16(mm_i2c6, I2C_TRANSFER_LEN, 1);
++	aud_wr16(mm_i2c6, I2C_TRANSFER_LEN_AUX, 2);
++	aud_wr16(mm_i2c6, I2C_TRANSAC_LEN, 2);
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint8_t *)(mm_i2c6 + I2C_DATA_PORT) = reg;
++	aud_wr16(mm_i2c6, I2C_START, I2C_START_TRANSAC | I2C_START_RS_MUL_TRIG);
++	for (unsigned i = 0; i < 4000; i++) {
++		st = aud_rd16(mm_i2c6, I2C_INTR_STAT);
++		if (st & (I2C_ST_COMP | bad)) {
++			break;
++		}
++		delay(5);
++	}
++	aud_wr16(mm_i2c6, I2C_INTR_STAT, st);
++	if (!(st & I2C_ST_COMP) || (st & bad)) {
++		aud_wr16(mm_i2c6, I2C_FIFO_ADDR_CLR, 1);
++		return (st & bad) ? ENXIO : ETIMEDOUT;
++	}
++	uint8_t hi = *(volatile uint8_t *)(mm_i2c6 + I2C_DATA_PORT);
++	uint8_t lo = *(volatile uint8_t *)(mm_i2c6 + I2C_DATA_PORT);
++	*out = (uint16_t)(((uint16_t)hi << 8) | lo);
++	return 0;
++}
++
++static int
++i2c6_wr16(uint8_t addr7, uint8_t reg, uint16_t val)
++{
++	const uint16_t bad = I2C_ST_ACKERR | I2C_ST_HS_NACKERR | I2C_ST_ARB_LOST;
++	uint16_t st = 0;
++
++	i2c6_clk_enable();
++	aud_wr16(mm_i2c6, I2C_CONTROL, 0x28u);
++	aud_wr16(mm_i2c6, I2C_SLAVE_ADDR1, (uint16_t)(addr7 << 1));
++	aud_wr16(mm_i2c6, I2C_INTR_STAT, I2C_ST_RS_TRANSFER | I2C_ST_CONFERR | bad | I2C_ST_COMP);
++	aud_wr16(mm_i2c6, I2C_FIFO_ADDR_CLR, 1);
++	aud_wr16(mm_i2c6, I2C_INTR_MASK, 0);
++	aud_wr16(mm_i2c6, I2C_TRANSFER_LEN, 3);
++	aud_wr16(mm_i2c6, I2C_TRANSAC_LEN, 1);
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint8_t *)(mm_i2c6 + I2C_DATA_PORT) = reg;
++	*(volatile uint8_t *)(mm_i2c6 + I2C_DATA_PORT) = (uint8_t)(val >> 8);
++	*(volatile uint8_t *)(mm_i2c6 + I2C_DATA_PORT) = (uint8_t)(val & 0xffu);
++	aud_wr16(mm_i2c6, I2C_START, I2C_START_TRANSAC | I2C_START_RS_MUL_TRIG);
++	for (unsigned i = 0; i < 4000 && !(st & (bad | I2C_ST_COMP)); i++) {
++		delay(5);
++		st = aud_rd16(mm_i2c6, I2C_INTR_STAT);
++	}
++	aud_wr16(mm_i2c6, I2C_INTR_STAT, st);
++	if (!(st & I2C_ST_COMP) || (st & bad)) {
++		aud_wr16(mm_i2c6, I2C_FIFO_ADDR_CLR, 1);
++		return (st & bad) ? ENXIO : ETIMEDOUT;
++	}
++	return 0;
++}
++
++/* ---- MT6899 Audio Power, Clocks, APLL2, AFE, ETDM ---- */
++
++static void
++mt6899_audio_power_on(void)
++{
++	/* 1. TOPCKGEN aud_intbus_sel: ungate BIT(31) and select parent 1 (mainpll_d4_d4) */
++	aud_wr32(mm_topck, 0x0a8u, 0x80000000u);
++	aud_wr32(mm_topck, 0x0a8u, 0x03000000u);
++	aud_wr32(mm_topck, 0x0a4u, 0x01000000u);
++	aud_wr32(mm_topck, 0x008u, 0x00000100u);
++
++	/* 2. PERICFG_AO audio clocks (slv, mst, intbus) + DMA clock for I2C */
++	aud_wr32(mm_perao, 0x038u, 0x07u);
++	aud_wr32(mm_perao, 0x030u, 0x02u);
++
++	/* 3. SPM AUDIO_PWR_CON (+0xE14) */
++	uint32_t pwr = aud_rd32(mm_spm, 0x0e14u);
++	if (((pwr & 0xc0000000u) != 0xc0000000u) || (pwr & (1u << 12))) {
++		aud_wr32(mm_spm, 0x0e14u, pwr | (1u << 2));
++		for (unsigned i = 0; i < 5000 && !(aud_rd32(mm_spm, 0x0e14u) & (1u << 30)); i++) {
++			delay(1);
++		}
++		aud_wr32(mm_spm, 0x0e14u, aud_rd32(mm_spm, 0x0e14u) | (1u << 3));
++		for (unsigned i = 0; i < 5000 && !(aud_rd32(mm_spm, 0x0e14u) & (1u << 31)); i++) {
++			delay(1);
++		}
++		aud_wr32(mm_spm, 0x0e14u, aud_rd32(mm_spm, 0x0e14u) & ~(1u << 4));
++		aud_wr32(mm_spm, 0x0e14u, aud_rd32(mm_spm, 0x0e14u) & ~(1u << 1));
++		aud_wr32(mm_spm, 0x0e14u, aud_rd32(mm_spm, 0x0e14u) | (1u << 0));
++		aud_wr32(mm_spm, 0x0e14u, aud_rd32(mm_spm, 0x0e14u) & ~(1u << 8));
++		for (unsigned i = 0; i < 5000 && (aud_rd32(mm_spm, 0x0e14u) & (1u << 12)); i++) {
++			delay(1);
++		}
++	}
++
++	/* 4. IFRBUS_AO release audio bus protection */
++	aud_wr32(mm_ifrbus, 0x0e8u, 0x40u);
++	for (unsigned i = 0; i < 5000 && (aud_rd32(mm_ifrbus, 0x0e0u) & 0x40u); i++) {
++		delay(1);
++	}
++
++	/* 5. ATF SMCs for AFE domain sidebands and SRAM access */
++	(void)rodin_audio_smc(MTK_AUDIO_SMC_SIDEBAND);
++	(void)rodin_audio_smc(MTK_AUDIO_SMC_SRAM_REQ);
++
++	/* 6. APMIXEDSYS APLL2 = 196.608 MHz (48 kHz family) */
++	aud_wr32(mm_apmixed, 0x340u, 0x04000000u);      /* APLL2_CON1 */
++	aud_wr32(mm_apmixed, 0x344u, 0x78fd5264u);      /* APLL2_CON2 */
++	aud_wr32(mm_apmixed, 0x34cu, 0x80000002u);      /* APLL2_CON4 */
++	aud_wr32(mm_apmixed, 0x044u, 0x78fd5265u);      /* APLL2_TUNER_CON0 */
++	aud_wr32(mm_apmixed, 0x33cu, 0x00057be0u);      /* APLL2_CON0 */
++	aud_wr32(mm_apmixed, 0x918u, 0x00000001u);      /* PLLEN_ALL_SET bit 0 (APLL2) */
++	delay(30);
++	aud_wr32(mm_apmixed, 0x00cu, aud_rd32(mm_apmixed, 0x00cu) | 0x20u); /* AP_PLL_CON3 tuner en */
++
++	/* 7. TOPCKGEN audio muxes & I2S0 MCLK divider */
++	aud_wr32(mm_topck, 0x0e8u, 0x00008080u);        /* ungate audio_h_sel & aud_2_sel */
++	aud_wr32(mm_topck, 0x0e8u, 0x00000301u);
++	aud_wr32(mm_topck, 0x0e4u, 0x00000201u);        /* aud_2_sel=apll2_ck, audio_h_sel=apll2_ck */
++	aud_wr32(mm_topck, 0x008u, 0x00600000u);        /* update bits 21 & 22 */
++	aud_wr32(mm_topck, 0x0c8u, 0x00830000u);        /* ungate aud_engen2_sel */
++	aud_wr32(mm_topck, 0x0c4u, 0x00020000u);        /* aud_engen2_sel=apll2_d4 (49.152 MHz) */
++	aud_wr32(mm_topck, 0x008u, 0x00008000u);        /* update bit 15 */
++	uint32_t d0 = aud_rd32(mm_topck, 0x320u);
++	aud_wr32(mm_topck, 0x320u, (d0 | (1u << 16)) & ~1u);
++	uint32_t d2 = aud_rd32(mm_topck, 0x328u);
++	aud_wr32(mm_topck, 0x328u, (d2 & ~0xffu) | 0x1fu);
++
++	printf("RODIN AUDIO: power/clks ready SPM=0x%x APLL2_EN=0x%x SIDEB=0x%x/0x%x\n",
++	    aud_rd32(mm_spm, 0x0e14u), aud_rd32(mm_apmixed, 0x914u),
++	    aud_rd32(mm_afe, 0x5678u), aud_rd32(mm_afe, 0x5688u));
++}
++
++static void
++mt6899_afe_setup(void)
++{
++	aud_wr32(mm_afe, 0x0048u, 1u);                  /* AFE_SPM_CONTROL_REQ */
++	for (unsigned i = 0; i < 2000 && !(aud_rd32(mm_afe, 0x004cu) & 0x80u); i++) {
++		delay(1);
++	}
++	aud_wr32(mm_afe, 0x0060u, 1u);
++	aud_wr32(mm_afe, 0x0000u, 0u);                  /* AUDIO_TOP_CON0..4 */
++	aud_wr32(mm_afe, 0x0004u, 0u);
++	aud_wr32(mm_afe, 0x0008u, 0u);
++	aud_wr32(mm_afe, 0x000cu, 0u);
++	aud_wr32(mm_afe, 0x0010u, 0u);
++	aud_wr32(mm_afe, 0x0014u, 1u);                  /* AUDIO_ENGEN_CON0 */
++	aud_wr32(mm_afe, 0x0038u, 0x374u);              /* AFE_APLL2_TUNER_CFG */
++	aud_wr32(mm_afe, 0x0bd4u, 0x7fff0412u);
++	aud_wr32(mm_afe, 0x0c54u, 0x7fff0412u);
++	aud_wr32(mm_afe, 0x1204u, 0xb8u);               /* ETDM pad/clock */
++	aud_wr32(mm_afe, 0x1680u, 0x88b2a008u);         /* ETDM_0_3_COWORK_CON0 */
++	/* ETDM_IN0 (clock master) & ETDM_OUT0 (I2S0 48 kHz 32b stereo) */
++	aud_wr32(mm_afe, 0x1300u, 0x109ff802u);
++	aud_wr32(mm_afe, 0x1308u, 0x0410c462u);
++	aud_wr32(mm_afe, 0x130cu, 0x15f80000u);
++	aud_wr32(mm_afe, 0x1310u, 0x00a00100u);
++	aud_wr32(mm_afe, 0x1480u, 0x109ff800u);
++	aud_wr32(mm_afe, 0x1490u, 0x0a000445u);
++	/* Crossbar: DL_24CH_CH1 -> I2SOUT0_CH1, DL_24CH_CH2 -> I2SOUT0_CH2 */
++	aud_wr32(mm_afe, 0x2e04u, 0x00400000u);
++	aud_wr32(mm_afe, 0x2e24u, 0x00800000u);
++	/* DL_24CH SRAM ring (0x11060000..0x11063FFF) */
++	aud_wr32(mm_afe, 0x4620u, 0u);
++	aud_wr32(mm_afe, 0x4624u, AFE_SRAM_PA);
++	aud_wr32(mm_afe, 0x4630u, 0u);
++	aud_wr32(mm_afe, 0x4634u, AFE_SRAM_PA + AFE_SRAM_SIZE - 1u);
++	aud_wr32(mm_afe, 0x4640u, 0x02330a69u);         /* configured, OFF */
++	aud_wr32(mm_afe, 0x0038u, 0x375u);              /* APLL2 tuner ON */
++	aud_wr32(mm_afe, 0x0014u, 0x9u);                /* AUDIO_ENGEN_CON0 APLL2 ON */
++}
++
++/* ---- SmartPA (FourSemi FS19XX & Awinic AW88261) ---- */
++
++static void
++pa_probe(void)
++{
++	/* GPIO 15..18 = I2S0 (mode 1), GPIO 149..150 = I2C6 (mode 1) */
++	for (unsigned p = 15; p <= 18; p++) {
++		rodin_gpio_pin_mode(p, 1);
++	}
++	rodin_gpio_pin_mode(149, 1);
++	rodin_gpio_pin_mode(150, 1);
++	/* GPIO 23 = speaker switch LOW (media speaker), GPIO 64/63 = SmartPA RST HIGH */
++	rodin_gpio_pin_mode(23, 0);
++	rodin_gpio_pin_out(23, false);
++	rodin_gpio_pin_mode(64, 0);
++	rodin_gpio_pin_out(64, true);
++	rodin_gpio_pin_mode(63, 0);
++	rodin_gpio_pin_out(63, true);
++	aud_sleep_ms(5);
++	i2c6_init();
++
++	static const uint8_t cand[2] = { 0x35u, 0x34u }; /* bottom first, then top (matches Android trace) */
++	pa_count = 0;
++	pa_kind = PA_NONE;
++	for (unsigned i = 0; i < 2; i++) {
++		uint16_t r00 = 0, r03 = 0, r14 = 0, r17 = 0;
++		int e0 = i2c6_rd16(cand[i], 0x00u, &r00);
++		int e3 = i2c6_rd16(cand[i], 0x03u, &r03);
++		int e14 = i2c6_rd16(cand[i], 0x14u, &r14);
++		int e17 = i2c6_rd16(cand[i], 0x17u, &r17);
++		if (e0 == 0 || e14 == 0) {
++			pa_addrs[pa_count++] = cand[i];
++			if (r00 == 0x2113u) {
++				pa_kind = PA_AW88261;
++			} else if (pa_kind == PA_NONE) {
++				pa_kind = PA_FS19XX;
++			}
++			printf("RODIN AUDIO: SmartPA 0x%02x probed r00=0x%04x(%d) r03=0x%04x(%d) r14=0x%04x(%d) r17=0x%04x(%d) -> %s\n",
++			    cand[i], r00, e0, r03, e3, r14, e14, r17, e17,
++			    pa_kind == PA_AW88261 ? "AW88261" : "FS19XX");
++		} else {
++			printf("RODIN AUDIO: SmartPA 0x%02x no response (e0=%d e14=%d)\n", cand[i], e0, e14);
++		}
++	}
++}
++
++static void
++pa_start(void)
++{
++	if (pa_count == 0) {
++		return;
++	}
++	if (pa_kind == PA_FS19XX) {
++		for (unsigned i = 0; i < pa_count; i++) {
++			uint8_t a = pa_addrs[i];
++			uint16_t r14 = 0, r04 = 0, r4c = 0;
++			if (i2c6_rd16(a, 0x14u, &r14) == 0 && r14 != 0x01cau) {
++				(void)i2c6_wr16(a, 0x14u, 0x01cau);
++			}
++			(void)i2c6_wr16(a, 0x17u, 0x980bu);
++			(void)i2c6_wr16(a, 0x0bu, 0xca91u);     /* unlock PLL regs */
++			(void)i2c6_wr16(a, 0xa1u, 0x0260u);     /* PLL for 3.072 MHz BCLK */
++			(void)i2c6_wr16(a, 0xa2u, 0x0540u);
++			(void)i2c6_wr16(a, 0xa3u, 0x000cu);
++			(void)i2c6_wr16(a, 0x0bu, 0x0000u);     /* lock PLL regs */
++			(void)i2c6_wr16(a, 0x11u, 0x00efu);     /* boost/analog enable */
++			(void)i2c6_wr16(a, 0x10u, 0x0000u);     /* power up */
++			(void)i2c6_wr16(a, 0x16u, 0xf8c0u);     /* digital volume/gain */
++			(void)i2c6_wr16(a, 0x30u, 0x0210u);     /* unmute */
++			aud_sleep_ms(12);
++			(void)i2c6_rd16(a, 0x04u, &r04);
++			(void)i2c6_rd16(a, 0x4cu, &r4c);
++			printf("RODIN AUDIO: FS19XX 0x%02x ON r04=0x%04x r4c=0x%04x\n", a, r04, r4c);
++		}
++	} else if (pa_kind == PA_AW88261) {
++		for (unsigned i = 0; i < pa_count; i++) {
++			uint8_t a = pa_addrs[i];
++			uint16_t st = 0;
++			(void)i2c6_wr16(a, 0x06u, a == 0x34u ? 0x34e8u : 0x38e8u);
++			(void)i2c6_wr16(a, 0x07u, 0x0010u);
++			(void)i2c6_wr16(a, 0x08u, a == 0x34u ? 0x0076u : 0x0077u);
++			(void)i2c6_wr16(a, 0x04u, 0x7343u);
++			(void)i2c6_wr16(a, 0x04u, 0x7342u);
++			aud_sleep_ms(3);
++			(void)i2c6_wr16(a, 0x04u, 0x7340u);
++			aud_sleep_ms(5);
++			(void)i2c6_wr16(a, 0x04u, 0x3340u);
++			(void)i2c6_wr16(a, 0x04u, 0x3240u);
++			(void)i2c6_rd16(a, 0x01u, &st);
++			printf("RODIN AUDIO: AW88261 0x%02x ON st=0x%04x\n", a, st);
++		}
++	}
++}
++
++static void
++pa_stop(void)
++{
++	if (pa_count == 0) {
++		return;
++	}
++	if (pa_kind == PA_FS19XX) {
++		for (unsigned i = 0; i < pa_count; i++) {
++			uint8_t a = pa_addrs[i];
++			(void)i2c6_wr16(a, 0x30u, 0x0310u);     /* mute */
++			(void)i2c6_wr16(a, 0x10u, 0x0001u);     /* power down */
++			aud_sleep_ms(35);
++			(void)i2c6_wr16(a, 0x11u, 0x0000u);     /* analog/boost off */
++		}
++	} else if (pa_kind == PA_AW88261) {
++		for (unsigned i = 0; i < pa_count; i++) {
++			uint8_t a = pa_addrs[i];
++			(void)i2c6_wr16(a, 0x04u, 0x3340u);
++			aud_sleep_ms(5);
++			(void)i2c6_wr16(a, 0x04u, 0x7343u);
++		}
++	}
++}
++
++/* ---- Software volume scaling (16.16 fixed point, 0.125 dB steps) ---- */
++
++static uint32_t
++aud_gain_q16(uint32_t below_eighths, bool muted)
++{
++	if (muted || below_eighths >= 512u) {
++		return 0u;
++	}
++	/* Coarse 6 dB halving (48 eighths), fine 0..47 eighths via exact lookup (1/8 dB steps) */
++	static const uint16_t fine[48] = {
++		65535, 64598, 63675, 62765, 61868, 60984, 60113, 59254,
++		58407, 57572, 56750, 55939, 55139, 54351, 53575, 52809,
++		52055, 51311, 50577, 49855, 49142, 48440, 47748, 47065,
++		46393, 45730, 45077, 44433, 43798, 43172, 42555, 41947,
++		41348, 40757, 40174, 39600, 39035, 38477, 37927, 37385,
++		36851, 36324, 35805, 35294, 34789, 34292, 33802, 33319,
++	};
++	uint32_t shifts = below_eighths / 48u;
++	uint32_t rem = below_eighths % 48u;
++	return (uint32_t)fine[rem] >> shifts;
++}
++
++/* ---- Playback engine thread ---- */
++
++static uint32_t
++sram_hw_frame(void)
++{
++	uint32_t cur = aud_rd32(mm_afe, 0x462cu);
++	if (cur < AFE_SRAM_PA || cur >= AFE_SRAM_PA + AFE_SRAM_SIZE) {
++		return 0u;
++	}
++	return ((cur - AFE_SRAM_PA) >> 3) & SRAM_MASK;
++}
++
++static void
++hw_stream_start(uint32_t *sw_frame)
++{
++	volatile uint32_t *sram32 = (volatile uint32_t *)mm_sram;
++	for (uint32_t i = 0; i < AFE_SRAM_SIZE / 4u; i++) {
++		sram32[i] = 0u;
++	}
++	__asm__ volatile ("dsb osh" ::: "memory");
++	mt6899_afe_setup();
++	/* Start ETDM I2S clocks FIRST (SmartPAs lock PLL to BCLK/LRCK) */
++	aud_wr32(mm_afe, 0x1300u, 0x109ff803u);
++	aud_wr32(mm_afe, 0x1480u, 0x109ff801u);
++	aud_wr32(mm_afe, 0x4640u, 0x82330a69u);         /* DL_24CH_ON = BIT(31) */
++	uint32_t c0 = aud_rd32(mm_afe, 0x462cu);
++	aud_sleep_ms(3);
++	uint32_t c1 = aud_rd32(mm_afe, 0x462cu);
++	pa_start();
++	*sw_frame = (sram_hw_frame() + 384u) & SRAM_MASK; /* 8 ms lead */
++	hw_running = true;
++	printf("RODIN AUDIO: stream started CUR 0x%x -> 0x%x CON0=0x%x\n",
++	    c0, c1, aud_rd32(mm_afe, 0x4640u));
++}
++
++static void
++hw_stream_stop(void)
++{
++	if (!hw_running) {
++		return;
++	}
++	pa_stop();
++	aud_wr32(mm_afe, 0x4640u, 0x02330a69u);         /* DL_24CH OFF */
++	aud_wr32(mm_afe, 0x1300u, 0x109ff802u);         /* ETDM_IN0 OFF */
++	aud_wr32(mm_afe, 0x1480u, 0x109ff800u);         /* ETDM_OUT0 OFF */
++	volatile uint32_t *sram32 = (volatile uint32_t *)mm_sram;
++	for (uint32_t i = 0; i < AFE_SRAM_SIZE / 4u; i++) {
++		sram32[i] = 0u;
++	}
++	hw_running = false;
++	printf("RODIN AUDIO: stream idle-stopped (written=%llu played=%llu dropped=%llu peak=%u)\n",
++	    (unsigned long long)total_written, (unsigned long long)total_played,
++	    (unsigned long long)total_dropped, last_peak);
++}
++
++static void
++rodin_audio_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	/* Wait 1 s for rodin_input_init() to map GPIO */
++	aud_sleep_ms(1000);
++
++	mm_topck = ml_io_map(TOPCK_PA, 0x1000u);
++	mm_apmixed = ml_io_map(APMIXED_PA, 0x1000u);
++	mm_ifrbus = ml_io_map(IFRBUS_PA, 0x1000u);
++	mm_perao = ml_io_map(PERAO_PA, 0x1000u);
++	mm_spm = ml_io_map(SPM_PA, 0x1000u);
++	mm_afe = ml_io_map(AFE_PA, AFE_SIZE);
++	mm_sram = ml_io_map(AFE_SRAM_PA, AFE_SRAM_SIZE);
++	mm_i2c6 = ml_io_map(I2C6_PA, 0x1000u);
++	mm_impw = ml_io_map(IMPW_PA, 0x1000u);
++	if (!mm_topck || !mm_apmixed || !mm_ifrbus || !mm_perao || !mm_spm ||
++	    !mm_afe || !mm_sram || !mm_i2c6 || !mm_impw) {
++		printf("RODIN AUDIO: MMIO map failed, driver disabled\n");
++		return;
++	}
++
++	mt6899_audio_power_on();
++	pa_probe();
++	hw_ready = true;
++
++	uint32_t sw_frame = 0;
++	uint32_t fade_pos = 0;
++
++	for (;;) {
++		lck_mtx_lock(&rodin_audio_mtx);
++		uint32_t avail = (ring_wr - ring_rd) & AUDIO_RING_MASK;
++		if (!hw_running) {
++			if (avail == 0) {
++				uint64_t deadline = 0;
++				clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
++				lck_mtx_sleep_deadline(&rodin_audio_mtx, LCK_SLEEP_DEFAULT,
++				    (event_t)&rodin_audio_chan, THREAD_UNINT, deadline);
++				lck_mtx_unlock(&rodin_audio_mtx);
++				continue;
++			}
++			lck_mtx_unlock(&rodin_audio_mtx);
++			hw_stream_start(&sw_frame);
++			fade_pos = 0;
++			continue;
++		}
++		uint32_t gain = aud_gain_q16(vol_below, vol_muted);
++		uint64_t now_ns = aud_now_ns();
++		bool idle_expired = (now_ns > last_sound_ns) &&
++		    ((now_ns - last_sound_ns) > (uint64_t)IDLE_STOP_MS * NSEC_PER_MSEC);
++		if (idle_expired) {
++			ring_rd = ring_wr;
++			lck_mtx_unlock(&rodin_audio_mtx);
++			hw_stream_stop();
++			continue;
++		}
++
++		uint32_t hw = sram_hw_frame();
++		uint32_t ahead = (sw_frame - hw) & SRAM_MASK;
++		/* If DMA caught up or overran (ahead >= 1536), resync 384 frames ahead */
++		if (ahead > 1536u || ahead < 96u) {
++			sw_frame = (hw + 384u) & SRAM_MASK;
++			ahead = 384u;
++		}
++		const uint32_t target_lead = 640u;      /* 13.3 ms ahead of DMA */
++		uint32_t need = ahead < target_lead ? (target_lead - ahead) : 0u;
++		volatile int32_t *sram32 = (volatile int32_t *)mm_sram;
++
++		for (uint32_t i = 0; i < need; i++) {
++			int32_t l = 0, r = 0;
++			if (ring_rd != ring_wr) {
++				uint32_t idx = (ring_rd & AUDIO_RING_MASK) * 2u;
++				l = audio_ring[idx];
++				r = audio_ring[idx + 1u];
++				ring_rd = (ring_rd + 1u) & AUDIO_RING_MASK;
++				total_played++;
++			}
++			uint32_t g = gain;
++			if (fade_pos < FADE_FRAMES) {
++				g = (g * fade_pos) / FADE_FRAMES;
++				fade_pos++;
++			}
++			int32_t sl = (l * (int32_t)g) >> 16;
++			int32_t sr = (r * (int32_t)g) >> 16;
++			uint32_t sidx = (sw_frame & SRAM_MASK) * 2u;
++			sram32[sidx] = sl << 16;
++			sram32[sidx + 1u] = sr << 16;
++			sw_frame = (sw_frame + 1u) & SRAM_MASK;
++		}
++		__asm__ volatile ("dsb osh" ::: "memory");
++		lck_mtx_unlock(&rodin_audio_mtx);
++		aud_sleep_ms(2);
++	}
++}
++
++/* ---- /dev/hakios-audio character device ---- */
++
++static int
++rodin_audio_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++rodin_audio_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++rodin_audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	int16_t chunk[512 * 2];         /* 512 stereo frames = 2048 bytes on stack */
++	user_ssize_t resid = uio_resid(uio);
++	if (resid <= 0) {
++		return 0;
++	}
++	uint32_t frames_total = (uint32_t)(resid / 4);
++	uint32_t done = 0;
++	bool woke = false;
++
++	while (done < frames_total) {
++		uint32_t n = MIN(frames_total - done, 512u);
++		int e = uiomove((caddr_t)chunk, (int)(n * 4u), uio);
++		if (e != 0) {
++			return e;
++		}
++		uint32_t peak = 0;
++		for (uint32_t i = 0; i < n * 2u; i++) {
++			int32_t s = chunk[i];
++			uint32_t a = (uint32_t)(s < 0 ? -s : s);
++			if (a > peak) {
++				peak = a;
++			}
++		}
++		lck_mtx_lock(&rodin_audio_mtx);
++		if (peak > SILENCE_THRESH) {
++			last_peak = peak;
++			last_sound_ns = aud_now_ns();
++		} else if (!hw_running && ((ring_wr - ring_rd) & AUDIO_RING_MASK) == 0) {
++			/* Do not wake SmartPAs or buffer stale latency for pure silence while stopped. */
++			total_written += n;
++			lck_mtx_unlock(&rodin_audio_mtx);
++			done += n;
++			continue;
++		}
++		uint32_t used = (ring_wr - ring_rd) & AUDIO_RING_MASK;
++		uint32_t free_slots = (AUDIO_RING_FRAMES - 1u) - used;
++		uint32_t take = MIN(n, free_slots);
++		for (uint32_t i = 0; i < take; i++) {
++			uint32_t idx = (ring_wr & AUDIO_RING_MASK) * 2u;
++			audio_ring[idx] = chunk[i * 2u];
++			audio_ring[idx + 1u] = chunk[i * 2u + 1u];
++			ring_wr = (ring_wr + 1u) & AUDIO_RING_MASK;
++		}
++		total_written += take;
++		total_dropped += (n - take);
++		if (peak > SILENCE_THRESH && !woke) {
++			thread_wakeup((event_t)&rodin_audio_chan);
++			woke = true;
++		}
++		lck_mtx_unlock(&rodin_audio_mtx);
++		done += n;
++	}
++	/* Consume any trailing partial frame (< 4 bytes) */
++	if (uio_resid(uio) > 0 && uio_resid(uio) < 4) {
++		uint8_t pad[4];
++		(void)uiomove((caddr_t)pad, (int)uio_resid(uio), uio);
++	}
++	return 0;
++}
++
++static int
++rodin_audio_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
++{
++	if (cmd == HAKIOS_AUDIO_SET_VOLUME) {
++		const struct hakios_audio_volume *v = (const struct hakios_audio_volume *)data;
++		lck_mtx_lock(&rodin_audio_mtx);
++		vol_below = v->below;
++		vol_muted = v->muted != 0;
++		lck_mtx_unlock(&rodin_audio_mtx);
++		printf("RODIN AUDIO: volume below=%u/8 dB muted=%u\n", v->below, v->muted);
++		return 0;
++	}
++	return ENOTTY;
++}
++
++static struct cdevsw rodin_audio_cdevsw = {
++	.d_open     = rodin_audio_open,
++	.d_close    = rodin_audio_close,
++	.d_read     = eno_rdwrt,
++	.d_write    = rodin_audio_write,
++	.d_ioctl    = rodin_audio_ioctl,
++	.d_stop     = eno_stop,
++	.d_reset    = eno_reset,
++	.d_ttys     = NULL,
++	.d_select   = eno_select,
++	.d_mmap     = eno_mmap,
++	.d_strategy = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type     = 0,
++};
++
++/* ---- Test tone sysctl: sysctl -w kern.rodin_audio_test=1 (500 ms 440 Hz stereo tone) ---- */
++
++static int
++rodin_audio_test_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
++    __unused int arg2, struct sysctl_req *req)
++{
++	int val = hw_ready ? (int)pa_kind : -1;
++	int e = sysctl_handle_int(oidp, &val, 0, req);
++	if (e != 0 || req->newptr == USER_ADDR_NULL || val <= 0) {
++		return e;
++	}
++	/* 440 Hz triangle-smoothed sine approximation at 48 kHz (period ~109 samples), ~500 ms */
++	static const int16_t qsin[28] = {
++		0, 232, 463, 691, 916, 1136, 1349, 1554, 1751, 1938, 2113, 2277, 2427, 2563,
++		2684, 2789, 2878, 2949, 3003, 3038, 3055, 3053, 3033, 2994, 2937, 2862, 2769, 2659
++	};
++	uint32_t frames = 24000u;       /* 500 ms */
++	lck_mtx_lock(&rodin_audio_mtx);
++	for (uint32_t i = 0; i < frames; i++) {
++		uint32_t free_slots = (AUDIO_RING_FRAMES - 1u) - ((ring_wr - ring_rd) & AUDIO_RING_MASK);
++		if (free_slots == 0) {
++			break;
++		}
++		uint32_t ph = i % 109u;
++		int16_t s;
++		if (ph < 28u) {
++			s = qsin[ph];
++		} else if (ph < 55u) {
++			s = qsin[54u - ph];
++		} else if (ph < 82u) {
++			s = (int16_t)-qsin[ph - 55u];
++		} else {
++			s = (int16_t)-qsin[108u - ph];
++		}
++		uint32_t idx = (ring_wr & AUDIO_RING_MASK) * 2u;
++		audio_ring[idx] = s;
++		audio_ring[idx + 1u] = s;
++		ring_wr = (ring_wr + 1u) & AUDIO_RING_MASK;
++	}
++	last_peak = 3055u;
++	last_sound_ns = aud_now_ns();
++	thread_wakeup((event_t)&rodin_audio_chan);
++	lck_mtx_unlock(&rodin_audio_mtx);
++	printf("RODIN AUDIO: queued 500 ms 440 Hz test tone (pa=%d count=%u)\n", (int)pa_kind, pa_count);
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, rodin_audio_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, rodin_audio_test_sysctl, "I",
++    "0409: query SmartPA kind (0=none,1=FS19XX,2=AW88261) or write 1 to play 440 Hz test tone");
++
++void
++rodin_audio_init(void)
++{
++	uint32_t enabled = 1;
++	(void)PE_parse_boot_argn("rodinaudio", &enabled, sizeof(enabled));
++	if (enabled == 0) {
++		printf("RODIN AUDIO: disabled by boot-arg rodinaudio=0\n");
++		return;
++	}
++
++	rodin_audio_install_plugin();
++
++	int maj = cdevsw_add(-1, &rodin_audio_cdevsw);
++	if (maj < 0) {
++		printf("RODIN AUDIO: cdevsw_add failed\n");
++		return;
++	}
++	void *node = devfs_make_node(makedev(maj, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-audio");
++	if (node == NULL) {
++		printf("RODIN AUDIO: devfs_make_node failed\n");
++		return;
++	}
++	printf("RODIN AUDIO: /dev/hakios-audio ready (major %d)\n", maj);
++
++	thread_t th = THREAD_NULL;
++	if (kernel_thread_start(rodin_audio_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index cacda39..b398dc9 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -563,6 +563,26 @@ pin_in(unsigned pin)
+ 	pin_field(0x000u, pin, 32u, 1u, 0u);
+ }
+ 
++void rodin_gpio_pin_mode(unsigned pin, unsigned mode);
++void rodin_gpio_pin_out(unsigned pin, bool high);
++uint64_t rodin_audio_smc(uint64_t op);
++
++void
++rodin_gpio_pin_mode(unsigned pin, unsigned mode)
++{
++	if (gpio != 0) {
++		pin_mode(pin, mode);
++	}
++}
++
++void
++rodin_gpio_pin_out(unsigned pin, bool high)
++{
++	if (gpio != 0) {
++		pin_out(pin, high);
++	}
++}
++
+ static uint64_t
+ rodin_smc3(uint64_t fid, uint64_t a1, uint64_t a2)
+ {
+@@ -576,6 +596,12 @@ rodin_smc3(uint64_t fid, uint64_t a1, uint64_t a2)
+ 	return x0;
+ }
+ 
++uint64_t
++rodin_audio_smc(uint64_t op)
++{
++	return rodin_smc3(0xC2000517ULL, op, 0);
++}
++
+ /* One full-duplex transfer with chip select held: FIFO chunks of 32 bytes, polled. */
+ static int
+ spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index d4083d4..9bdf5f0 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -837,7 +837,7 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 			memcpy(bounce, &h, sizeof(h));
+ 			error = ufs_write_blocks(base, 1);
+ 		}
+-		if (!error) {
++		if (!error && (seq % 4u) == 0) {
+ 			error = ufs_sync_cache();
+ 		}
+ 		lck_mtx_unlock(&sweet_ufs_lock);
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 659b10f..9c18888 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1201,6 +1201,10 @@ bsd_init(void)
+ #endif
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	sweet_promote_staged_apps();
++	{
++		extern void rodin_audio_init(void);
++		rodin_audio_init();
++	}
+ 	{
+ 		/* The CPUs run at the boot loader's clocks until something asks the OSM. */
+ 		extern void sweet_cpufreq_start(void);
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index a77d828..4d472c7 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1206,7 +1206,10 @@ SYSCTL_UINT(_kern, OID_AUTO, rodin_memfloor, CTLFLAG_RW | CTLFLAG_LOCKED, &rodin
+ static int
+ rodin_memfloor_name(proc_t p)
+ {
+-	static const char *const names[] = { "lsd", "installd", "pkd", "fileproviderd", "containermanagerd" };
++	static const char *const names[] = {
++		"lsd", "installd", "pkd", "fileproviderd", "containermanagerd",
++		"PosterBoard", "CollectionsPoster", "AegirPoster", "PhotosPosterProvider", "WallpaperPoster"
++	};
+ 	const char *n = p->p_name[0] ? p->p_name : p->p_comm;
+ 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+ 		if (strcmp(n, names[i]) == 0) {
+diff --git a/bsd/netinet/tcp_log.c b/bsd/netinet/tcp_log.c
+index 5bfbf17..ac9e0fd 100644
+--- a/bsd/netinet/tcp_log.c
++++ b/bsd/netinet/tcp_log.c
+@@ -46,14 +46,14 @@
+ SYSCTL_NODE(_net_inet_tcp, OID_AUTO, log, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
+     "TCP logs");
+ 
+-#if (DEVELOPMENT || DEBUG)
++#if (DEVELOPMENT || DEBUG) && !defined(ARM64_BOARD_CONFIG_SWEET)
+ #define TCP_LOG_ENABLE_DEFAULT \
+     (TLEF_CONNECTION | TLEF_DST_LOCAL | TLEF_DST_GW | \
+     TLEF_DROP_NECP | TLEF_DROP_PCB | TLEF_DROP_PKT | \
+     TLEF_SYN_RXMT)
+-#else /* (DEVELOPMENT || DEBUG) */
++#else /* (DEVELOPMENT || DEBUG) && !ARM64_BOARD_CONFIG_SWEET */
+ #define TCP_LOG_ENABLE_DEFAULT 0
+-#endif /* (DEVELOPMENT || DEBUG) */
++#endif /* (DEVELOPMENT || DEBUG) && !ARM64_BOARD_CONFIG_SWEET */
+ 
+ uint32_t tcp_log_enable_flags = TCP_LOG_ENABLE_DEFAULT;
+ SYSCTL_UINT(_net_inet_tcp_log, OID_AUTO, enable,
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index 6338b97..c6356aa 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -2384,7 +2384,7 @@ ring_job(RMQueue *q, uint64_t sync_va, uint64_t stream, uint32_t size, uint32_t
+  * a core of its own), then naps of 100 us as hakios-klimt's, after 20 ms the millisecond again. rodingpuspin=0 and
+  * rodingpunap=0 bring the old waits back.
+  */
+-static uint32_t wait_spin = 300, wait_nap = 100;
++static uint32_t wait_spin = 80, wait_nap = 100;
+ static int wait_event;
+ static volatile SInt64 wait_spins, wait_naps, wait_sleeps;
+ void rodin_mali_complete(void);
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 88b97e4..487ea5f 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -110,7 +110,7 @@ SweetSurface::kernelAddress()
+ 		kernelMap = memory->map(wrapped ? kIOMapDefaultCache : kIOMapWriteCombineCache);
+ 	}
+ 	IOLockUnlock(sweet_surface_lock);
+-	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
++	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() + (wrapped ? wrapDelta : 0) : 0;
+ }
+ 
+ static uint32_t *
+@@ -826,26 +826,68 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 	}
+ 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
+ 	ret = sweet_surface_layout(s, props);
+-	/* The picture may already be in the creator's memory (CoreAnimation's icons): a surface of it. */
++	/* The picture may already be in the creator's memory (CoreAnimation/ImageIO/Nagram): a surface of it. */
+ 	OSNumber *client = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAddress"));
++	if (client == NULL) {
++		client = OSDynamicCast(OSNumber, props->getObject("IOSurfaceClientAddress"));
++	}
+ 	if (ret == kIOReturnSuccess && client != NULL && client->unsigned64BitValue() != 0) {
+-		uint64_t size = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * s->height;
++		uint64_t needed = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
++		for (uint32_t pi = 0; pi < s->planeCount; pi++) {
++			uint64_t pe = (uint64_t)s->planes[pi].offset + (uint64_t)s->planes[pi].size;
++			if (pe > needed) {
++				needed = pe;
++			}
++		}
++		uint64_t size = needed;
+ 		OSNumber *given = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAllocSize"));
+ 		if (given != NULL && given->unsigned64BitValue() >= size) {
+ 			size = given->unsigned64BitValue();
+ 		}
+ 		uint64_t address = client->unsigned64BitValue();
+-		uint64_t needed = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * s->height;
+ 		ret = wrapTaskMemory(s, address, size);
+ 		/*
+ 		 * IconServices pictures start 32 bytes into a mapping that ends right after the
+ 		 * last row: the rounded allocation size runs into the next, unmapped page.
+ 		 */
+-		// This footprint covers packed, single-plane images only.
+-		if (ret == kIOReturnVMError && s->planeCount == 0 &&
+-		    s->elementHeight == 1 && needed != 0 && needed < size) {
++		if (ret == kIOReturnVMError && needed != 0 && needed < size) {
+ 			ret = wrapTaskMemory(s, address, needed);
+ 		}
++		if (ret != kIOReturnSuccess && needed != 0 && needed <= SWEET_SURFACE_MAX_ALLOC) {
++			/* Fallback: copy caller pixels into a kernel-owned buffer if zero-copy wrap failed. */
++			uint64_t copyLen = needed;
++			uint64_t allocLen = (copyLen + PAGE_MASK_64) & ~PAGE_MASK_64;
++			IOBufferMemoryDescriptor *mem = NULL;
++			if ((uint64_t)OSAddAtomic64(allocLen, (volatile SInt64 *)&sweet_surface_wired) +
++			    allocLen <= SWEET_SURFACE_WIRED_MAX) {
++				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++				    kIODirectionInOut | kIOMemoryKernelUserShared, allocLen, page_size);
++			}
++			if (mem == NULL) {
++				OSAddAtomic64(-(SInt64)allocLen, (volatile SInt64 *)&sweet_surface_wired);
++			} else {
++				void *dst = mem->getBytesNoCopy();
++				bzero(dst, allocLen);
++				if (copyin((user_addr_t)address, dst, copyLen) == 0) {
++					s->allocSize = (uint32_t)allocLen;
++					s->wrapped = false;
++					s->wrapDelta = 0;
++					s->memory = mem;
++					s->mapCache = kIOMapDefaultCache;
++					if (sweet_surface_publish(s)) {
++						ret = kIOReturnSuccess;
++					} else {
++						s->memory = NULL;
++						mem->release();
++						OSAddAtomic64(-(SInt64)allocLen, (volatile SInt64 *)&sweet_surface_wired);
++						ret = kIOReturnNoResources;
++					}
++				} else {
++					mem->release();
++					OSAddAtomic64(-(SInt64)allocLen, (volatile SInt64 *)&sweet_surface_wired);
++				}
++			}
++		}
+ 		if (ret != kIOReturnSuccess && sweet_surface_wrap_failures < 8) {
+ 			IOLog("SWEET SURF: wrap at address failed: page offset 0x%llx size %llu needed %llu -> 0x%x\n",
+ 			    (unsigned long long)(address & PAGE_MASK_64), (unsigned long long)size,
+@@ -979,6 +1021,10 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		sweet_surf_log_once("sel", selector);
+ 		return kIOReturnSuccess;
+ 	}
++	case 10:
++		/* IOSurfaceCopyValue: no stored properties here; return NotFound rather than 0-byte success. */
++		sweet_surf_log_once("sel", selector);
++		return kIOReturnNotFound;
+ 	default:
+ 		/* Values, notifications, ownership, timestamps...: accept and ignore. */
+ 		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index 67c5f79..6844a2d 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -952,7 +952,11 @@ task_init(void)
+ 	proc_init_cpumon_params();
+ 
+ 	if (!PE_parse_boot_argn("task_wakeups_monitor_rate", &task_wakeups_monitor_rate, sizeof(task_wakeups_monitor_rate))) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		task_wakeups_monitor_rate = 0;
++#else
+ 		task_wakeups_monitor_rate = TASK_WAKEUPS_MONITOR_DEFAULT_LIMIT;
++#endif
+ 	}
+ 
+ 	if (!PE_parse_boot_argn("task_wakeups_monitor_interval", &task_wakeups_monitor_interval, sizeof(task_wakeups_monitor_interval))) {
+@@ -5414,12 +5418,15 @@ task_info(
+ 			 * Let's make this potential issue visible by
+ 			 * logging about it...
+ 			 */
+-			printf("%s:%d %d[%s] task_info(flavor=%d) possibly invalid "
+-			    "task_info_count=%d > TASK_VM_INFO_COUNT=%d platform %d sdk "
+-			    "%d.%d.%d - please use TASK_VM_INFO_COUNT.\n",
+-			    __FUNCTION__, __LINE__, proc_pid(p), proc_name_address(p),
+-			    flavor, original_task_info_count, TASK_VM_INFO_COUNT,
+-			    platform, (sdk >> 16), ((sdk >> 8) & 0xff), (sdk & 0xff));
++			static uint32_t rodin_tinfo_logged;
++			if (rodin_tinfo_logged++ < 8) {
++				printf("%s:%d %d[%s] task_info(flavor=%d) possibly invalid "
++				    "task_info_count=%d > TASK_VM_INFO_COUNT=%d platform %d sdk "
++				    "%d.%d.%d - please use TASK_VM_INFO_COUNT.\n",
++				    __FUNCTION__, __LINE__, proc_pid(p), proc_name_address(p),
++				    flavor, original_task_info_count, TASK_VM_INFO_COUNT,
++				    platform, (sdk >> 16), ((sdk >> 8) & 0xff), (sdk & 0xff));
++			}
+ 			DTRACE_VM4(suspicious_task_vm_info_count,
+ 			    mach_msg_type_number_t, original_task_info_count,
+ 			    mach_msg_type_number_t, TASK_VM_INFO_COUNT,
+-- 
+2.51.0.windows.2
+

@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0409-rodin-audio-wallpapers-fps.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0408-rodin-opt-fb-dirty-mali-surf-touch-dvfs.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0407-rodin-apps-rpath-keychain-fsapfs-fbalign.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0406-rodin-disarm-pmic-selfwdt.patch"
@@ -625,3 +626,9 @@ git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0408-rodin-opt-fb-dirty-mali
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0408-rodin-opt-fb-dirty-mali-surf-touch-dvfs.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'sweetfb_dirty' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'dirty-skip %llu/%llu rows' > /dev/null
+# 0409 adds MT6899 stereo audio driver (/dev/hakios-audio, FS19XX+AW88261) + pre-launchd HAL installer, Nagram SweetSurface fixes, wallpaper memfloor, and kernel FPS tuning.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0409-rodin-audio-wallpapers-fps.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0409-rodin-audio-wallpapers-fps.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN AUDIO: /dev/hakios-audio ready' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN AUDIO: HakiosAudio.driver sync' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'IOSurfaceClientAddress' > /dev/null

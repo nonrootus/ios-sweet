@@ -88,6 +88,9 @@ struct rwa_device {
    void *bound_rast, *bound_blend, *bound_dsa, *bound_velem, *bound_vs, *bound_fs;
 };
 
+/* rwa_draw_wait: whether a draw or compute dispatch waits for the GPU before returning (the default) */
+static bool draws_wait = true;
+
 static void
 rwa_reset_bound_state(struct rwa_device *device)
 {
@@ -2601,8 +2604,6 @@ static void clear_attachments(struct rwa_device *device, struct pipe_surface *cs
                               unsigned clear_mask, const float (*clear_colors)[4],
                               const float *clear_color, struct pipe_surface *zs,
                               const float *clear_depth, const unsigned *clear_stencil);
-/* rwa_draw_wait: whether a draw waits for the GPU before it returns (the default) */
-static bool draws_wait = true;
 
 int
 rwa_clear_pass(struct rwa_texture *const *color, unsigned color_count, unsigned clear_mask,

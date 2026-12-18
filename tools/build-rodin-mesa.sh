@@ -233,6 +233,18 @@ python3 "$stage/userland/mkeagl.py" "$stage/userland/src/eagl_slots.txt" "$mesa/
 "$cc" "${target[@]}" -Wall -I "$mesa/include" \
     "$here/mesa/gltest.c" "$disk/libOSMesa.8.dylib" -framework IOKit -framework CoreFoundation \
     -install_name /sweet/lib/libRodinGLTest.dylib -o "$disk/libRodinGLTest.dylib"
+# Audio: HakiosAudio.driver (MIT AudioServerPlugIn for mediaserverd, installed into /System/Library/Audio/Plug-Ins/HAL by kernel)
+mkdir -p "$out/HakiosAudio.driver" "$disk/HakiosAudio.driver"
+"$cc" -target arm64-apple-ios16.0 -isysroot "$sdk" -bundle -O2 -Wall \
+    -framework CoreFoundation -lm -I "$here/audio" \
+    "$here/audio/audio_plugin.c" -o "$out/HakiosAudio.driver/HakiosAudio"
+cp "$here/audio/audio_plugin.plist" "$out/HakiosAudio.driver/Info.plist"
+codesign --force --sign - --timestamp=none "$out/HakiosAudio.driver/HakiosAudio"
+codesign --verify "$out/HakiosAudio.driver/HakiosAudio"
+[ "$(xcrun lipo -archs "$out/HakiosAudio.driver/HakiosAudio")" = arm64 ]
+cp "$out/HakiosAudio.driver/HakiosAudio" "$disk/HakiosAudio.driver/HakiosAudio"
+cp "$out/HakiosAudio.driver/Info.plist" "$disk/HakiosAudio.driver/Info.plist"
+echo "HakiosAudio.driver: built ($(stat -f %z "$out/HakiosAudio.driver/HakiosAudio") bytes)"
 for f in "$disk"/*.dylib; do
     if [ -z "${RODIN_MESA_FROM:-}" ] || ! cmp -s "$RODIN_MESA_FROM/${f##*/}" "$f"; then
         codesign --force --sign - --timestamp=none "$f"
@@ -256,7 +268,7 @@ cp "$stage/CREDITS.md" "$out/CREDITS-topaz.md"
 printf 'ios-topaz %s\nhakios %s\nMesa %s %s\n' "$topaz" "$hakios" "$mesa_version" "$mesa_sha" > "$out/SOURCES.txt"
 (cd "$out" && {
     shasum -a 256 rodin-mesa.hfs disk/*.dylib
-    for f in HakiosMetal.bundle/HakiosMetal metal_compute_test metal_render_test; do
+    for f in HakiosMetal.bundle/HakiosMetal HakiosAudio.driver/HakiosAudio metal_compute_test metal_render_test; do
         if [ -f "$f" ]; then shasum -a 256 "$f"; fi
     done
 } > SHA256SUMS)

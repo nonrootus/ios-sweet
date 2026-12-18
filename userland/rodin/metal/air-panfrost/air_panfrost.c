@@ -69,6 +69,37 @@ struct rwa_rast_entry {
    void *cso;
 };
 
+/* One stage's resources as the draw binds them: the buffers, the constant buffers, the views,
+ * the images and the samplers, at the indices the function declares. */
+struct stage_bind {
+   struct pipe_resource *realigned[PIPE_MAX_CONSTANT_BUFFERS]; /* UBO copies made for a Metal offset off the GPU's alignment */
+   struct pipe_shader_buffer sb[PIPE_MAX_SHADER_BUFFERS];
+   unsigned num_sb, writable;
+   struct pipe_constant_buffer cb[PIPE_MAX_CONSTANT_BUFFERS];
+   unsigned num_cb;
+   struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   unsigned num_views;
+   struct pipe_image_view images[PIPE_MAX_SHADER_IMAGES];
+   unsigned num_images;
+   void *samplers[PIPE_MAX_SAMPLERS];
+   unsigned num_samplers;
+};
+
+struct rwa_stage_cache {
+   bool valid;
+   struct pipe_shader_buffer sb[PIPE_MAX_SHADER_BUFFERS];
+   unsigned num_sb;
+   uint32_t sb_writable;
+   struct pipe_constant_buffer cb[PIPE_MAX_CONSTANT_BUFFERS];
+   unsigned num_cb;
+   struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   unsigned num_views;
+   struct pipe_image_view images[PIPE_MAX_SHADER_IMAGES];
+   unsigned num_images;
+   void *samplers[PIPE_MAX_SAMPLERS];
+   unsigned num_samplers;
+};
+
 struct rwa_device {
    struct pipe_screen *screen;
    struct pipe_context *pipe;
@@ -82,10 +113,18 @@ struct rwa_device {
     * end ends the batch and the next draw's attachments are read back from memory before the pending
     * batch has written them: a framebuffer fetch of an attachment the previous draw wrote reads zero. */
    struct pipe_framebuffer_state fb_bound;
-   /* rodin: cached rasterizer CSOs and last-bound graphics CSO pointers to avoid per-draw allocs/rebinds */
+   /* rodin: cached rasterizer CSOs and last-bound graphics CSO/state to avoid per-draw allocs/rebinds */
    struct rwa_rast_entry rast_cache[RWA_RAST_CACHE_SIZE];
    unsigned rast_count;
    void *bound_rast, *bound_blend, *bound_dsa, *bound_velem, *bound_vs, *bound_fs;
+   bool vp_valid, sc_valid, sr_valid, vb_valid;
+   struct pipe_viewport_state bound_vp;
+   struct pipe_scissor_state bound_sc;
+   struct pipe_stencil_ref bound_sr;
+   struct pipe_vertex_buffer bound_vbs[PIPE_MAX_ATTRIBS];
+   unsigned bound_nvb;
+   struct rwa_stage_cache stage_cache[2];
+   struct stage_bind scratch_bind[2];
 };
 
 /* rwa_draw_wait: whether a draw or compute dispatch waits for the GPU before returning (the default) */
@@ -102,6 +141,59 @@ rwa_reset_bound_state(struct rwa_device *device)
    device->bound_velem = NULL;
    device->bound_vs = NULL;
    device->bound_fs = NULL;
+   device->vp_valid = false;
+   device->sc_valid = false;
+   device->sr_valid = false;
+   device->vb_valid = false;
+   device->stage_cache[0].valid = false;
+   device->stage_cache[1].valid = false;
+}
+
+static void
+rwa_unbind_graphics_resources(struct rwa_device *device)
+{
+   if (!device || !device->pipe)
+      return;
+   struct pipe_context *pipe = device->pipe;
+   static const mesa_shader_stage stages[2] = { MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT };
+   for (unsigned s = 0; s < 2; s++) {
+      struct rwa_stage_cache *c = &device->stage_cache[s];
+      if (c->num_sb) {
+         pipe->set_shader_buffers(pipe, stages[s], 0, c->num_sb, NULL, 0);
+         memset(c->sb, 0, c->num_sb * sizeof(c->sb[0]));
+         c->num_sb = 0;
+         c->sb_writable = 0;
+      }
+      if (c->num_cb) {
+         for (unsigned i = 0; i < c->num_cb; i++)
+            if (c->cb[i].buffer || c->cb[i].user_buffer)
+               pipe->set_constant_buffer(pipe, stages[s], i, NULL);
+         memset(c->cb, 0, c->num_cb * sizeof(c->cb[0]));
+         c->num_cb = 0;
+      }
+      if (c->num_views) {
+         pipe->set_sampler_views(pipe, stages[s], 0, 0, c->num_views, NULL);
+         memset(c->views, 0, c->num_views * sizeof(c->views[0]));
+         c->num_views = 0;
+      }
+      if (c->num_images) {
+         pipe->set_shader_images(pipe, stages[s], 0, 0, c->num_images, NULL);
+         memset(c->images, 0, c->num_images * sizeof(c->images[0]));
+         c->num_images = 0;
+      }
+      if (c->num_samplers) {
+         pipe->bind_sampler_states(pipe, stages[s], 0, c->num_samplers, NULL);
+         memset(c->samplers, 0, c->num_samplers * sizeof(c->samplers[0]));
+         c->num_samplers = 0;
+      }
+      c->valid = false;
+   }
+   if (device->bound_nvb) {
+      pipe->set_vertex_buffers(pipe, 0, NULL);
+      memset(device->bound_vbs, 0, device->bound_nvb * sizeof(device->bound_vbs[0]));
+      device->bound_nvb = 0;
+   }
+   rwa_reset_bound_state(device);
 }
 
 static void *
@@ -852,6 +944,7 @@ rwa_device_close(struct rwa_device *device)
 {
    if (!device)
       return;
+   rwa_unbind_graphics_resources(device);
    if (device->bound_rast) {
       device->pipe->bind_rasterizer_state(device->pipe, NULL);
       device->bound_rast = NULL;
@@ -935,6 +1028,7 @@ rwa_buffer_destroy(struct rwa_buffer *buffer)
 {
    if (!buffer)
       return;
+   rwa_unbind_graphics_resources(buffer->device);
    struct pipe_context *pipe = buffer->device->pipe;
    pipe_buffer_unmap(pipe, buffer->xfer);
    pipe_resource_reference(&buffer->res, NULL);
@@ -1742,7 +1836,7 @@ int
 rwa_finish(struct rwa_device *device, char *why, size_t why_size)
 {
    surfaces_write(device);
-   rwa_reset_bound_state(device);
+   rwa_unbind_graphics_resources(device);
    return wait_for_gpu(device, "outstanding work", why, why_size);
 }
 
@@ -1752,7 +1846,7 @@ rwa_submit(struct rwa_device *device, void **out, char *why, size_t why_size)
    struct pipe_fence_handle *fence = NULL;
    int64_t t0 = os_time_get_nano();
    surfaces_write(device);
-   rwa_reset_bound_state(device);
+   rwa_unbind_graphics_resources(device);
    device->pipe->flush(device->pipe, &fence, 0);
    finish_ms[0] += (os_time_get_nano() - t0) / 1e6;
    if (!fence) {
@@ -2075,6 +2169,7 @@ rwa_texture_destroy(struct rwa_texture *texture)
 {
    if (!texture)
       return;
+   rwa_unbind_graphics_resources(texture->device);
    pipe_sampler_view_reference(&texture->view, NULL);
    pipe_resource_reference(&texture->res, NULL);
    surface_leave(texture);
@@ -2373,6 +2468,7 @@ rwa_sampler_destroy(struct rwa_sampler *sampler)
 {
    if (!sampler)
       return;
+   rwa_unbind_graphics_resources(sampler->device);
    if (sampler->cso)
       sampler->device->pipe->delete_sampler_state(sampler->device->pipe, sampler->cso);
    if (sampler->cmp_cso)
@@ -3051,21 +3147,32 @@ link_varyings(nir_shader *vs, nir_shader *fs, char *why, size_t why_size)
    return true;
 }
 
-/* One stage's resources as the draw binds them: the buffers, the constant buffers, the views,
- * the images and the samplers, at the indices the function declares. */
-struct stage_bind {
-   struct pipe_resource *realigned[PIPE_MAX_CONSTANT_BUFFERS]; /* UBO copies made for a Metal offset off the GPU's alignment */
-   struct pipe_shader_buffer sb[PIPE_MAX_SHADER_BUFFERS];
-   unsigned num_sb, writable;
-   struct pipe_constant_buffer cb[PIPE_MAX_CONSTANT_BUFFERS];
-   unsigned num_cb;
-   struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
-   unsigned num_views;
-   struct pipe_image_view images[PIPE_MAX_SHADER_IMAGES];
-   unsigned num_images;
-   void *samplers[PIPE_MAX_SAMPLERS];
-   unsigned num_samplers;
-};
+static void
+clear_stage_bind(struct stage_bind *st)
+{
+   if (st->num_sb) {
+      memset(st->sb, 0, st->num_sb * sizeof(st->sb[0]));
+      st->num_sb = 0;
+      st->writable = 0;
+   }
+   if (st->num_cb) {
+      memset(st->cb, 0, st->num_cb * sizeof(st->cb[0]));
+      memset(st->realigned, 0, st->num_cb * sizeof(st->realigned[0]));
+      st->num_cb = 0;
+   }
+   if (st->num_views) {
+      memset(st->views, 0, st->num_views * sizeof(st->views[0]));
+      st->num_views = 0;
+   }
+   if (st->num_images) {
+      memset(st->images, 0, st->num_images * sizeof(st->images[0]));
+      st->num_images = 0;
+   }
+   if (st->num_samplers) {
+      memset(st->samplers, 0, st->num_samplers * sizeof(st->samplers[0]));
+      st->num_samplers = 0;
+   }
+}
 
 /* A graphics function's resources that this slice does not bind are refused at create, not at draw:
  * the constant table, threadgroup memory, argument buffers, and constexpr samplers. */
@@ -3099,7 +3206,7 @@ bind_render_stage(struct rwa_device *device, const struct air_shader_info *info,
                   const char *name, char *why, size_t why_size)
 {
    struct pipe_context *pipe = device->pipe;
-   memset(out, 0, sizeof(*out));
+   clear_stage_bind(out);
    if (cdata) {
       out->cb[AIR_CONSTANT_DATA_UBO] = (struct pipe_constant_buffer){ .buffer = cdata,
                                                                       .buffer_size = info->constant_data_size };
@@ -3267,18 +3374,86 @@ bind_render_stage(struct rwa_device *device, const struct air_shader_info *info,
 }
 
 static void
-apply_stage(struct pipe_context *pipe, mesa_shader_stage stage, struct stage_bind *st)
+apply_stage_cached(struct rwa_device *device, unsigned idx, mesa_shader_stage stage, struct stage_bind *st)
 {
-   if (st->num_sb)
-      pipe->set_shader_buffers(pipe, stage, 0, st->num_sb, st->sb, st->writable);
-   for (unsigned i = 0; i < st->num_cb; i++)
-      pipe->set_constant_buffer(pipe, stage, i, st->cb[i].buffer || st->cb[i].user_buffer ? &st->cb[i] : NULL);
-   if (st->num_views)
-      pipe->set_sampler_views(pipe, stage, 0, st->num_views, 0, st->views);
-   if (st->num_images)
-      pipe->set_shader_images(pipe, stage, 0, st->num_images, 0, st->images);
-   if (st->num_samplers)
-      pipe->bind_sampler_states(pipe, stage, 0, st->num_samplers, st->samplers);
+   struct pipe_context *pipe = device->pipe;
+   struct rwa_stage_cache *c = &device->stage_cache[idx];
+
+   if (!c->valid || st->num_sb != c->num_sb || st->writable != c->sb_writable ||
+       (st->num_sb && memcmp(st->sb, c->sb, st->num_sb * sizeof(st->sb[0])) != 0)) {
+      if (st->num_sb) {
+         pipe->set_shader_buffers(pipe, stage, 0, st->num_sb, st->sb, st->writable);
+         memcpy(c->sb, st->sb, st->num_sb * sizeof(st->sb[0]));
+      }
+      if (c->num_sb > st->num_sb) {
+         pipe->set_shader_buffers(pipe, stage, st->num_sb, c->num_sb - st->num_sb, NULL, 0);
+         memset(&c->sb[st->num_sb], 0, (c->num_sb - st->num_sb) * sizeof(c->sb[0]));
+      }
+      c->num_sb = st->num_sb;
+      c->sb_writable = st->writable;
+   }
+
+   unsigned ncb = MAX2(st->num_cb, c->num_cb);
+   for (unsigned i = 0; i < ncb; i++) {
+      const struct pipe_constant_buffer *nw = i < st->num_cb ? &st->cb[i] : NULL;
+      bool has_new = nw && (nw->buffer || nw->user_buffer);
+      bool has_old = i < c->num_cb && (c->cb[i].buffer || c->cb[i].user_buffer);
+      if (c->valid && !has_new && !has_old)
+         continue;
+      if (c->valid && has_new && has_old &&
+          nw->user_buffer == NULL && c->cb[i].user_buffer == NULL &&
+          nw->buffer == c->cb[i].buffer &&
+          nw->buffer_offset == c->cb[i].buffer_offset &&
+          nw->buffer_size == c->cb[i].buffer_size)
+         continue;
+      pipe->set_constant_buffer(pipe, stage, i, has_new ? nw : NULL);
+      if (has_new)
+         c->cb[i] = *nw;
+      else
+         memset(&c->cb[i], 0, sizeof(c->cb[i]));
+   }
+   c->num_cb = st->num_cb;
+
+   if (!c->valid || st->num_views != c->num_views ||
+       (st->num_views && memcmp(st->views, c->views, st->num_views * sizeof(st->views[0])) != 0)) {
+      unsigned unbind = c->num_views > st->num_views ? c->num_views - st->num_views : 0;
+      if (st->num_views || unbind)
+         pipe->set_sampler_views(pipe, stage, 0, st->num_views, unbind, st->num_views ? st->views : NULL);
+      if (st->num_views)
+         memcpy(c->views, st->views, st->num_views * sizeof(st->views[0]));
+      if (unbind)
+         memset(&c->views[st->num_views], 0, unbind * sizeof(c->views[0]));
+      c->num_views = st->num_views;
+   }
+
+   if (!c->valid || st->num_images != c->num_images ||
+       (st->num_images && memcmp(st->images, c->images, st->num_images * sizeof(st->images[0])) != 0)) {
+      unsigned unbind = c->num_images > st->num_images ? c->num_images - st->num_images : 0;
+      if (st->num_images || unbind)
+         pipe->set_shader_images(pipe, stage, 0, st->num_images, unbind, st->num_images ? st->images : NULL);
+      if (st->num_images)
+         memcpy(c->images, st->images, st->num_images * sizeof(st->images[0]));
+      if (unbind)
+         memset(&c->images[st->num_images], 0, unbind * sizeof(c->images[0]));
+      c->num_images = st->num_images;
+   }
+
+   if (!c->valid || st->num_samplers != c->num_samplers ||
+       (st->num_samplers && memcmp(st->samplers, c->samplers, st->num_samplers * sizeof(st->samplers[0])) != 0)) {
+      unsigned ns = MAX2(st->num_samplers, c->num_samplers);
+      if (ns) {
+         void *tmp[PIPE_MAX_SAMPLERS];
+         for (unsigned i = 0; i < ns; i++)
+            tmp[i] = i < st->num_samplers ? st->samplers[i] : NULL;
+         pipe->bind_sampler_states(pipe, stage, 0, ns, tmp);
+      }
+      if (st->num_samplers)
+         memcpy(c->samplers, st->samplers, st->num_samplers * sizeof(st->samplers[0]));
+      if (c->num_samplers > st->num_samplers)
+         memset(&c->samplers[st->num_samplers], 0, (c->num_samplers - st->num_samplers) * sizeof(c->samplers[0]));
+      c->num_samplers = st->num_samplers;
+   }
+   c->valid = true;
 }
 
 /* rodin: a pass's load actions, the framebuffer bound: panfrost clears in the tile buffer when the batch has no draw
@@ -3323,18 +3498,19 @@ clear_bound(struct rwa_device *device, struct pipe_context *pipe, const struct r
 }
 
 static void
-release_stage(struct pipe_context *pipe, mesa_shader_stage stage, const struct stage_bind *st)
+release_ephemeral_stage(struct rwa_device *device, unsigned idx, mesa_shader_stage stage, struct stage_bind *st)
 {
-   if (st->num_sb)
-      pipe->set_shader_buffers(pipe, stage, 0, st->num_sb, NULL, 0);
-   for (unsigned i = 0; i < st->num_cb; i++)
-      pipe->set_constant_buffer(pipe, stage, i, NULL);
-   if (st->num_views)
-      pipe->set_sampler_views(pipe, stage, 0, 0, st->num_views, NULL);
-   if (st->num_images)
-      pipe->set_shader_images(pipe, stage, 0, 0, st->num_images, NULL);
-   if (st->num_samplers)
-      pipe->bind_sampler_states(pipe, stage, 0, st->num_samplers, NULL);
+   struct pipe_context *pipe = device->pipe;
+   struct rwa_stage_cache *c = &device->stage_cache[idx];
+   for (unsigned i = 0; i < st->num_cb; i++) {
+      if (st->cb[i].user_buffer || st->realigned[i]) {
+         pipe->set_constant_buffer(pipe, stage, i, NULL);
+         if (i < c->num_cb)
+            memset(&c->cb[i], 0, sizeof(c->cb[i]));
+         pipe_resource_reference(&st->realigned[i], NULL);
+      }
+   }
+   clear_stage_bind(st);
 }
 
 /* A one-level view of a texture for a colour or depth attachment. This Gallium has no surface
@@ -3896,7 +4072,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
    struct rwa_device *device = render->device;
    struct pipe_context *pipe = device->pipe;
    struct pipe_surface cs[8] = { 0 }, zs = { 0 };
-   struct stage_bind vst, fst;
+   struct stage_bind *vst = &device->scratch_bind[0], *fst = &device->scratch_bind[1];
    bool vbound = false, fbound = false;
    enum mesa_prim prim;
    unsigned index_size = 0;
@@ -3973,7 +4149,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
 
    struct pipe_viewport_state vp = { 0 };
    viewport_for(draw, w, h, &vp);
-   pipe->set_viewport_states(pipe, 0, 1, &vp);
    struct pipe_scissor_state sc = { .minx = 0, .miny = 0, .maxx = w, .maxy = h };
    if (draw->scissor) {
       sc.minx = MIN2(draw->scissor[0], w);
@@ -3989,7 +4164,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
    }
    /* the load actions run before the draw, as Metal's do at the start of the pass */
    clear_bound(device, pipe, draw, cs, &zs, &sc);
-   pipe->set_scissor_states(pipe, 0, 1, &sc);
+   if (!device->vp_valid || memcmp(&device->bound_vp, &vp, sizeof(vp)) != 0) {
+      pipe->set_viewport_states(pipe, 0, 1, &vp);
+      device->bound_vp = vp;
+      device->vp_valid = true;
+   }
+   if (!device->sc_valid || memcmp(&device->bound_sc, &sc, sizeof(sc)) != 0) {
+      pipe->set_scissor_states(pipe, 0, 1, &sc);
+      device->bound_sc = sc;
+      device->sc_valid = true;
+   }
 
    if (device->bound_blend != render->blend) {
       pipe->bind_blend_state(pipe, render->blend);
@@ -4000,8 +4184,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
       pipe->bind_depth_stencil_alpha_state(pipe, dsa);
       device->bound_dsa = dsa;
    }
-   pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){
-      .ref_value = { (uint8_t)draw->stencil_reference[0], (uint8_t)draw->stencil_reference[1] } });
+   struct pipe_stencil_ref sr = {
+      .ref_value = { (uint8_t)draw->stencil_reference[0], (uint8_t)draw->stencil_reference[1] }
+   };
+   if (!device->sr_valid || sr.ref_value[0] != device->bound_sr.ref_value[0] ||
+       sr.ref_value[1] != device->bound_sr.ref_value[1]) {
+      pipe->set_stencil_ref(pipe, sr);
+      device->bound_sr = sr;
+      device->sr_valid = true;
+   }
 
    /* rodin: look up or cache the rasterizer CSO instead of allocating/freeing one on every draw */
    struct pipe_rasterizer_state rst = { 0 };
@@ -4036,8 +4227,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
       device->bound_rast = rast;
    }
 
-   struct pipe_vertex_buffer vbs[PIPE_MAX_ATTRIBS] = { 0 };
+   struct pipe_vertex_buffer vbs[PIPE_MAX_ATTRIBS];
    unsigned nvb = MIN2(draw->vertex_stream_count, (unsigned)PIPE_MAX_ATTRIBS);
+   if (nvb)
+      memset(vbs, 0, nvb * sizeof(vbs[0]));
    for (unsigned k = 0; k < nvb; k++) {
       const struct rwa_vertex_stream *s = &draw->vertex_streams[k];
       if (!s->buffer)
@@ -4045,7 +4238,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
       vbs[k].buffer.resource = s->buffer->res;
       vbs[k].buffer_offset = (unsigned)s->offset;
    }
-   pipe->set_vertex_buffers(pipe, nvb, vbs);
+   if (!device->vb_valid || nvb != device->bound_nvb ||
+       (nvb && memcmp(vbs, device->bound_vbs, nvb * sizeof(vbs[0])) != 0)) {
+      pipe->set_vertex_buffers(pipe, nvb, nvb ? vbs : NULL);
+      if (nvb)
+         memcpy(device->bound_vbs, vbs, nvb * sizeof(vbs[0]));
+      if (device->bound_nvb > nvb)
+         memset(&device->bound_vbs[nvb], 0, (device->bound_nvb - nvb) * sizeof(device->bound_vbs[0]));
+      device->bound_nvb = nvb;
+      device->vb_valid = true;
+   }
    if (device->bound_velem != render->velem) {
       pipe->bind_vertex_elements_state(pipe, render->velem);
       device->bound_velem = render->velem;
@@ -4054,39 +4256,39 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
    if (bind_render_stage(device, &render->vinfo, &draw->vertex, render->vs_shadow, render->inline_cso[0], render->cdata[0],
                          render->reach[0],
                          draw->vertex_buffer_table, draw->vertex_buffer_table_count,
-                         &vst, "the vertex function", why, why_size) < 0)
+                         vst, "the vertex function", why, why_size) < 0)
       goto out;
    vbound = true;
    if (bind_render_stage(device, &render->finfo, &draw->fragment, render->fs_shadow, render->inline_cso[1], render->cdata[1],
                          render->reach[1],
                          draw->fragment_buffer_table, draw->fragment_buffer_table_count,
-                         &fst, "the fragment function", why, why_size) < 0)
+                         fst, "the fragment function", why, why_size) < 0)
       goto out;
    fbound = true;
    /* the vertex stage's base instance, as a user buffer at AIR_SYSVAL_UBO for this draw only */
    unsigned sysval_vs[AIR_SYSVAL_BYTES / 4] = { draw->base_instance };
    if (render->sysval_used[0]) {   /* only a vertex function that reads a sysval binds the table */
-      if (vst.cb[AIR_SYSVAL_UBO].buffer) {
+      if (vst->cb[AIR_SYSVAL_UBO].buffer) {
          say(why, why_size, "%s binds a constant buffer at index %u, where the system values are",
              "the vertex function", AIR_SYSVAL_UBO);
          goto out;
       }
-      vst.cb[AIR_SYSVAL_UBO].user_buffer = sysval_vs;
-      vst.cb[AIR_SYSVAL_UBO].buffer_size = AIR_SYSVAL_BYTES;
-      vst.num_cb = MAX2(vst.num_cb, AIR_SYSVAL_UBO + 1);
+      vst->cb[AIR_SYSVAL_UBO].user_buffer = sysval_vs;
+      vst->cb[AIR_SYSVAL_UBO].buffer_size = AIR_SYSVAL_BYTES;
+      vst->num_cb = MAX2(vst->num_cb, AIR_SYSVAL_UBO + 1);
    }
    if (render->sysval_used[1]) {
-      if (fst.cb[AIR_SYSVAL_UBO].buffer) {
+      if (fst->cb[AIR_SYSVAL_UBO].buffer) {
          say(why, why_size, "%s binds a constant buffer at index %u, where the system values are",
              "the fragment function", AIR_SYSVAL_UBO);
          goto out;
       }
-      fst.cb[AIR_SYSVAL_UBO].user_buffer = sysval_vs;
-      fst.cb[AIR_SYSVAL_UBO].buffer_size = AIR_SYSVAL_BYTES;
-      fst.num_cb = MAX2(fst.num_cb, AIR_SYSVAL_UBO + 1);
+      fst->cb[AIR_SYSVAL_UBO].user_buffer = sysval_vs;
+      fst->cb[AIR_SYSVAL_UBO].buffer_size = AIR_SYSVAL_BYTES;
+      fst->num_cb = MAX2(fst->num_cb, AIR_SYSVAL_UBO + 1);
    }
-   apply_stage(pipe, MESA_SHADER_VERTEX, &vst);
-   apply_stage(pipe, MESA_SHADER_FRAGMENT, &fst);
+   apply_stage_cached(device, 0, MESA_SHADER_VERTEX, vst);
+   apply_stage_cached(device, 1, MESA_SHADER_FRAGMENT, fst);
    if (device->bound_vs != render->vs_cso) {
       pipe->bind_vs_state(pipe, render->vs_cso);
       device->bound_vs = render->vs_cso;
@@ -4129,14 +4331,18 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *wh
 
 out:
    if (vbound) {
-      release_stage(pipe, MESA_SHADER_VERTEX, &vst);
-      for (unsigned i = 0; i < PIPE_MAX_CONSTANT_BUFFERS; i++)
-         pipe_resource_reference(&vst.realigned[i], NULL);
+      release_ephemeral_stage(device, 0, MESA_SHADER_VERTEX, vst);
+   } else {
+      for (unsigned i = 0; i < vst->num_cb; i++)
+         pipe_resource_reference(&vst->realigned[i], NULL);
+      clear_stage_bind(vst);
    }
    if (fbound) {
-      release_stage(pipe, MESA_SHADER_FRAGMENT, &fst);
-      for (unsigned i = 0; i < PIPE_MAX_CONSTANT_BUFFERS; i++)
-         pipe_resource_reference(&fst.realigned[i], NULL);
+      release_ephemeral_stage(device, 1, MESA_SHADER_FRAGMENT, fst);
+   } else {
+      for (unsigned i = 0; i < fst->num_cb; i++)
+         pipe_resource_reference(&fst->realigned[i], NULL);
+      clear_stage_bind(fst);
    }
    if (pipe_leave)
       pipe_leave();

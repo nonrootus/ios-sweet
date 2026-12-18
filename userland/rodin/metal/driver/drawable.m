@@ -440,10 +440,19 @@ static const struct rwd_format rwd_formats[] = {
 	 * a picture written where nobody looks -- MercuryPoster's wallpaper, black (run glass34). */
 	{  13, 0, 1, 0, "MTLPixelFormatR8Uint" },
 	{  23, 0, 2, 0, "MTLPixelFormatR16Uint" },
+	{  24, 0, 2, 0, "MTLPixelFormatR16Sint" },
 	{  53, 0, 4, 0, "MTLPixelFormatR32Uint" },
 	{  54, 0, 4, 0, "MTLPixelFormatR32Sint" },
+	{  63, 0, 4, 0, "MTLPixelFormatRG16Uint" },
+	{  64, 0, 4, 0, "MTLPixelFormatRG16Sint" },
+	{  73, 0, 4, 0, "MTLPixelFormatRGBA8Uint" },
+	{  74, 0, 4, 0, "MTLPixelFormatRGBA8Sint" },
 	{ 103, 0, 8, 0, "MTLPixelFormatRG32Uint" },
+	{ 104, 0, 8, 0, "MTLPixelFormatRG32Sint" },
 	{ 113, 0, 8, 0, "MTLPixelFormatRGBA16Uint" },
+	{ 114, 0, 8, 0, "MTLPixelFormatRGBA16Sint" },
+	{ 123, 0, 16, 0, "MTLPixelFormatRGBA32Uint" },
+	{ 124, 0, 16, 0, "MTLPixelFormatRGBA32Sint" },
 	{ 550, 'b3a8', 4, 1, "a ten-bit XR format" },
 	{ 551, 'b3a8', 4, 1, "a ten-bit XR format" },
 	{ 552, 'w40a', 4, 1, "a ten-bit XR format" },
@@ -646,7 +655,7 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 		 */
 		return NULL;
 	}
-	if (surface.width != want->width || surface.height != want->height) {
+	if (surface.height != want->height || (fourcc != 0 && surface.width != want->width)) {
 		rwd_say(why, why_size, "surface %u is %ux%u and the descriptor asks for %ux%u",
 		    id, surface.width, surface.height, want->width, want->height);
 		return NULL;
@@ -682,11 +691,24 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 				have = sizes[i].bytes;
 			}
 		}
-		if (have != bytes_per_pixel) {
-			rwd_say(why, why_size, "surface %u is '%c%c%c%c' (%u bytes a pixel, 0 for unknown), and "
-			    "Metal format %u is a view of %u-byte pixels", id, (char)(surface.pixelFormat >> 24),
-			    (char)(surface.pixelFormat >> 16), (char)(surface.pixelFormat >> 8),
-			    (char)surface.pixelFormat, have, want->pixel_format, bytes_per_pixel);
+		int packed_ok = 0;
+		if (have != 0) {
+			if (have == bytes_per_pixel && surface.width == want->width) {
+				packed_ok = 1;
+			} else if (bytes_per_pixel > have && (bytes_per_pixel % have) == 0) {
+				unsigned ratio = bytes_per_pixel / have;
+				if ((uint64_t)want->width * bytes_per_pixel <= surface.rowBytes &&
+				    (uint64_t)want->width * ratio <= (uint64_t)surface.width + ratio) {
+					packed_ok = 1;
+				}
+			}
+		}
+		if (!packed_ok) {
+			rwd_say(why, why_size, "surface %u is %ux%u '%c%c%c%c' (%u bytes a pixel, row %u), and "
+			    "Metal format %u asks for %ux%u of %u-byte pixels", id, surface.width, surface.height,
+			    (char)(surface.pixelFormat >> 24), (char)(surface.pixelFormat >> 16),
+			    (char)(surface.pixelFormat >> 8), (char)surface.pixelFormat, have, surface.rowBytes,
+			    want->pixel_format, want->width, want->height, bytes_per_pixel);
 			return NULL;
 		}
 	} else if (surface.pixelFormat != fourcc) {

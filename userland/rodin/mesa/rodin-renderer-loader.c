@@ -406,7 +406,15 @@ load_rodin_renderer(void)
 	bool requested = strstr(bootargs, "sweetcagpu=1") != NULL;
 	if (name && strcmp(name, "SpringBoard") == 0) {
 		if (requested) {
-			ci_on_cpu();
+			bool force_cpu = bootarg("sweetcicpu", value, sizeof(value)) && strcmp(value, "1") == 0;
+			bool metal_on = bootarg("rodinmetal", value, sizeof(value)) &&
+			    (strcmp(value, "3") == 0 || strcmp(value, "4") == 0);
+			bool sb_has_metal = metal_on && (!strstr(bootargs, "metal_procs=") || strstr(bootargs, "SpringBoard") != NULL);
+			if (force_cpu || !sb_has_metal) {
+				ci_on_cpu();
+			} else {
+				fputs("RODIN CA: SpringBoard CoreImage using Metal (sweetcicpu=1 for CPU)\n", stderr);
+			}
 			int value = 0;
 			size_t size = sizeof(value);
 			if (sysctlbyname("kern.rodin_torch", &value, &size, NULL, 0) == 0) {

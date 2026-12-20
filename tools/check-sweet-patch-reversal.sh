@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0412-rodin-fps-dvfsrc-chg3a-vib-photos.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0411-rodin-audio-s24le-etdm-fs1958.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0410-rodin-audio-hal-park-and-i2c6.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0409-rodin-audio-wallpapers-fps.patch"
@@ -644,3 +645,9 @@ git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0411-rodin-audio-s24le-etdm-
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0411-rodin-audio-s24le-etdm-fs1958.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN AUDIO: FS19XX 0x%02x cold-init r14=0x%04x' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'rodin_audio_headroom' > /dev/null
+# 0412 fixes core-7 render-thread binding and DVFSRC 6378/3094/1542 scaling, adds 3000 mA MT6375 AICR+ICHG fast charge, SiH6887 haptics, Nagram surface wrap fallbacks, and idle/thermal reductions.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0412-rodin-fps-dvfsrc-chg3a-vib-photos.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0412-rodin-fps-dvfsrc-chg3a-vib-photos.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN VIB: I2C0' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'rodin_chg_ma' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'bound to core %u (cpu %d) after %u submits' > /dev/null

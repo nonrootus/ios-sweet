@@ -1,0 +1,889 @@
+From e8a160fe2bfd19a9b716996665cc3526d0b799ee Mon Sep 17 00:00:00 2001
+From: z90179002 <z90179002@gmail.com>
+Date: Sun, 20 Dec 2026 19:40:41 +0500
+Subject: [PATCH] 0412 rodin: 120Hz core7 bind + DVFSRC 6378/3094/1542 scaling,
+ 3A MT6375 fast charge, SiH6887 haptics, Nagram surface wrap, thermal/idle
+ tuning
+
+---
+ bsd/dev/rodin_input.c                 | 370 +++++++++++++++++++++-----
+ bsd/kern/kern_exec.c                  |   9 +-
+ iokit/Kernel/arm/RodinMali.cpp        |  44 ++-
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  37 ++-
+ iokit/Kernel/arm/SweetKeyStore.cpp    |  14 +-
+ iokit/Kernel/arm/SweetSurface.cpp     |  87 ++++--
+ osfmk/kern/rodin_top.c                |   7 +-
+ 7 files changed, 464 insertions(+), 104 deletions(-)
+
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index b398dc9..f2b5adb 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -1334,13 +1334,13 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 	}
+ 	for (;;) {
+ 		if (__atomic_load_n(&rodin_display_off, __ATOMIC_RELAXED)) {
+-			rodin_wait_ms(50);
++			rodin_wait_ms(80);
+ 			got = false;
+ 			continue;
+ 		}
+-		/* 0368: the chip makes a frame every 7.4 ms (135 Hz). 0408: sleep 6 ms after a frame (was 3 ms) to skip
+-		 * 3-4 wasted PIO SPI polls per touch frame while preserving full 135 Hz cadence; untouched >2 s: 18 ms. */
+-		rodin_wait_ms(frames - last_touch > 250 ? 18 : (got ? 6 : 1));
++		/* 0368: the chip makes a frame every 7.4 ms (135 Hz). 0412: sleep 7 ms after a frame to match the
++		 * 7.41 ms hardware scan period without extra 1 ms PIO polls; untouched >1 s: 24 ms. */
++		rodin_wait_ms(frames - last_touch > 120 ? 24 : (got ? 7 : 1));
+ 		got = false;
+ 		polls++;
+ 		if (frames - rep_frames >= 500 && reports < 120) {
+@@ -1463,6 +1463,9 @@ rodin_thp_loop(int flip, int layout, int32_t thr_min)
+ 		maxneg = MIN(maxneg, fneg);
+ 		thr = MAX(thr_min, 2 * noise16 / 16);
+ 		int32_t famp = MAX(fpos, -fneg);
++		if (famp > thr) {
++			last_touch = frames;
++		}
+ 		if (evdumps < nev && famp > 2 * thr && polls - last_ev >= 125) {
+ 			last_ev = polls;
+ 			evdumps++;
+@@ -2061,6 +2064,221 @@ rodin_torch_sysctl SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_kern, OID_AUTO, rodin_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, rodin_torch_sysctl, "I",
+     "flashlight: 0 off, 1..4");
+ 
++/*
++ * ---- Haptics (0412): SiH6887 at 0x6b on i2c@11d00000 (I2C0), reset GPIO 22 ----
++ * Register sequence measured from HyperOS ftrace (tr1.txt VIB1 oneshot & VIB2 prebaked):
++ *   stop/standby: 0x0f=0x10, poll 0x0e==0x01, 0x04=(r04&~3)|2, 0x0f=0x08, 3 ms, 0x04=(r04&~3), read 0x02
++ *   click (mode 1..2): 0x07=gain, 0x10=0x03, 0x18=0x00, 0x6b=0xfc, 0x06=(r06&~1), 0x0f=0x01
++ *   buzz  (>=10 ms):   0x07=0x84, 0x10=0x0b, 0x18=0xf0, 0x6b=0xfc, 0x06=(r06|1),  0x0f=0x01 .. stop
++ */
++static struct rodin_i2c i2c_vib = { "I2C0", 0x11d00000u, 0x11d03000u, 0, 0, 0, 0 };
++static LCK_GRP_DECLARE(rodin_vib_grp, "rodin_vib");
++static LCK_MTX_DECLARE(rodin_vib_lock, &rodin_vib_grp);
++static int rodin_vib_chan;
++static volatile int rodin_vib_pending;
++static int rodin_vib_enabled = 1;
++
++static bool
++i2c_vib_setup(void)
++{
++	struct rodin_i2c *b = &i2c_vib;
++	if (b->state) {
++		return b->state > 0;
++	}
++	b->base = ml_io_map(b->pa, 0x1000);
++	b->gate = ml_io_map(b->gate_pa, 0x1000);
++	if (!b->base || !b->gate || !gpio) {
++		b->state = -1;
++		return false;
++	}
++	uint32_t cg = rd32(b->gate, 0xe00), bit = 1u << b->gate_bit;
++	if (cg & bit) {
++		wr32(b->gate, 0xe04, bit);
++	}
++	/* GPIO 137 (SCL0) and 138 (SDA0) are mode 1; GPIO 22 is active-high reset. */
++	bool rst_was_hi;
++	lck_mtx_lock(&rodin_gpio_mtx);
++	wr32(gpio, 0x410, (rd32(gpio, 0x410) & ~0x00000ff0u) | 0x00000110u);
++	rst_was_hi = (rd32(gpio, 0x100) & (1u << 22)) != 0 && (rd32(gpio, 0x000) & (1u << 22)) != 0;
++	if (!rst_was_hi) {
++		wr32(gpio, 0x320, rd32(gpio, 0x320) & ~0x0f000000u);
++		wr32(gpio, 0x100, rd32(gpio, 0x100) | (1u << 22));
++		wr32(gpio, 0x000, rd32(gpio, 0x000) | (1u << 22));
++	}
++	lck_mtx_unlock(&rodin_gpio_mtx);
++	if (!rst_was_hi) {
++		rodin_wait_ms(5);
++	}
++	uint16_t timing = rd16(b->base, I2C_TIMING);
++	if (!timing) {
++		static const struct { uint16_t reg, val; } set[] = {
++			{ 0x24, 0 }, { 0x0c, 0 }, { 0x50, 0x21 }, { 0x50, 0 }, { 0x34, 3 }, { 0x30, 0 }, { 0x2c, 0 },
++			{ 0x28, 0xd001 }, { 0x48, 0x202 }, { 0x90, 0 }, { 0x3c, 0 }, { 0x20, 0x23f }, { 0x30, 0 },
++			{ 0x2c, 0x166 }, { 0x10, 0x2c }, { 0x1c, 2 },
++		};
++		for (uint32_t i = 0; i < sizeof(set) / sizeof(set[0]); i++) {
++			wr16(b->base, set[i].reg, set[i].val);
++			delay(set[i].reg == 0x50 ? 50 : 1);
++		}
++	}
++	b->state = 1;
++	uint8_t chip = 0, r04 = 0, r06 = 0, r0e = 0;
++	int e = i2c_wrrd(b, 0x6b, 0x00, &chip, 1);
++	e = e ? e : i2c_wrrd(b, 0x6b, 0x04, &r04, 1);
++	e = e ? e : i2c_wrrd(b, 0x6b, 0x06, &r06, 1);
++	e = e ? e : i2c_wrrd(b, 0x6b, 0x0e, &r0e, 1);
++	printf("RODIN VIB: I2C0 cg=0x%x TIMING=0x%04x rst_hi=%u, SiH688x@0x6b id=0x%02x r04=0x%02x r06=0x%02x r0e=0x%02x (err=%d)\n",
++	    cg, rd16(b->base, I2C_TIMING), rst_was_hi ? 1u : 0u, chip, r04, r06, r0e, e);
++	if (e) {
++		b->state = -1;
++		return false;
++	}
++	return true;
++}
++
++static void
++rodin_vib_stop_locked(void)
++{
++	uint8_t st = 0, r04 = 0x6c, dummy = 0;
++	(void)i2c_wr_reg(&i2c_vib, 0x6b, 0x0f, 0x10);
++	for (int i = 0; i < 5; i++) {
++		if (i2c_wrrd(&i2c_vib, 0x6b, 0x0e, &st, 1) == 0 && (st & 0x0fu) == 0x01u) {
++			break;
++		}
++		rodin_wait_ms(2);
++	}
++	(void)i2c_wrrd(&i2c_vib, 0x6b, 0x04, &r04, 1);
++	(void)i2c_wr_reg(&i2c_vib, 0x6b, 0x04, (uint8_t)((r04 & ~0x03u) | 0x02u));
++	(void)i2c_wr_reg(&i2c_vib, 0x6b, 0x0f, 0x08);
++	rodin_wait_ms(3);
++	(void)i2c_wr_reg(&i2c_vib, 0x6b, 0x04, (uint8_t)(r04 & ~0x03u));
++	(void)i2c_wrrd(&i2c_vib, 0x6b, 0x02, &dummy, 1);
++}
++
++static void
++rodin_vib_one_locked(uint8_t wave, uint8_t loop, uint8_t gain, bool cont_loop, uint32_t dur_ms)
++{
++	static uint32_t vib_logged;
++	uint8_t r06 = 0x36, dummy = 0, st = 0;
++	rodin_vib_stop_locked();
++	int e = i2c_wr_reg(&i2c_vib, 0x6b, 0x07, gain);
++	e = e ? e : i2c_wr_reg(&i2c_vib, 0x6b, 0x10, wave);
++	e = e ? e : i2c_wr_reg(&i2c_vib, 0x6b, 0x18, loop);
++	e = e ? e : i2c_wr_reg(&i2c_vib, 0x6b, 0x6b, 0xfc);
++	(void)i2c_wrrd(&i2c_vib, 0x6b, 0x06, &r06, 1);
++	e = e ? e : i2c_wr_reg(&i2c_vib, 0x6b, 0x06, (uint8_t)(cont_loop ? (r06 | 0x01u) : (r06 & ~0x01u)));
++	(void)i2c_wrrd(&i2c_vib, 0x6b, 0x02, &dummy, 1);
++	e = e ? e : i2c_wr_reg(&i2c_vib, 0x6b, 0x0f, 0x01);
++	if (vib_logged < 6) {
++		vib_logged++;
++		rodin_wait_ms(2);
++		(void)i2c_wrrd(&i2c_vib, 0x6b, 0x0e, &st, 1);
++		printf("RODIN VIB: play wave=0x%02x loop=0x%02x gain=0x%02x dur=%u state=0x%02x (rc=%d)\n",
++		    wave, loop, gain, dur_ms, st, e);
++	}
++	if (dur_ms > 0) {
++		for (uint32_t left = dur_ms; left > 0 && __atomic_load_n(&rodin_vib_pending, __ATOMIC_ACQUIRE) == 0;) {
++			uint32_t step = left > 10 ? 10 : left;
++			rodin_wait_ms(step);
++			left -= step;
++		}
++		rodin_vib_stop_locked();
++	}
++}
++
++static void
++rodin_vib_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	rodin_wait_ms(4000);
++	lck_mtx_lock(&rodin_vib_lock);
++	(void)i2c_vib_setup();
++	lck_mtx_unlock(&rodin_vib_lock);
++	for (;;) {
++		int req = __atomic_exchange_n(&rodin_vib_pending, 0, __ATOMIC_ACQ_REL);
++		if (req == 0) {
++			(void)assert_wait((event_t)&rodin_vib_chan, THREAD_UNINT);
++			if (__atomic_load_n(&rodin_vib_pending, __ATOMIC_SEQ_CST) != 0) {
++				thread_wakeup((event_t)&rodin_vib_chan);
++			}
++			thread_block(THREAD_CONTINUE_NULL);
++			continue;
++		}
++		lck_mtx_lock(&rodin_vib_lock);
++		if (i2c_vib_setup()) {
++			if (req < 0) {
++				rodin_vib_stop_locked();
++			} else if (req == 1) {
++				rodin_vib_one_locked(0x03, 0x00, 0x54, false, 0);
++			} else if (req == 2) {
++				rodin_vib_one_locked(0x03, 0x00, 0x80, false, 0);
++			} else if (req == 3) {
++				rodin_vib_one_locked(0x03, 0x00, 0x80, false, 0);
++				lck_mtx_unlock(&rodin_vib_lock);
++				rodin_wait_ms(55);
++				lck_mtx_lock(&rodin_vib_lock);
++				if (__atomic_load_n(&rodin_vib_pending, __ATOMIC_ACQUIRE) == 0) {
++					rodin_vib_one_locked(0x03, 0x00, 0x68, false, 0);
++				}
++			} else {
++				uint32_t ms = (uint32_t)(req > 1000 ? 1000 : req);
++				rodin_vib_one_locked(0x0b, 0xf0, 0x84, true, ms);
++			}
++		}
++		lck_mtx_unlock(&rodin_vib_lock);
++	}
++}
++
++static int
++rodin_vib_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	if (!rodin_vib_enabled || i2c_vib.state < 0) {
++		return ENODEV;
++	}
++	int val = 1, changed = 0;
++	int e = sysctl_io_number(req, val, sizeof(val), &val, &changed);
++	if (e || !changed) {
++		return e;
++	}
++	if (val < 0 || val > 1000) {
++		return EINVAL;
++	}
++	int post = val == 0 ? -1 : ((val >= 4 && val < 10) ? 10 : val);
++	__atomic_store_n(&rodin_vib_pending, post, __ATOMIC_SEQ_CST);
++	thread_wakeup((event_t)&rodin_vib_chan);
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, rodin_vib, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, rodin_vib_sysctl, "I",
++    "haptics: 0 stop, 1 tick, 2 click, 3 double, 10..1000 ms");
++
++static int rodin_chg_ma = -1;
++static volatile uint32_t rodin_chg_dirty = 1;
++
++static int
++rodin_chg_ma_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	if (rodin_chg_ma < 0) {
++		rodin_chg_ma = 3000;
++		PE_parse_boot_argn("rodinchgma", &rodin_chg_ma, sizeof(rodin_chg_ma));
++	}
++	int val = rodin_chg_ma, changed = 0;
++	int e = sysctl_io_number(req, val, sizeof(val), &val, &changed);
++	if (e || !changed) {
++		return e;
++	}
++	if (val != 0 && (val < 500 || val > 3150)) {
++		return EINVAL;
++	}
++	rodin_chg_ma = val;
++	__atomic_store_n(&rodin_chg_dirty, 1u, __ATOMIC_RELEASE);
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, rodin_chg_ma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, rodin_chg_ma_sysctl, "I",
++    "MT6375 fast charge limit mA (0 off, 500..3150)");
++
+ int rodin_battery_read(unsigned *percent, unsigned *mv, int *ma, unsigned *decikelvin);
+ int rodin_battery_info(unsigned *fcc, unsigned *design, unsigned *cycles, bool *power_good);
+ 
+@@ -2131,52 +2349,69 @@ rodin_battery_read(unsigned *percent, unsigned *mv, int *ma, unsigned *decikelvi
+ 	if (previous != rodin_supply_low) {
+ 		printf("RODIN POWER: low supply %u at %u mV\n", rodin_supply_low, volt);
+ 	}
+-	/* 0405: raise MT6375 ICHG from LK's 500 mA to 1500 mA (boot-arg rodinchgma=, 0 off, max 2000)
+-	 * with a 42 C battery thermal ceiling (hysteresis back to 40 C). */
++	/* 0405/0412: raise MT6375 AICR (0x22) and ICHG (0x26) up to 3000 mA (boot-arg rodinchgma= /
++	 * sysctl kern.rodin_chg_ma, 0 off, 500..3150, keeping MIVR=4600 mV so weak USB ports auto-clamp)
++	 * with stepped battery thermal limits (<43.0 C full, 43.0-45.5 C 1800 mA, >=45.5 C 500 mA). */
+ 	{
+-		static int chg_ma = -1;
+-		static bool chg_hot;
+-		static uint8_t chg_last_code = 0xff;
+-		if (chg_ma < 0) {
+-			chg_ma = 1500;
+-			PE_parse_boot_argn("rodinchgma", &chg_ma, sizeof(chg_ma));
+-			if (chg_ma > 2000) {
+-				chg_ma = 2000;
+-			} else if (chg_ma > 0 && chg_ma < 500) {
+-				chg_ma = 500;
++		static unsigned chg_therm;
++		static uint8_t chg_last_c = 0xff, chg_last_a = 0xff;
++		if (rodin_chg_ma < 0) {
++			rodin_chg_ma = 3000;
++			PE_parse_boot_argn("rodinchgma", &rodin_chg_ma, sizeof(rodin_chg_ma));
++			if (rodin_chg_ma > 3150) {
++				rodin_chg_ma = 3150;
++			} else if (rodin_chg_ma > 0 && rodin_chg_ma < 500) {
++				rodin_chg_ma = 500;
+ 			}
+ 		}
+-		if (chg_ma > 0) {
+-			if (temp >= 3152) {
+-				chg_hot = true;
+-			} else if (temp > 0 && temp < 3132) {
+-				chg_hot = false;
++		if (__atomic_exchange_n(&rodin_chg_dirty, 0u, __ATOMIC_ACQ_REL)) {
++			chg_last_c = chg_last_a = 0xff;
++		}
++		if (rodin_chg_ma > 0) {
++			if (temp >= 3187) {
++				chg_therm = 2;
++			} else if (temp >= 3162) {
++				chg_therm = (chg_therm == 2 && temp >= 3172) ? 2 : 1;
++			} else if (temp > 0 && temp < 3147) {
++				chg_therm = 0;
++			} else if (chg_therm == 2 && temp < 3172) {
++				chg_therm = 1;
+ 			}
+-			unsigned want_ma = chg_hot ? 500u : (unsigned)chg_ma;
+-			uint8_t want_c = (uint8_t)(((want_ma - 300u) / 50u) + 6u);
+-			if (want_c != chg_last_code || batt_reads % 12 == 0) {
+-				uint8_t vid = 0, top1 = 0, ichg = 0, after = 0;
++			unsigned cap_ma = (unsigned)rodin_chg_ma;
++			unsigned want_ma = chg_therm >= 2 ? 500u : (chg_therm == 1 ? MIN(cap_ma, 1800u) : cap_ma);
++			uint8_t want_c = (uint8_t)MIN(0x3fu, ((want_ma - 300u) / 50u) + 6u);
++			uint8_t want_a = (uint8_t)MIN(0x7fu, ((want_ma - 100u) / 25u) + 2u);
++			if (want_c != chg_last_c || want_a != chg_last_a || batt_reads % 12 == 0) {
++				uint8_t vid = 0, top1 = 0, aicr = 0, ichg = 0, after_a = 0, after_c = 0;
+ 				lck_mtx_lock(&rodin_i2c5_lock);
+ 				if (i2c_bus_ready(&i2c_chg) &&
+ 				    i2c_wrrd(&i2c_chg, 0x34, 0x00, &vid, 1) == 0 && vid == 0x72 &&
+ 				    i2c_wrrd(&i2c_chg, 0x34, 0x20, &top1, 1) == 0 &&
+ 				    (top1 & 0x81u) == 0x81u &&
++				    i2c_wrrd(&i2c_chg, 0x34, 0x22, &aicr, 1) == 0 &&
+ 				    i2c_wrrd(&i2c_chg, 0x34, 0x26, &ichg, 1) == 0) {
+-					uint8_t cur_c = ichg & 0x3fu;
+-					if (cur_c != want_c) {
+-						uint8_t nv = (uint8_t)((ichg & 0xc0u) | want_c);
+-						int wrc = i2c_wr_reg(&i2c_chg, 0x34, 0x26, nv);
+-						(void)i2c_wrrd(&i2c_chg, 0x34, 0x26, &after, 1);
++					uint8_t cur_a = aicr & 0x7fu, cur_c = ichg & 0x3fu;
++					if (cur_c != want_c || cur_a != want_a) {
++						int wra = cur_a != want_a
++						    ? i2c_wr_reg(&i2c_chg, 0x34, 0x22, (uint8_t)((aicr & 0x80u) | want_a)) : 0;
++						int wrc = cur_c != want_c
++						    ? i2c_wr_reg(&i2c_chg, 0x34, 0x26, (uint8_t)((ichg & 0xc0u) | want_c)) : 0;
++						(void)i2c_wrrd(&i2c_chg, 0x34, 0x22, &after_a, 1);
++						(void)i2c_wrrd(&i2c_chg, 0x34, 0x26, &after_c, 1);
+ 						lck_mtx_unlock(&rodin_i2c5_lock);
+ 						unsigned old_ma = cur_c >= 6 ? 300u + (cur_c - 6u) * 50u : 300u;
+-						unsigned new_ma = (after & 0x3fu) >= 6 ? 300u + ((after & 0x3fu) - 6u) * 50u : 300u;
+-						printf("RODIN CHARGER: MT6375 ICHG %u -> %u mA (reg 0x26: 0x%02x -> 0x%02x, rc=%d, dk=%u)\n",
+-						    old_ma, new_ma, ichg, after, wrc, temp);
+-						if (wrc == 0) {
+-							chg_last_code = after & 0x3fu;
++						unsigned new_ma = (after_c & 0x3fu) >= 6 ? 300u + ((after_c & 0x3fu) - 6u) * 50u : 300u;
++						unsigned old_in = cur_a >= 2 ? 100u + (cur_a - 2u) * 25u : 100u;
++						unsigned new_in = (after_a & 0x7fu) >= 2 ? 100u + ((after_a & 0x7fu) - 2u) * 25u : 100u;
++						printf("RODIN CHARGER: MT6375 ICHG %u -> %u mA, AICR %u -> %u mA (0x26: 0x%02x->0x%02x, 0x22: 0x%02x->0x%02x, rc=%d/%d, dk=%u)\n",
++						    old_ma, new_ma, old_in, new_in, ichg, after_c, aicr, after_a, wrc, wra, temp);
++						if (wrc == 0 && wra == 0) {
++							chg_last_c = after_c & 0x3fu;
++							chg_last_a = after_a & 0x7fu;
+ 						}
+ 					} else {
+-						chg_last_code = cur_c;
++						chg_last_c = cur_c;
++						chg_last_a = cur_a;
+ 						lck_mtx_unlock(&rodin_i2c5_lock);
+ 					}
+ 				} else {
+@@ -4264,23 +4499,23 @@ rodin_gpu_gov_heat(struct rodin_gpu_gov *g, int temp, uint32_t dk)
+ static uint32_t
+ rodin_gpu_gov_row(struct rodin_gpu_gov *g, int busy, bool whole)
+ {
+-	if (busy < 0 || busy > 25) {
++	if (busy < 0 || busy > 20) {
+ 		g->idle = false;
+ 		g->quiet = 0;
+ 	} else if (whole) {
+-		g->quiet = busy < 12 ? g->quiet + 1 : 0;
+-		g->idle = g->idle || g->quiet >= 3;
++		g->quiet = busy < 10 ? g->quiet + 1 : 0;
++		g->idle = g->idle || g->quiet >= 2;
+ 	}
+ 	if (g->idle) {
+-		g->row = g->goal;               /* at full speed when it wakes */
++		g->row = MIN(g->last, g->goal + 4);     /* wake at cool ~728 MHz (750 mV); ramps to goal on >72% load */
+ 		return MAX(g->cap, g->calm);
+ 	}
+-	if (busy < 0 || busy > 92) {
++	if (busy < 0 || busy > 88) {
+ 		g->row = g->goal;
+-	} else if (whole && busy > 78) {
++	} else if (whole && busy > 72) {
+ 		g->row = g->row > g->goal + 3 ? g->row - 3 : g->goal;
+-	} else if (whole && busy < 70) {
+-		g->row = MIN(g->row + 1, MAX(g->goal, 30));
++	} else if (whole && busy < 58) {
++		g->row = MIN(g->row + 2, MAX(g->goal, 32));
+ 	}
+ 	return MAX(g->cap, g->row);
+ }
+@@ -4288,19 +4523,24 @@ rodin_gpu_gov_row(struct rodin_gpu_gov *g, int busy, bool whole)
+ extern uint64_t rodin_mali_worked(void);
+ 
+ /*
+- * 0374: the DRAM's fastest gear allowed, as the vendor's dvfsrc_set_ceiling_ddr_opp (DVFSRC +0x6a8: gear + 1 in bits 7:4,
+- * bit 16 on). xnu137 asked for gear 4 (4218 Mbps) and DVFSRC ran at 8 (8533) all the time, with Vcore gear 4 (825 mV) named
+- * beside it while the PMIC gave 712.5 mV: too little by the firmware's own table. Gears up to 6 (6378) go with Vcore gear 3
+- * (725 mV) in the vendor's table of the chip before this one (mt6897), so 6 is the ceiling. On a still screen 3 (3094, LK's).
++ * 0374/0412: the DRAM's fastest gear allowed (DVFSRC +0x6a8: gear + 1 in bits 7:4, bit 16 on) and our
++ * SW_REQ3 (+0x18: DRAM gear in 15:12, Vcore level in 6:4) updated together:
++ *   active:     gear 6 (6378 Mbps, Vcore level 3 = 725 mV; proven 119.3 FPS on xnu138)
++ *   still UI:   gear 3 (3094 Mbps, Vcore level 2 = 650 mV)
++ *   screen off: gear 1 (1542 Mbps, Vcore level 1 = 600 mV)
+  */
+ #define DRAM_GEAR_MAX           6u
+ #define DRAM_GEAR_REST          3u
++#define DRAM_GEAR_OFF           1u
+ static vm_offset_t rodin_dvfsrc;                /* 0: DVFSRC does not run */
+ 
+ static void
+ rodin_dram_ceiling(uint32_t gear)
+ {
+ 	if (rodin_dvfsrc) {
++		const uint32_t vlevel = gear >= 6u ? 3u : (gear >= 3u ? 2u : 1u);
++		const uint32_t req = rd32(rodin_dvfsrc, 0x18);
++		wr32(rodin_dvfsrc, 0x18, (req & ~0xf070u) | (gear << 12) | (vlevel << 4));
+ 		const uint32_t v = rd32(rodin_dvfsrc, 0x6a8);
+ 		wr32(rodin_dvfsrc, 0x6a8, (v & ~(0xfu << 4)) | (gear + 1) << 4 | 1u << 16);
+ 	}
+@@ -4427,7 +4667,7 @@ rodin_gpu_opp_run(void)
+ 	struct rodin_gpu_gov g = { .goal = goal, .last = last, .calm = last, .cap = goal,
+ 		.tcap = goal, .row = goal };
+ 	bool was_ok = true;
+-	uint32_t row = goal, told = 0, ms = 0, temp_ms = 0, n = 0, changes = 0, idles = 0;
++	uint32_t row = goal, told = 0, ms = 0, temp_ms = 0, n = 0, changes = 0, idles = 0, cur_dram_gear = ~0u;
+ 	uint64_t worked = rodin_mali_worked(), at = mach_absolute_time(), worked5 = worked, at5 = at;
+ 	for (;;) {
+ 		const uint32_t step = g.idle ? 250 : 100;
+@@ -4445,6 +4685,7 @@ rodin_gpu_opp_run(void)
+ 		int busy = w && now > at ? (int)MIN((w - worked) * 100 / (now - at), 100) : -1;
+ 		worked = w;
+ 		at = now;
++		const bool was_idle = g.idle;
+ 		if (woke && g.idle) {
+ 			g.idle = false;
+ 			g.quiet = 0;
+@@ -4456,14 +4697,16 @@ rodin_gpu_opp_run(void)
+ 			at5 = now;
+ 			rodin_gpu_gov_heat(&g, (int)rodin_gpu_word(12), rodin_batt_dk);
+ 		}
+-		const bool was_idle = g.idle;
+ 		uint32_t want = rodin_gpu_gov_row(&g, busy, half);
+ 		if (rodin_supply_low) {
+ 			want = MAX(want, MIN(g.last, g.goal + 4));
+ 		}
+ 		idles += g.idle && !was_idle;
+-		if (g.idle != was_idle) {
+-			rodin_dram_ceiling(g.idle ? DRAM_GEAR_REST : DRAM_GEAR_MAX);
++		uint32_t want_gear = __atomic_load_n(&rodin_display_off, __ATOMIC_RELAXED)
++		    ? DRAM_GEAR_OFF : (g.idle ? DRAM_GEAR_REST : DRAM_GEAR_MAX);
++		if (rodin_dvfsrc && want_gear != cur_dram_gear) {
++			rodin_dram_ceiling(want_gear);
++			cur_dram_gear = want_gear;
+ 		}
+ 		const bool refresh_temp = temp_ms >= 4000;
+ 		const bool hw_diff = rodin_gpu_word(1) != want;
+@@ -5625,7 +5868,7 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 		bool active = __atomic_exchange_n(&rodin_ui_recent, 0, __ATOMIC_SEQ_CST) != 0;
+ 		bool touched = __atomic_exchange_n(&rodin_touch_recent, 0, __ATOMIC_ACQ_REL) != 0;
+ 		if (touched) {
+-			boost_ticks = 6;        /* 0408: 600 ms (covers flick scrolls and rapid typing) */
++			boost_ticks = 3;        /* 0412: 300 ms crisp touch boost without sustained idle heat */
+ 		} else if (boost_ticks) {
+ 			boost_ticks--;
+ 		}
+@@ -5731,7 +5974,7 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 		bool screen_off = __atomic_load_n(&rodin_display_off, __ATOMIC_RELAXED);
+ 		uint32_t cap = rodin_cpu_request(pct, hot, low, false);
+ 		if (screen_off) {
+-			cap = MIN(cap, 40u);
++			cap = MIN(cap, 25u);
+ 		}
+ 		if (cap != active_pct) {
+ 			const char *why = screen_off ? "quiet display" : (hot >= 2 ? "battery above 46 C" : hot ? "battery above 43 C" :
+@@ -5743,14 +5986,13 @@ rodin_cpufreq_thread(void *arg, wait_result_t result)
+ 		uint32_t max_pct = 0;
+ 		for (uint32_t d = 0; d < 3; d++) {
+ 			uint32_t want = rodin_cpu_load_pct(max_busy[d], cap);
+-			/* 0404/0408: keep cluster 0 fast (~1600 MHz) and cluster 1 warm (>=60%) while frames are
+-			 * presenting, and boost clusters 1-2 to 75% on touch so scroll/typing/Metal stays smooth. */
+-			if (!screen_off && d == 0 && (boost_ticks > 0 || active)) {
+-				want = MAX(want, MIN(cap, 75u));
+-			} else if (!screen_off && boost_ticks > 0 && d >= 1) {
+-				want = MAX(want, MIN(cap, 75u));
+-			} else if (!screen_off && active && d == 1) {
+-				want = MAX(want, MIN(cap, 60u));
++			/* 0412: backboardd's render thread runs on Prime Core 7 (d == 2); keep d == 2 warm (>=65%)
++			 * while frames present and let the other 7 cores scale down to actual load when untouched. */
++			if (!screen_off && boost_ticks > 0) {
++				uint32_t bfloor = d == 2 ? 80u : (d == 1 ? 65u : 60u);
++				want = MAX(want, MIN(cap, bfloor));
++			} else if (!screen_off && active && d == 2) {
++				want = MAX(want, MIN(cap, 65u));
+ 			}
+ 			if (want > cur_pct[d]) {
+ 				cur_pct[d] = want;
+@@ -6032,5 +6274,9 @@ rodin_input_init(void)
+ 	} else {
+ 		printf("RODIN KEYS: kernel_thread_start failed %d\n", kr);
+ 	}
++	PE_parse_boot_argn("rodinvib", &rodin_vib_enabled, sizeof(rodin_vib_enabled));
++	if (rodin_vib_enabled && kernel_thread_start(rodin_vib_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 4d472c7..f5781e2 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7595,12 +7595,14 @@ process_signature(proc_t p, struct image_params *imgp)
+ 				goto done;
+ 			}
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-			/* SWEET runs every iOS binary this way: one short line per exec. */
+-			printf("exec %s\n", p->p_name);
++			/* SWEET runs every iOS binary this way: rate-limit rodinnoexec refusal spam. */
+ 			if (rodin_noexec(p->p_name)) {
+ 				/* 0396: not started at all. 0397: failing here kills the new process and needs a reason
+ 				 * (xnu157 panicked: "kern_exec.c:7697 Assertion failed: signature_failure_reason != OS_REASON_NULL"). */
+-				printf("exec %s refused (rodinnoexec)\n", p->p_name);
++				static uint32_t rodin_noexec_logged;
++				if (__atomic_fetch_add(&rodin_noexec_logged, 1u, __ATOMIC_RELAXED) < 8u) {
++					printf("exec %s refused (rodinnoexec)\n", p->p_name);
++				}
+ 				signature_failure_reason = os_reason_create(OS_REASON_EXEC, EXEC_EXIT_REASON_SECURITY_POLICY);
+ 				if (signature_failure_reason != OS_REASON_NULL) {
+ 					os_reason_set_flags(signature_failure_reason,
+@@ -7609,6 +7611,7 @@ process_signature(proc_t p, struct image_params *imgp)
+ 				error = EPERM;
+ 				goto done;
+ 			}
++			printf("exec %s\n", p->p_name);
+ #else
+ 			printf("Allowing spawn of iOS binary %s since it has "
+ 			    "com.apple.private.security.no-sandbox entitlement or unentitled_ios_sim_launch "
+diff --git a/iokit/Kernel/arm/RodinMali.cpp b/iokit/Kernel/arm/RodinMali.cpp
+index c6356aa..3f27c1f 100644
+--- a/iokit/Kernel/arm/RodinMali.cpp
++++ b/iokit/Kernel/arm/RodinMali.cpp
+@@ -2461,10 +2461,14 @@ static int bind_cores = 1;
+ static void
+ bind_render_thread(void)
+ {
+-	static IOThread bound[2];
++	static struct {
++		IOThread th;
++		uint32_t subs;
++		bool bound;
++	} seen[6];
+ 	static volatile SInt32 count;
+ 	const IOThread self = IOThreadSelf();
+-	if (!bind_cores || count >= 2 || self == bound[0] || self == bound[1]) {
++	if (!bind_cores || count >= 2) {
+ 		return;
+ 	}
+ 	char name[32] = {};
+@@ -2472,11 +2476,35 @@ bind_render_thread(void)
+ 	if (strncmp(name, "backboardd", sizeof(name)) != 0) {
+ 		return;
+ 	}
+-	SInt32 k = OSIncrementAtomic(&count);
+-	if (k >= 2) {
++	int k = -1;
++	uint32_t subs = 0;
++	IOLockLock(dev_lock);
++	int slot = -1;
++	for (int i = 0; i < 6; i++) {
++		if (seen[i].th == self) {
++			slot = i;
++			break;
++		}
++		if (slot < 0 && seen[i].th == NULL) {
++			slot = i;
++		}
++	}
++	if (slot >= 0) {
++		if (seen[slot].th == NULL) {
++			seen[slot].th = self;
++		}
++		subs = ++seen[slot].subs;
++		/* Skip Mesa's one-shot device-init probe thread so CoreAnimation's real
++		 * sustained 120 Hz render thread always wins Prime Core 7 first. */
++		if (!seen[slot].bound && subs >= 8 && count < 2) {
++			seen[slot].bound = true;
++			k = OSIncrementAtomic(&count);
++		}
++	}
++	IOLockUnlock(dev_lock);
++	if (k < 0 || k >= 2) {
+ 		return;
+ 	}
+-	bound[k] = self;
+ 	const unsigned core = k == 0 ? 7 : 6;
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
+ 	for (unsigned i = 0; i < topology->num_cpus; i++) {
+@@ -2487,8 +2515,8 @@ bind_render_thread(void)
+ 		if (processor) {
+ 			rodin_thread_bind(processor);
+ 			rodin_thread_block(NULL);
+-			IOLog("RODIN MALI GPU: thread %d of %s bound to core %u (cpu %d)\n", k + 1, name, core,
+-			    topology->cpus[i].cpu_id);
++			IOLog("RODIN MALI GPU: thread %d of %s bound to core %u (cpu %d) after %u submits\n",
++			    k + 1, name, core, topology->cpus[i].cpu_id, subs);
+ 			rodin_prof_start();             /* 0354: both threads */
+ 		}
+ 		return;
+@@ -2818,7 +2846,7 @@ RodinMaliUserClient::groupSubmit(group_submit *r)
+ 		j->stream_size = qs.stream_size;
+ 		j->pass = entry.pass;
+ 		j->nsig = 0;
+-		j->given = qs.queue_index == 0 ? gpu_clock() : 0;
++		j->given = (call_stats && qs.queue_index == 0) ? gpu_clock() : 0;
+ 		const uint64_t times_va = qs.queue_index == 0 ?
+ 		    g->syncs_va + kTimesAt + (j->seqno % kMaxJobs) * kTimesSize : 0;
+ 		for (uint32_t k = 0; k < nops; k++) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d00fbee..24d31ab 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -781,21 +781,25 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		fb->fArrivals = 0;
+ 		fb->fTimer.target = 0;
+ 		fb->fRowHashValid = false;
+-		/* Fade out: halve every channel each vsync, then black, then idle. */
++		/* Clear once with write-only 64-bit stores: reading uncached fPixels 6x burned 7.4 s of CPU. */
+ 		uint32_t step = fb->fFadeStep;
+-		if (step <= 6) {
+-			fb->fFadeStep = step + 1;
++		if (step == 0) {
++			fb->fFadeStep = 7;
+ 		}
+ 		IOLockUnlock(fb->fLock);
+-		if (step <= 6) {
++		if (step == 0) {
+ 			for (uint32_t y = 0; y < fb->fHeight; y++) {
+-				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
+-				for (uint32_t x = 0; x < fb->fWidth; x++) {
+-					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
++				volatile uint64_t *row64 = (volatile uint64_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
++				uint32_t pairs = fb->fWidth / 2;
++				for (uint32_t x = 0; x < pairs; x++) {
++					row64[x] = 0;
++				}
++				if (fb->fWidth & 1u) {
++					((volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes))[fb->fWidth - 1] = 0;
+ 				}
+ 			}
+ 		}
+-		sender->setTimeoutUS(step > 6 ? 250000 : SWEET_FB_VSYNC_US);
++		sender->setTimeoutUS(250000);
+ 		return;
+ 	}
+ 	const bool due = (count % fb->fFlushTicks) == 0;
+@@ -1168,8 +1172,21 @@ AppleCLCD::presentFill(SweetSurface *s, int32_t sx, int32_t sy, int32_t dx, int3
+ 		if (skipRow) {
+ 			continue;
+ 		}
+-		memcpy((void *)(fPixels + (uint64_t)py * fRowBytes + (uint64_t)px0 * 4), fRow,
+-		    (size_t)(px1 - px0) * 4);
++		uintptr_t dstRow = fPixels + (uint64_t)py * fRowBytes + (uint64_t)px0 * 4;
++		size_t copyBytes = (size_t)(px1 - px0) * 4;
++		if (((dstRow | (uintptr_t)fRow | copyBytes) & 31u) == 0) {
++			uint64_t *d64 = (uint64_t *)dstRow;
++			const uint64_t *s64 = (const uint64_t *)fRow;
++			size_t n64 = copyBytes >> 3;
++			for (size_t k = 0; k < n64; k += 4) {
++				d64[k + 0] = s64[k + 0];
++				d64[k + 1] = s64[k + 1];
++				d64[k + 2] = s64[k + 2];
++				d64[k + 3] = s64[k + 3];
++			}
++		} else {
++			memcpy((void *)dstRow, fRow, copyBytes);
++		}
+ 	}
+ 	if (canSkip) {
+ 		fRowHashValid = true;
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index acb23b1..fd2117d 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -346,10 +346,16 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		break;
+ 	}
+ 
+-	char name[32];
+-	proc_selfname(name, sizeof(name));
+-	IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
+-	    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
++	static uint32_t aks_ok_logged, aks_err_logged;
++	bool should_log = (ret == kIOReturnSuccess)
++	    ? (__atomic_fetch_add(&aks_ok_logged, 1u, __ATOMIC_RELAXED) < 24u)
++	    : (__atomic_fetch_add(&aks_err_logged, 1u, __ATOMIC_RELAXED) < 16u);
++	if (should_log) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
++		    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
++	}
+ 	return ret;
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 487ea5f..3774f50 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -107,7 +107,7 @@ SweetSurface::kernelAddress()
+ 	}
+ 	IOLockLock(sweet_surface_lock);
+ 	if (kernelMap == NULL && memory != NULL) {
+-		kernelMap = memory->map(wrapped ? kIOMapDefaultCache : kIOMapWriteCombineCache);
++		kernelMap = memory->map(wrapped ? mapCache : kIOMapWriteCombineCache);
+ 	}
+ 	IOLockUnlock(sweet_surface_lock);
+ 	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() + (wrapped ? wrapDelta : 0) : 0;
+@@ -721,24 +721,72 @@ IOSurfaceRootUserClient::wrapClient(uint32_t selector, IOExternalMethodArguments
+ 	}
+ 	uint64_t first = trunc_page_64(address);
+ 	uint64_t length = round_page_64(address + size) - first;
++	IOOptionBits mapOpts = kIOMapDefaultCache;
+ 	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(first, length, kIODirectionInOut, fTask);
++	if (md != NULL && md->prepare() != kIOReturnSuccess) {
++		md->release();
++		md = NULL;
++	}
++	/* Read-only client pages (CoreAnimation Mach OOL Shmem / mmap image buffers): wire with kIODirectionOut. */
+ 	if (md == NULL) {
+-		return kIOReturnNoMemory;
++		md = IOMemoryDescriptor::withAddressRange(first, length, kIODirectionOut, fTask);
++		if (md != NULL && md->prepare() != kIOReturnSuccess) {
++			md->release();
++			md = NULL;
++		} else if (md != NULL) {
++			mapOpts = kIOMapDefaultCache | kIOMapReadOnly;
++		}
+ 	}
+-	if (md->prepare() != kIOReturnSuccess) {
+-		md->release();
++	bool wrapped = true;
++	uint32_t delta = (uint32_t)(address - first);
++	uint32_t allocBytes = (uint32_t)size;
++	if (md == NULL && size <= SWEET_SURFACE_MAX_ALLOC) {
++		uint64_t allocLen = (size + PAGE_MASK_64) & ~PAGE_MASK_64;
++		IOBufferMemoryDescriptor *buf = NULL;
++		if ((uint64_t)OSAddAtomic64(allocLen, (volatile SInt64 *)&sweet_surface_wired) +
++		    allocLen <= SWEET_SURFACE_WIRED_MAX) {
++			buf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++			    kIODirectionInOut | kIOMemoryKernelUserShared, allocLen, page_size);
++		}
++		if (buf == NULL) {
++			OSAddAtomic64(-(SInt64)allocLen, (volatile SInt64 *)&sweet_surface_wired);
++		} else {
++			void *dst = buf->getBytesNoCopy();
++			bzero(dst, allocLen);
++			if (copyin((user_addr_t)address, dst, size) == 0) {
++				md = buf;
++				wrapped = false;
++				delta = 0;
++				allocBytes = (uint32_t)allocLen;
++				mapOpts = kIOMapDefaultCache;
++			} else {
++				buf->release();
++				OSAddAtomic64(-(SInt64)allocLen, (volatile SInt64 *)&sweet_surface_wired);
++			}
++		}
++	}
++	if (md == NULL) {
++		if (refused++ < 12) {
++			IOLog("SWEET SURF: wrap %s VM failed at 0x%llx (%ux%u size %llu fmt 0x%x)\n",
++			    selector == kSweetSurfaceWrapClientImage ? "image" : "memory",
++			    (unsigned long long)address, width, height, (unsigned long long)size, format);
++		}
+ 		return kIOReturnVMError;
+ 	}
+ 	SweetSurface *s = sweet_surface_alloc();
+ 	if (s == NULL) {
+-		md->complete();
++		if (wrapped) {
++			md->complete();
++		} else {
++			OSAddAtomic64(-(SInt64)allocBytes, (volatile SInt64 *)&sweet_surface_wired);
++		}
+ 		md->release();
+ 		return kIOReturnNoMemory;
+ 	}
+ 	s->memory = md;
+-	s->wrapped = true;
+-	s->wrapDelta = (uint32_t)(address - first);
+-	s->mapCache = kIOMapDefaultCache;
++	s->wrapped = wrapped;
++	s->wrapDelta = delta;
++	s->mapCache = mapOpts;
+ 	s->width = width;
+ 	s->height = height;
+ 	s->pixelFormat = format;
+@@ -746,7 +794,7 @@ IOSurfaceRootUserClient::wrapClient(uint32_t selector, IOExternalMethodArguments
+ 	s->elementWidth = 1;
+ 	s->elementHeight = 1;
+ 	s->bytesPerRow = bpr;
+-	s->allocSize = (uint32_t)size;
++	s->allocSize = allocBytes;
+ 	s->planeCount = 0;
+ 	if (!sweet_surface_publish(s)) {
+ 		s->release();
+@@ -772,18 +820,27 @@ IOSurfaceRootUserClient::wrapTaskMemory(SweetSurface *s, uint64_t address, uint6
+ 	}
+ 	uint64_t first = trunc_page_64(address);
+ 	uint64_t length = round_page_64(address + size) - first;
++	IOOptionBits mapOpts = kIOMapDefaultCache;
+ 	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(first, length, kIODirectionInOut, fTask);
+-	if (md == NULL) {
+-		return kIOReturnNoMemory;
+-	}
+-	if (md->prepare() != kIOReturnSuccess) {
++	if (md != NULL && md->prepare() != kIOReturnSuccess) {
+ 		md->release();
+-		return kIOReturnVMError;
++		md = NULL;
++	}
++	if (md == NULL) {
++		md = IOMemoryDescriptor::withAddressRange(first, length, kIODirectionOut, fTask);
++		if (md == NULL) {
++			return kIOReturnNoMemory;
++		}
++		if (md->prepare() != kIOReturnSuccess) {
++			md->release();
++			return kIOReturnVMError;
++		}
++		mapOpts = kIOMapDefaultCache | kIOMapReadOnly;
+ 	}
+ 	s->memory = md;
+ 	s->wrapped = true;
+ 	s->wrapDelta = (uint32_t)(address - first);
+-	s->mapCache = kIOMapDefaultCache;
++	s->mapCache = mapOpts;
+ 	s->allocSize = (uint32_t)size;
+ 	return sweet_surface_publish(s) ? kIOReturnSuccess : kIOReturnNoResources;
+ }
+diff --git a/osfmk/kern/rodin_top.c b/osfmk/kern/rodin_top.c
+index 5aa6e65..1ecf7b9 100644
+--- a/osfmk/kern/rodin_top.c
++++ b/osfmk/kern/rodin_top.c
+@@ -23,6 +23,7 @@
+ extern char *proc_name_address(void *p);
+ extern int proc_pid(void *p);
+ extern uint32_t rodin_cpu_pct_now;      /* bsd/dev/rodin_input.c: the CPU frequency asked for last, per cent */
++extern volatile bool rodin_display_off;
+ 
+ void rodin_top_start(void);
+ void rodin_cpu_idle_times(uint64_t out[8]);
+@@ -40,7 +41,7 @@ struct rt_prev {
+ static struct rt_prev rt_task[RT_TASKS], rt_thr[RT_THREADS];
+ static uint32_t rt_gen;
+ static uint64_t rt_idle[MAX_SCHED_CPUS];
+-static uint32_t rt_seconds = 10;
++static uint32_t rt_seconds = 30;
+ 
+ struct rt_top {
+ 	uint64_t dt;
+@@ -262,7 +263,9 @@ rodin_top_thread(__unused void *arg, __unused wait_result_t wr)
+ 		(void)assert_wait_timeout((event_t)&chan, THREAD_UNINT, rt_seconds * 1000, NSEC_PER_MSEC);
+ 		(void)thread_block(THREAD_CONTINUE_NULL);
+ 		uint64_t now = mach_absolute_time();
+-		rt_report(now - last);
++		if (!__atomic_load_n(&rodin_display_off, __ATOMIC_RELAXED)) {
++			rt_report(now - last);
++		}
+ 		last = now;
+ 	}
+ }
+-- 
+2.51.0.windows.2
+

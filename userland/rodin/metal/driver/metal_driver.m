@@ -2093,6 +2093,8 @@ rw_metal_wanted_here(void)
 	return NO;
 }
 
+static void rodin_install_uikit_haptics(void);
+
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
 	ensure_spi([self class]);
@@ -2159,6 +2161,7 @@ rw_metal_wanted_here(void)
 	rw_print("targetDeviceInfo answers {0, 0, \"%s\"} -- _MTLDevice's own entry "
 	         "answers NULL and Metal reads it without looking, so the precompiled pipelines "
 	         "this device will be asked for are pipelines.%s\n", _target.name, _target.name);
+	rodin_install_uikit_haptics();
 	return self;
 }
 
@@ -2823,18 +2826,142 @@ static NSMutableDictionary *rw_pipeline_cache;
  * be wrong in a way nothing would report: the caller writes to its own pages and expects the
  * texture to change.
  */
+static NSUInteger
+rw_mtl_linear_bpe(NSUInteger fmt)
+{
+	switch (fmt) {
+	case 1:
+	case 10: case 12: case 13: case 14:
+	case 253:
+		return 1;
+	case 20: case 23: case 24: case 25:
+	case 30: case 32: case 33: case 34:
+	case 40: case 41: case 42: case 43:
+	case 250:
+		return 2;
+	case 53: case 54: case 55:
+	case 60: case 63: case 64: case 65:
+	case 70: case 71: case 73: case 74:
+	case 80: case 81:
+	case 90: case 91: case 92: case 93: case 94:
+	case 252: case 255:
+	case 552: case 553:
+		return 4;
+	case 103: case 104: case 105:
+	case 110: case 113: case 114: case 115:
+	case 260:
+	case 554: case 555:
+		return 8;
+	case 123: case 124: case 125:
+		return 16;
+	default:
+		return 0;
+	}
+}
+
+static IMP rodin_orig_play_feedback;
+static uint64_t rodin_last_vib_ns;
+
+static void
+rodin_vib_marker(id self, SEL cmd)
+{
+	(void)self;
+	(void)cmd;
+}
+
+static void
+rodin_play_feedback(id self, SEL cmd, id feedback, double minInterval, double *since, BOOL regularPace)
+{
+	if (rodin_orig_play_feedback != NULL) {
+		((void (*)(id, SEL, id, double, double *, BOOL))rodin_orig_play_feedback)(
+		    self, cmd, feedback, minInterval, since, regularPace);
+	}
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+		uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+		uint64_t prev = __atomic_load_n(&rodin_last_vib_ns, __ATOMIC_RELAXED);
+		if (now_ns - prev >= 25000000ull &&
+		    __atomic_compare_exchange_n(&rodin_last_vib_ns, &prev, now_ns, false,
+			__ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+			Class selCls = objc_lookUpClass("UISelectionFeedbackGenerator");
+			Class notCls = objc_lookUpClass("UINotificationFeedbackGenerator");
+			int mode = 2;
+			if (selCls != Nil && [self isKindOfClass:selCls]) {
+				mode = 1;
+			} else if (notCls != Nil && [self isKindOfClass:notCls]) {
+				mode = 3;
+			}
+			(void)sysctlbyname("kern.rodin_vib", NULL, NULL, &mode, sizeof(mode));
+		}
+	}
+}
+
+static void
+rodin_install_uikit_haptics(void)
+{
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		Class cls = objc_lookUpClass("UIFeedbackGenerator");
+		if (cls == Nil) {
+			return;
+		}
+		int cur = 0;
+		size_t sz = sizeof(cur);
+		if (sysctlbyname("kern.rodin_vib", &cur, &sz, NULL, 0) != 0) {
+			return;
+		}
+		SEL mark = sel_registerName("rodinVibHooked");
+		if (class_getInstanceMethod(cls, mark) != NULL) {
+			return;
+		}
+		SEL sel = sel_registerName("_playFeedback:withMinimumIntervalPassed:since:prefersRegularPace:");
+		Method m = class_getInstanceMethod(cls, sel);
+		if (m != NULL && class_addMethod(cls, mark, (IMP)rodin_vib_marker, "v@:")) {
+			rodin_orig_play_feedback = method_setImplementation(m, (IMP)rodin_play_feedback);
+		}
+	});
+}
+
 - (id)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
 		     descriptor:(MTLTextureDescriptor *)descriptor
 		    deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	(void)bytes;
-	(void)length;
-	(void)descriptor;
-	(void)deallocator;
-	RW_ONCE("hakiosmetal: a texture over the caller's own memory was asked for, and the "
-		"contract has no import for a bare pointer -- only for an IOSurface. Copying "
-		"instead would be worse than nil: the caller writes to its pages and expects the "
-		"texture to follow\n");
+	if (bytes != NULL && descriptor != nil && [descriptor textureType] == MTLTextureType2D) {
+		NSUInteger w = [descriptor width] ? [descriptor width] : 1;
+		NSUInteger h = [descriptor height] ? [descriptor height] : 1;
+		NSUInteger bpe = rw_mtl_linear_bpe([descriptor pixelFormat]);
+		if (bpe != 0) {
+			NSUInteger tight = w * bpe;
+			NSUInteger aligned = (tight + 63u) & ~(NSUInteger)63u;
+			NSUInteger stride = 0;
+			if (aligned * (h - 1) + tight <= length) {
+				stride = aligned;
+			} else if (tight * h <= length) {
+				stride = tight;
+			}
+			if (stride != 0) {
+				HakiosMetalBuffer *buf = [self newBufferWithBytesNoCopy:bytes
+										 length:length
+										options:[descriptor resourceOptions]
+									    deallocator:deallocator];
+				id tex = [buf newTextureWithDescriptor:descriptor offset:0 bytesPerRow:stride];
+				[buf release];
+				if (tex != nil) {
+					RW_ONCE("rodin: newTextureWithBytesNoCopy (%lux%lu fmt %lu mips %lu stride %lu len %lu) backed by buffer texture\n",
+					    (unsigned long)w, (unsigned long)h, (unsigned long)[descriptor pixelFormat],
+					    (unsigned long)[descriptor mipmapLevelCount], (unsigned long)stride, (unsigned long)length);
+					return tex;
+				}
+			}
+		}
+	}
+	RW_AGAIN("hakiosmetal: newTextureWithBytesNoCopy refused (%lux%lu fmt %lu mips %lu type %lu len %lu)\n",
+	    descriptor != nil ? (unsigned long)[descriptor width] : 0ul,
+	    descriptor != nil ? (unsigned long)[descriptor height] : 0ul,
+	    descriptor != nil ? (unsigned long)[descriptor pixelFormat] : 0ul,
+	    descriptor != nil ? (unsigned long)[descriptor mipmapLevelCount] : 0ul,
+	    descriptor != nil ? (unsigned long)[descriptor textureType] : 0ul,
+	    (unsigned long)length);
 	return nil;
 }
 
@@ -4405,6 +4532,7 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
 {
 	BOOL locked = IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
 	BOOL seedChanged = (_copiedFrom != NULL && IOSurfaceGetSeed(surface) != _copiedSeed);
+	BOOL uploaded = NO;
 	const void *base = IOSurfaceGetBaseAddress(surface);
 	size_t row = IOSurfaceGetBytesPerRow(surface);
 
@@ -4430,6 +4558,7 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
 				rw_ycbcr420_to_bgra(surface, bgra, w * 4, w, hh);
 				[self replaceRegion:MTLRegionMake2D(0, 0, w, hh) mipmapLevel:0 withBytes:bgra bytesPerRow:w * 4];
 				free(bgra);
+				uploaded = YES;
 			}
 			_copiedStable = 0;
 			_copiedHash = h;
@@ -4449,6 +4578,7 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
 		} else {
 			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0
 				  withBytes:base bytesPerRow:row];
+			uploaded = YES;
 			_copiedStable = 0;
 			_copiedHash = h;
 		}
@@ -4466,10 +4596,17 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
 		} else {
 			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0
 				  withBytes:base bytesPerRow:row];
+			uploaded = YES;
 			rw_say_surface_colour(surface, base, row, _shape.width, _shape.height, true);
 			_copiedStable = 0;
 			_copiedHash = h;
 		}
+	}
+	if (uploaded && _shape.mip_levels > 1 && mesa.generate_mipmaps != NULL) {
+		char why[128] = { 0 };
+		rw_pipe_enter();
+		(void)MESA(generate_mipmaps, _texture, why, sizeof(why));
+		rw_pipe_leave();
 	}
 	if (locked) {
 		IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
@@ -4626,12 +4763,24 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 		return;
 	}
 	_bufferEpoch = rw_commit_epoch;
-	uint64_t h = rw_bytes_hash_all(base + offset, row * (_shape.height ? _shape.height : 1));
+	size_t rows = _shape.height ? _shape.height : 1;
+	size_t bufLen = [buffer length];
+	if (offset >= bufLen) {
+		return;
+	}
+	size_t span = MIN(bufLen - offset, row * rows);
+	uint64_t h = rw_bytes_hash_all(base + offset, span);
 	if (_copiedAt != 0 && h == _copiedHash) {
 		return;
 	}
-	[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height ? _shape.height : 1) mipmapLevel:0
+	[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, rows) mipmapLevel:0
 		  withBytes:base + offset bytesPerRow:row];
+	if (_shape.mip_levels > 1 && mesa.generate_mipmaps != NULL) {
+		char why[128] = { 0 };
+		rw_pipe_enter();
+		(void)MESA(generate_mipmaps, _texture, why, sizeof(why));
+		rw_pipe_leave();
+	}
 	_copiedHash = h;
 	_copiedAt = mach_absolute_time();
 }

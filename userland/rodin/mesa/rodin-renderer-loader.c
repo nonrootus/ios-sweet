@@ -311,6 +311,69 @@ torch_hook(void)
 	}
 }
 
+static int vib_hooks = -1;
+static IMP vib_original_play;
+static uint64_t vib_last_ns;
+
+static void
+vib_marker(id self, SEL cmd)
+{
+	(void)self;
+	(void)cmd;
+}
+
+static void
+vib_play_feedback(id self, SEL cmd, id feedback, double minInterval, double *since, BOOL regularPace)
+{
+	if (vib_original_play) {
+		((void (*)(id, SEL, id, double, double *, BOOL))vib_original_play)(
+		    self, cmd, feedback, minInterval, since, regularPace);
+	}
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+		uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+		uint64_t prev = __atomic_load_n(&vib_last_ns, __ATOMIC_RELAXED);
+		if (now_ns - prev >= 25000000ull &&
+		    __atomic_compare_exchange_n(&vib_last_ns, &prev, now_ns, false,
+			__ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+			Class selCls = objc_lookUpClass("UISelectionFeedbackGenerator");
+			Class notCls = objc_lookUpClass("UINotificationFeedbackGenerator");
+			int mode = 2;
+			if (selCls && ((BOOL (*)(id, SEL, Class))objc_msgSend)(self, sel_registerName("isKindOfClass:"), selCls)) {
+				mode = 1;
+			} else if (notCls && ((BOOL (*)(id, SEL, Class))objc_msgSend)(self, sel_registerName("isKindOfClass:"), notCls)) {
+				mode = 3;
+			}
+			(void)sysctlbyname("kern.rodin_vib", NULL, NULL, &mode, sizeof(mode));
+		}
+	}
+}
+
+static void
+vib_hook(void)
+{
+	static bool done;
+	if (vib_hooks < 0 || done) {
+		return;
+	}
+	Class cls = objc_lookUpClass("UIFeedbackGenerator");
+	if (!cls) {
+		return;
+	}
+	done = true;
+	SEL mark = sel_registerName("rodinVibHooked");
+	if (class_getInstanceMethod(cls, mark) != NULL) {
+		return;
+	}
+	SEL sel = sel_registerName("_playFeedback:withMinimumIntervalPassed:since:prefersRegularPace:");
+	Method m = class_getInstanceMethod(cls, sel);
+	if (m && class_addMethod(cls, mark, (IMP)vib_marker, "v@:")) {
+		vib_original_play = method_setImplementation(m, (IMP)vib_play_feedback);
+		vib_hooks = 1;
+		fputs("RODIN VIB: UIFeedbackGenerator drives kern.rodin_vib\n", stderr);
+	}
+}
+
 static bool sb_want_ci_cpu;
 
 static void
@@ -321,6 +384,7 @@ image_loaded(const struct mach_header *header)
 		ci_on_cpu();
 	}
 	torch_hook();
+	vib_hook();
 }
 
 static double
@@ -427,6 +491,11 @@ load_rodin_renderer(void)
 			if (sysctlbyname("kern.rodin_torch", &value, &size, NULL, 0) == 0) {
 				torch_hooks = 0;
 				torch_hook();
+			}
+			size = sizeof(value);
+			if (sysctlbyname("kern.rodin_vib", &value, &size, NULL, 0) == 0) {
+				vib_hooks = 0;
+				vib_hook();
 			}
 			/*
 			 * Do NOT call objc_addLoadImageFunc() when libSweetRendererLoader is the only

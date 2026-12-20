@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0410-rodin-audio-hal-park-and-i2c6.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0409-rodin-audio-wallpapers-fps.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0408-rodin-opt-fb-dirty-mali-surf-touch-dvfs.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0407-rodin-apps-rpath-keychain-fsapfs-fbalign.patch"
@@ -632,3 +633,8 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0409-rodin
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN AUDIO: /dev/hakios-audio ready' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN AUDIO: HakiosAudio.driver sync' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'IOSurfaceClientAddress' > /dev/null
+# 0410 parks stock Apple HAL at HAL.rodin-original (with rodinaudio=0 rollback) and fixes MT6899 I2C6 v2 + ETDM0 SmartPA probe.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0410-rodin-audio-hal-park-and-i2c6.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0410-rodin-audio-hal-park-and-i2c6.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN AUDIO: parked Apple HAL -> HAL.rodin-original' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN AUDIO: I2C6 cg=0x%x TIMING=0x%04x' > /dev/null

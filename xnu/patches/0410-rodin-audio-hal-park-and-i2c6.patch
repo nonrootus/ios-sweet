@@ -1,0 +1,412 @@
+From e516f3c556cb5f7d06402dc03d932ebf5dac689f Mon Sep 17 00:00:00 2001
+From: z90179002 <z90179002@gmail.com>
+Date: Sun, 20 Dec 2026 15:41:02 +0500
+Subject: [PATCH] 0410 rodin: park stock Apple HAL at HAL.rodin-original +
+ rollback, fix MT6899 I2C6 v2 SmartPA probe
+
+---
+ bsd/dev/rodin_audio.c | 237 +++++++++++++++++++++++++++++++++---------
+ 1 file changed, 185 insertions(+), 52 deletions(-)
+
+diff --git a/bsd/dev/rodin_audio.c b/bsd/dev/rodin_audio.c
+index 5cfac29..fe9753e 100644
+--- a/bsd/dev/rodin_audio.c
++++ b/bsd/dev/rodin_audio.c
+@@ -70,19 +70,25 @@ struct hakios_audio_volume {
+ 
+ /* MT6899 I2C v2 registers (matching rodin_input.c) */
+ #define I2C_DATA_PORT           0x00u
+-#define I2C_SLAVE_ADDR1         0x94u
+ #define I2C_INTR_MASK           0x08u
+ #define I2C_INTR_STAT           0x0cu
+ #define I2C_CONTROL             0x10u
+ #define I2C_TRANSFER_LEN        0x14u
+ #define I2C_TRANSAC_LEN         0x18u
++#define I2C_TIMING              0x20u
+ #define I2C_START               0x24u
++#define I2C_EXT_CONF            0x28u
++#define I2C_LTIMING             0x2cu
++#define I2C_IO_CONFIG           0x34u
+ #define I2C_FIFO_ADDR_CLR       0x38u
+-#define I2C_TRANSFER_LEN_AUX    0x6cu
++#define I2C_TRANSFER_LEN_AUX    0x44u
++#define I2C_CLOCK_DIV           0x48u
++#define I2C_SLAVE_ADDR1         0x94u
+ #define I2C_CTL_RS              (1u << 1)
+ #define I2C_CTL_DMA_EN          (1u << 2)
+ #define I2C_CTL_CLK_EXT_EN      (1u << 3)
+ #define I2C_CTL_DIR_CHANGE      (1u << 4)
++#define I2C_CTL_ACKERR_DET_EN   (1u << 5)
+ #define I2C_CTL_DMAACK_EN       (1u << 8)
+ #define I2C_CTL_ASYNC           (1u << 9)
+ #define I2C_ST_COMP             (1u << 0)
+@@ -90,9 +96,9 @@ struct hakios_audio_volume {
+ #define I2C_ST_HS_NACKERR       (1u << 2)
+ #define I2C_ST_ARB_LOST         (1u << 3)
+ #define I2C_ST_RS_TRANSFER      (1u << 4)
+-#define I2C_ST_CONFERR          (1u << 6)
++#define I2C_ST_CONFERR          (1u << 9)
+ #define I2C_START_TRANSAC       (1u << 0)
+-#define I2C_START_RS_MUL_TRIG   (1u << 15)
++#define I2C_START_RS_MUL_TRIG   (1u << 14)
+ 
+ /* Ring buffer: 32768 stereo S16LE frames (~682 ms at 48 kHz) */
+ #define AUDIO_RING_FRAMES       32768u
+@@ -111,7 +117,9 @@ enum rodin_pa_kind {
+ 
+ static LCK_GRP_DECLARE(rodin_audio_grp, "rodin_audio");
+ static LCK_MTX_DECLARE(rodin_audio_mtx, &rodin_audio_grp);
++static LCK_MTX_DECLARE(rodin_i2c6_mtx, &rodin_audio_grp);
+ static int rodin_audio_chan;
++static unsigned i2c6_err_logged;
+ 
+ static int16_t audio_ring[AUDIO_RING_FRAMES * 2];
+ static uint32_t ring_rd, ring_wr;
+@@ -302,23 +310,53 @@ aud_sync_file(const char *src_path, const char *dst_path, mode_t mode, vfs_conte
+ 	return e;
+ }
+ 
++static bool
++aud_path_exists(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(path, 0, &vp, ctx) == 0) {
++		vnode_put(vp);
++		return true;
++	}
++	return false;
++}
++
++/*
++ * Apple's 9 stock hardware HAL bundles in /System/Library/Audio/Plug-Ins/HAL
++ * conflict with VirtualAudio.plugin + custom HAL on non-Apple SoCs and cause
++ * mediaserverd / SpringBoard early-boot audio session init to wedge.
++ * Mirror Nord2's audio_install.c: park stock Apple HAL at HAL.rodin-original
++ * (cleaning out any 0409 HakiosAudio.driver inside it first) so ONLY
++ * HakiosAudio.driver sits in /System/Library/Audio/Plug-Ins/HAL, and support
++ * persistent rollback when booted with rodinaudio=0.
++ */
+ static void
+ rodin_audio_install_plugin(void)
+ {
+ 	vfs_context_t ctx = vfs_context_kernel();
+-	vnode_t vp = NULLVP;
+ 
+-	/* Ensure VirtualAudio.plugin is active if it was ever moved aside */
+-	if (vnode_lookup("/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin", 0, &vp, ctx) == 0) {
+-		vnode_put(vp);
+-	} else {
+-		int rc = sweet_kernel_rename("/Library/Audio/Plug-Ins/HAL.disabled/VirtualAudio.plugin",
+-		    "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin");
+-		if (rc == 0) {
+-			printf("RODIN AUDIO: restored VirtualAudio.plugin from HAL.disabled\n");
++	if (!aud_path_exists("/System/Library/Audio/Plug-Ins/HAL.rodin-original", ctx)) {
++		(void)aud_mkdir_p("/System/Library/Audio/Plug-Ins/HAL.rodin-custom", ctx);
++		/* If 0409 placed HakiosAudio.driver inside stock Apple HAL, lift it out before parking. */
++		int c = sweet_kernel_rename("/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver",
++		    "/System/Library/Audio/Plug-Ins/HAL.rodin-custom/HakiosAudio.driver");
++		if (c == EEXIST) {
++			c = sweet_kernel_rename("/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver",
++			    "/System/Library/Audio/Plug-Ins/HAL.rodin-legacy-drv");
+ 		}
++		int r1 = sweet_kernel_rename("/System/Library/Audio/Plug-Ins/HAL",
++		    "/System/Library/Audio/Plug-Ins/HAL.rodin-original");
++		int r2 = sweet_kernel_rename("/System/Library/Audio/Plug-Ins/HAL.rodin-custom",
++		    "/System/Library/Audio/Plug-Ins/HAL");
++		printf("RODIN AUDIO: parked Apple HAL -> HAL.rodin-original (clean=%d park=%d custom=%d)\n",
++		    c, r1, r2);
++	} else if (!aud_path_exists("/System/Library/Audio/Plug-Ins/HAL", ctx)) {
++		int r2 = sweet_kernel_rename("/System/Library/Audio/Plug-Ins/HAL.rodin-custom",
++		    "/System/Library/Audio/Plug-Ins/HAL");
++		printf("RODIN AUDIO: recovered custom HAL dir rc=%d\n", r2);
+ 	}
+ 
++	(void)aud_mkdir_p("/System/Library/Audio/Plug-Ins/HAL", ctx);
+ 	int e = aud_mkdir_p("/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver", ctx);
+ 	if (e != 0) {
+ 		printf("RODIN AUDIO: mkdir HakiosAudio.driver failed rc=%d\n", e);
+@@ -329,6 +367,49 @@ rodin_audio_install_plugin(void)
+ 	int e2 = aud_sync_file("/sweet/lib/HakiosAudio.driver/HakiosAudio",
+ 	    "/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver/HakiosAudio", 0755, ctx);
+ 	printf("RODIN AUDIO: HakiosAudio.driver sync plist=%d bin=%d\n", e1, e2);
++
++	(void)aud_mkdir_p("/Library/Audio/Plug-Ins/HAL", ctx);
++	if (!aud_path_exists("/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin", ctx)) {
++		int rc = sweet_kernel_rename("/Library/Audio/Plug-Ins/HAL.disabled/VirtualAudio.plugin",
++		    "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin");
++		if (rc == 0) {
++			printf("RODIN AUDIO: restored VirtualAudio.plugin from HAL.disabled\n");
++		}
++	}
++}
++
++static void
++rodin_audio_rollback_plugin(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++
++	(void)aud_mkdir_p("/Library/Audio/Plug-Ins/HAL.disabled", ctx);
++	if (aud_path_exists("/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin", ctx)) {
++		int rv = sweet_kernel_rename("/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin",
++		    "/Library/Audio/Plug-Ins/HAL.disabled/VirtualAudio.plugin");
++		printf("RODIN AUDIO: parked VirtualAudio.plugin -> HAL.disabled rc=%d\n", rv);
++	}
++
++	if (aud_path_exists("/System/Library/Audio/Plug-Ins/HAL.rodin-original", ctx)) {
++		int r1 = 0;
++		if (aud_path_exists("/System/Library/Audio/Plug-Ins/HAL", ctx)) {
++			r1 = sweet_kernel_rename("/System/Library/Audio/Plug-Ins/HAL",
++			    "/System/Library/Audio/Plug-Ins/HAL.rodin-custom");
++			for (unsigned n = 1; r1 == EEXIST && n <= 8; n++) {
++				char alt[80];
++				snprintf(alt, sizeof(alt), "/System/Library/Audio/Plug-Ins/HAL.rodin-custom.%u", n);
++				r1 = sweet_kernel_rename("/System/Library/Audio/Plug-Ins/HAL", alt);
++			}
++		}
++		int r2 = sweet_kernel_rename("/System/Library/Audio/Plug-Ins/HAL.rodin-original",
++		    "/System/Library/Audio/Plug-Ins/HAL");
++		printf("RODIN AUDIO: restored Apple HAL from HAL.rodin-original (aside=%d restore=%d)\n", r1, r2);
++	} else if (aud_path_exists("/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver", ctx)) {
++		(void)aud_mkdir_p("/System/Library/Audio/Plug-Ins/HAL.rodin-custom", ctx);
++		int rc = sweet_kernel_rename("/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver",
++		    "/System/Library/Audio/Plug-Ins/HAL.rodin-custom/HakiosAudio.driver");
++		printf("RODIN AUDIO: moved HakiosAudio.driver out of Apple HAL rc=%d\n", rc);
++	}
+ }
+ 
+ /* ---- I2C6 (16-bit big-endian SmartPA bus) ---- */
+@@ -344,17 +425,32 @@ i2c6_clk_enable(void)
+ static void
+ i2c6_init(void)
+ {
+-	static const struct { uint16_t reg, val; } seq[] = {
+-		{ 0x24, 0 }, { 0x0c, 0 }, { 0x50, 0x21 }, { 0x50, 0 },
+-		{ 0x34, 3 }, { 0x30, 0 }, { 0x2c, 0 }, { 0x28, 0xd001 },
+-		{ 0x48, 0x202 }, { 0x90, 0 }, { 0x3c, 0 }, { 0x20, 0x23f },
+-		{ 0x30, 0 }, { 0x2c, 0x166 }, { 0x10, 0x2c }, { 0x1c, 2 },
+-	};
+ 	i2c6_clk_enable();
+-	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+-		aud_wr16(mm_i2c6, seq[i].reg, seq[i].val);
+-		delay(seq[i].reg == 0x50 ? 50 : 1);
++	uint32_t cg = aud_rd32(mm_impw, 0x0e00u);
++	uint16_t timing = aud_rd16(mm_i2c6, I2C_TIMING);
++	uint16_t ctl = aud_rd16(mm_i2c6, I2C_CONTROL);
++	uint16_t ltiming = aud_rd16(mm_i2c6, I2C_LTIMING);
++	uint16_t clkdiv = aud_rd16(mm_i2c6, I2C_CLOCK_DIV);
++	printf("RODIN AUDIO: I2C6 cg=0x%x TIMING=0x%04x CONTROL=0x%04x LTIMING=0x%04x CLKDIV=0x%04x\n",
++	    cg, timing, ctl, ltiming, clkdiv);
++	if (timing != 0) {
++		/* LK already configured I2C6 for gate-ic@11: keep its timing and pinmux, just clear FIFO/IRQ. */
++		aud_wr16(mm_i2c6, I2C_INTR_MASK, 0);
++		aud_wr16(mm_i2c6, I2C_INTR_STAT, 0x3ffu);
++		aud_wr16(mm_i2c6, I2C_FIFO_ADDR_CLR, 1);
++		return;
+ 	}
++	rodin_gpio_pin_mode(149, 1);
++	rodin_gpio_pin_mode(150, 1);
++	aud_wr16(mm_i2c6, I2C_IO_CONFIG, 0x0003u);
++	aud_wr16(mm_i2c6, I2C_EXT_CONF, 0x8001u);
++	aud_wr16(mm_i2c6, I2C_CLOCK_DIV, 0x0000u);
++	aud_wr16(mm_i2c6, I2C_TIMING, 0x0020u);
++	aud_wr16(mm_i2c6, I2C_LTIMING, 0x0020u);
++	aud_wr16(mm_i2c6, I2C_CONTROL, I2C_CTL_ACKERR_DET_EN | I2C_CTL_CLK_EXT_EN);
++	aud_wr16(mm_i2c6, I2C_INTR_MASK, 0);
++	aud_wr16(mm_i2c6, I2C_INTR_STAT, 0x3ffu);
++	aud_wr16(mm_i2c6, I2C_FIFO_ADDR_CLR, 1);
+ }
+ 
+ static int
+@@ -363,10 +459,12 @@ i2c6_rd16(uint8_t addr7, uint8_t reg, uint16_t *out)
+ 	const uint16_t bad = I2C_ST_ACKERR | I2C_ST_HS_NACKERR | I2C_ST_ARB_LOST;
+ 	uint16_t st = 0;
+ 
++	lck_mtx_lock(&rodin_i2c6_mtx);
+ 	i2c6_clk_enable();
+ 	uint16_t ctl = aud_rd16(mm_i2c6, I2C_CONTROL) &
+ 	    (uint16_t)~(I2C_CTL_DIR_CHANGE | I2C_CTL_RS | I2C_CTL_DMA_EN | I2C_CTL_DMAACK_EN | I2C_CTL_ASYNC);
+-	aud_wr16(mm_i2c6, I2C_CONTROL, (uint16_t)(ctl | I2C_CTL_CLK_EXT_EN | I2C_CTL_DIR_CHANGE | I2C_CTL_RS));
++	aud_wr16(mm_i2c6, I2C_CONTROL,
++	    (uint16_t)(ctl | I2C_CTL_ACKERR_DET_EN | I2C_CTL_CLK_EXT_EN | I2C_CTL_DIR_CHANGE | I2C_CTL_RS));
+ 	aud_wr16(mm_i2c6, I2C_SLAVE_ADDR1, (uint16_t)(addr7 << 1));
+ 	aud_wr16(mm_i2c6, I2C_INTR_STAT, I2C_ST_RS_TRANSFER | I2C_ST_CONFERR | bad | I2C_ST_COMP);
+ 	aud_wr16(mm_i2c6, I2C_FIFO_ADDR_CLR, 1);
+@@ -387,10 +485,16 @@ i2c6_rd16(uint8_t addr7, uint8_t reg, uint16_t *out)
+ 	aud_wr16(mm_i2c6, I2C_INTR_STAT, st);
+ 	if (!(st & I2C_ST_COMP) || (st & bad)) {
+ 		aud_wr16(mm_i2c6, I2C_FIFO_ADDR_CLR, 1);
++		if (i2c6_err_logged < 12) {
++			i2c6_err_logged++;
++			printf("RODIN AUDIO: i2c6_rd16(0x%02x, 0x%02x) failed st=0x%04x\n", addr7, reg, st);
++		}
++		lck_mtx_unlock(&rodin_i2c6_mtx);
+ 		return (st & bad) ? ENXIO : ETIMEDOUT;
+ 	}
+ 	uint8_t hi = *(volatile uint8_t *)(mm_i2c6 + I2C_DATA_PORT);
+ 	uint8_t lo = *(volatile uint8_t *)(mm_i2c6 + I2C_DATA_PORT);
++	lck_mtx_unlock(&rodin_i2c6_mtx);
+ 	*out = (uint16_t)(((uint16_t)hi << 8) | lo);
+ 	return 0;
+ }
+@@ -401,19 +505,23 @@ i2c6_wr16(uint8_t addr7, uint8_t reg, uint16_t val)
+ 	const uint16_t bad = I2C_ST_ACKERR | I2C_ST_HS_NACKERR | I2C_ST_ARB_LOST;
+ 	uint16_t st = 0;
+ 
++	lck_mtx_lock(&rodin_i2c6_mtx);
+ 	i2c6_clk_enable();
+-	aud_wr16(mm_i2c6, I2C_CONTROL, 0x28u);
++	uint16_t ctl = aud_rd16(mm_i2c6, I2C_CONTROL) &
++	    (uint16_t)~(I2C_CTL_DIR_CHANGE | I2C_CTL_RS | I2C_CTL_DMA_EN | I2C_CTL_DMAACK_EN | I2C_CTL_ASYNC);
++	aud_wr16(mm_i2c6, I2C_CONTROL, (uint16_t)(ctl | I2C_CTL_ACKERR_DET_EN | I2C_CTL_CLK_EXT_EN));
+ 	aud_wr16(mm_i2c6, I2C_SLAVE_ADDR1, (uint16_t)(addr7 << 1));
+ 	aud_wr16(mm_i2c6, I2C_INTR_STAT, I2C_ST_RS_TRANSFER | I2C_ST_CONFERR | bad | I2C_ST_COMP);
+ 	aud_wr16(mm_i2c6, I2C_FIFO_ADDR_CLR, 1);
+ 	aud_wr16(mm_i2c6, I2C_INTR_MASK, 0);
+ 	aud_wr16(mm_i2c6, I2C_TRANSFER_LEN, 3);
++	aud_wr16(mm_i2c6, I2C_TRANSFER_LEN_AUX, 0);
+ 	aud_wr16(mm_i2c6, I2C_TRANSAC_LEN, 1);
+ 	__asm__ volatile ("dmb oshst" ::: "memory");
+ 	*(volatile uint8_t *)(mm_i2c6 + I2C_DATA_PORT) = reg;
+ 	*(volatile uint8_t *)(mm_i2c6 + I2C_DATA_PORT) = (uint8_t)(val >> 8);
+ 	*(volatile uint8_t *)(mm_i2c6 + I2C_DATA_PORT) = (uint8_t)(val & 0xffu);
+-	aud_wr16(mm_i2c6, I2C_START, I2C_START_TRANSAC | I2C_START_RS_MUL_TRIG);
++	aud_wr16(mm_i2c6, I2C_START, I2C_START_TRANSAC);
+ 	for (unsigned i = 0; i < 4000 && !(st & (bad | I2C_ST_COMP)); i++) {
+ 		delay(5);
+ 		st = aud_rd16(mm_i2c6, I2C_INTR_STAT);
+@@ -421,8 +529,15 @@ i2c6_wr16(uint8_t addr7, uint8_t reg, uint16_t val)
+ 	aud_wr16(mm_i2c6, I2C_INTR_STAT, st);
+ 	if (!(st & I2C_ST_COMP) || (st & bad)) {
+ 		aud_wr16(mm_i2c6, I2C_FIFO_ADDR_CLR, 1);
++		if (i2c6_err_logged < 12) {
++			i2c6_err_logged++;
++			printf("RODIN AUDIO: i2c6_wr16(0x%02x, 0x%02x, 0x%04x) failed st=0x%04x\n",
++			    addr7, reg, val, st);
++		}
++		lck_mtx_unlock(&rodin_i2c6_mtx);
+ 		return (st & bad) ? ENXIO : ETIMEDOUT;
+ 	}
++	lck_mtx_unlock(&rodin_i2c6_mtx);
+ 	return 0;
+ }
+ 
+@@ -468,8 +583,8 @@ mt6899_audio_power_on(void)
+ 	}
+ 
+ 	/* 5. ATF SMCs for AFE domain sidebands and SRAM access */
+-	(void)rodin_audio_smc(MTK_AUDIO_SMC_SIDEBAND);
+-	(void)rodin_audio_smc(MTK_AUDIO_SMC_SRAM_REQ);
++	uint64_t smc_sb = rodin_audio_smc(MTK_AUDIO_SMC_SIDEBAND);
++	uint64_t smc_sr = rodin_audio_smc(MTK_AUDIO_SMC_SRAM_REQ);
+ 
+ 	/* 6. APMIXEDSYS APLL2 = 196.608 MHz (48 kHz family) */
+ 	aud_wr32(mm_apmixed, 0x340u, 0x04000000u);      /* APLL2_CON1 */
+@@ -494,9 +609,10 @@ mt6899_audio_power_on(void)
+ 	uint32_t d2 = aud_rd32(mm_topck, 0x328u);
+ 	aud_wr32(mm_topck, 0x328u, (d2 & ~0xffu) | 0x1fu);
+ 
+-	printf("RODIN AUDIO: power/clks ready SPM=0x%x APLL2_EN=0x%x SIDEB=0x%x/0x%x\n",
++	printf("RODIN AUDIO: power/clks ready SPM=0x%x APLL2_EN=0x%x SIDEB=0x%x/0x%x SMC=0x%llx/0x%llx\n",
+ 	    aud_rd32(mm_spm, 0x0e14u), aud_rd32(mm_apmixed, 0x914u),
+-	    aud_rd32(mm_afe, 0x5678u), aud_rd32(mm_afe, 0x5688u));
++	    aud_rd32(mm_afe, 0x5678u), aud_rd32(mm_afe, 0x5688u),
++	    (unsigned long long)smc_sb, (unsigned long long)smc_sr);
+ }
+ 
+ static void
+@@ -543,45 +659,61 @@ mt6899_afe_setup(void)
+ static void
+ pa_probe(void)
+ {
+-	/* GPIO 15..18 = I2S0 (mode 1), GPIO 149..150 = I2C6 (mode 1) */
++	/* GPIO 15..18 = I2S0 (mode 1); GPIO 23 = speaker switch LOW; GPIO 64/63 = SmartPA RST HIGH */
+ 	for (unsigned p = 15; p <= 18; p++) {
+ 		rodin_gpio_pin_mode(p, 1);
+ 	}
+-	rodin_gpio_pin_mode(149, 1);
+-	rodin_gpio_pin_mode(150, 1);
+-	/* GPIO 23 = speaker switch LOW (media speaker), GPIO 64/63 = SmartPA RST HIGH */
+ 	rodin_gpio_pin_mode(23, 0);
+ 	rodin_gpio_pin_out(23, false);
+ 	rodin_gpio_pin_mode(64, 0);
+ 	rodin_gpio_pin_out(64, true);
+ 	rodin_gpio_pin_mode(63, 0);
+ 	rodin_gpio_pin_out(63, true);
++
++	/* Match Android play_trace: start AFE + ETDM0 I2S BCLK/LRCK before probing SmartPAs on I2C6 */
++	mt6899_afe_setup();
++	aud_wr32(mm_afe, 0x1300u, 0x109ff803u);
++	aud_wr32(mm_afe, 0x1480u, 0x109ff801u);
+ 	aud_sleep_ms(5);
+ 	i2c6_init();
+ 
+ 	static const uint8_t cand[2] = { 0x35u, 0x34u }; /* bottom first, then top (matches Android trace) */
+-	pa_count = 0;
+-	pa_kind = PA_NONE;
+-	for (unsigned i = 0; i < 2; i++) {
+-		uint16_t r00 = 0, r03 = 0, r14 = 0, r17 = 0;
+-		int e0 = i2c6_rd16(cand[i], 0x00u, &r00);
+-		int e3 = i2c6_rd16(cand[i], 0x03u, &r03);
+-		int e14 = i2c6_rd16(cand[i], 0x14u, &r14);
+-		int e17 = i2c6_rd16(cand[i], 0x17u, &r17);
+-		if (e0 == 0 || e14 == 0) {
+-			pa_addrs[pa_count++] = cand[i];
+-			if (r00 == 0x2113u) {
+-				pa_kind = PA_AW88261;
+-			} else if (pa_kind == PA_NONE) {
+-				pa_kind = PA_FS19XX;
++	for (unsigned attempt = 0; attempt < 2; attempt++) {
++		pa_count = 0;
++		pa_kind = PA_NONE;
++		for (unsigned i = 0; i < 2; i++) {
++			uint16_t r00 = 0, r03 = 0, r14 = 0, r17 = 0;
++			int e0 = i2c6_rd16(cand[i], 0x00u, &r00);
++			int e3 = i2c6_rd16(cand[i], 0x03u, &r03);
++			int e14 = i2c6_rd16(cand[i], 0x14u, &r14);
++			int e17 = i2c6_rd16(cand[i], 0x17u, &r17);
++			if (e0 == 0 || e14 == 0) {
++				pa_addrs[pa_count++] = cand[i];
++				if (r00 == 0x2113u) {
++					pa_kind = PA_AW88261;
++				} else if (pa_kind == PA_NONE) {
++					pa_kind = PA_FS19XX;
++				}
++				printf("RODIN AUDIO: SmartPA 0x%02x probed r00=0x%04x(%d) r03=0x%04x(%d) r14=0x%04x(%d) r17=0x%04x(%d) -> %s\n",
++				    cand[i], r00, e0, r03, e3, r14, e14, r17, e17,
++				    pa_kind == PA_AW88261 ? "AW88261" : "FS19XX");
++			} else if (attempt == 1) {
++				printf("RODIN AUDIO: SmartPA 0x%02x no response (e0=%d e14=%d)\n", cand[i], e0, e14);
+ 			}
+-			printf("RODIN AUDIO: SmartPA 0x%02x probed r00=0x%04x(%d) r03=0x%04x(%d) r14=0x%04x(%d) r17=0x%04x(%d) -> %s\n",
+-			    cand[i], r00, e0, r03, e3, r14, e14, r17, e17,
+-			    pa_kind == PA_AW88261 ? "AW88261" : "FS19XX");
+-		} else {
+-			printf("RODIN AUDIO: SmartPA 0x%02x no response (e0=%d e14=%d)\n", cand[i], e0, e14);
+ 		}
++		if (pa_count > 0 || attempt == 1) {
++			break;
++		}
++		/* Pulse SmartPA hardware reset (GPIO 64 & 63) and retry once */
++		rodin_gpio_pin_out(64, false);
++		rodin_gpio_pin_out(63, false);
++		aud_sleep_ms(5);
++		rodin_gpio_pin_out(64, true);
++		rodin_gpio_pin_out(63, true);
++		aud_sleep_ms(12);
+ 	}
++	aud_wr32(mm_afe, 0x1300u, 0x109ff802u);
++	aud_wr32(mm_afe, 0x1480u, 0x109ff800u);
+ }
+ 
+ static void
+@@ -993,6 +1125,7 @@ rodin_audio_init(void)
+ 	uint32_t enabled = 1;
+ 	(void)PE_parse_boot_argn("rodinaudio", &enabled, sizeof(enabled));
+ 	if (enabled == 0) {
++		rodin_audio_rollback_plugin();
+ 		printf("RODIN AUDIO: disabled by boot-arg rodinaudio=0\n");
+ 		return;
+ 	}
+-- 
+2.51.0.windows.2
+

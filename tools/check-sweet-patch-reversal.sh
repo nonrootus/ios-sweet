@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0411-rodin-audio-s24le-etdm-fs1958.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0410-rodin-audio-hal-park-and-i2c6.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0409-rodin-audio-wallpapers-fps.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0408-rodin-opt-fb-dirty-mali-surf-touch-dvfs.patch"
@@ -638,3 +639,8 @@ git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0410-rodin-audio-hal-park-an
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0410-rodin-audio-hal-park-and-i2c6.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN AUDIO: parked Apple HAL -> HAL.rodin-original' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN AUDIO: I2C6 cg=0x%x TIMING=0x%04x' > /dev/null
+# 0411 fixes S24_LE sample shift (sl<<8), full ETDM0_CON1/SMC_INIT setup, FS1958 cold-init from fs19xx.fsm, dither stop race, and -12 dB headroom.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0411-rodin-audio-s24le-etdm-fs1958.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0411-rodin-audio-s24le-etdm-fs1958.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN AUDIO: FS19XX 0x%02x cold-init r14=0x%04x' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'rodin_audio_headroom' > /dev/null

@@ -1,0 +1,326 @@
+From 0177d6f6a7b1416ffb87283fbc5ef43079d64b13 Mon Sep 17 00:00:00 2001
+From: z90179002 <z90179002@gmail.com>
+Date: Sun, 20 Dec 2026 16:37:38 +0500
+Subject: [PATCH] 0411 rodin: fix S24_LE sample shift, full ETDM0/SMC setup,
+ FS1958 cold-init, dither stop race, and 12dB headroom
+
+---
+ bsd/dev/rodin_audio.c | 177 +++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 158 insertions(+), 19 deletions(-)
+
+diff --git a/bsd/dev/rodin_audio.c b/bsd/dev/rodin_audio.c
+index fe9753e..4bdfafb 100644
+--- a/bsd/dev/rodin_audio.c
++++ b/bsd/dev/rodin_audio.c
+@@ -60,11 +60,12 @@ struct hakios_audio_volume {
+ #define AFE_PA                  0x11050000u
+ #define AFE_SIZE                0x0000a000u
+ #define AFE_SRAM_PA             0x11060000u
+-#define AFE_SRAM_SIZE           0x00004000u     /* 16 KiB = 2048 S32LE stereo frames (42.67 ms) */
++#define AFE_SRAM_SIZE           0x00004000u     /* 16 KiB = 2048 S24_LE-in-32b stereo frames (42.67 ms) */
+ #define I2C6_PA                 0x11e00000u
+ #define IMPW_PA                 0x11e01000u
+ 
+ /* MTK_SIP_AUDIO_CONTROL (0xC2000517) operations */
++#define MTK_AUDIO_SMC_INIT      0u
+ #define MTK_AUDIO_SMC_SRAM_REQ  3u
+ #define MTK_AUDIO_SMC_SIDEBAND  7u
+ 
+@@ -103,10 +104,10 @@ struct hakios_audio_volume {
+ /* Ring buffer: 32768 stereo S16LE frames (~682 ms at 48 kHz) */
+ #define AUDIO_RING_FRAMES       32768u
+ #define AUDIO_RING_MASK         (AUDIO_RING_FRAMES - 1u)
+-#define SRAM_FRAMES             (AFE_SRAM_SIZE / 8u)    /* 2048 stereo S32LE frames */
++#define SRAM_FRAMES             (AFE_SRAM_SIZE / 8u)    /* 2048 stereo 32b-word frames */
+ #define SRAM_MASK               (SRAM_FRAMES - 1u)
+-#define SILENCE_THRESH          4
+-#define IDLE_STOP_MS            1500u
++#define SILENCE_THRESH          24                      /* ignore CoreAudio <= +/-24 LSB (-68 dBFS) dither */
++#define IDLE_STOP_MS            2500u
+ #define FADE_FRAMES             480u                    /* 10 ms at 48 kHz */
+ 
+ enum rodin_pa_kind {
+@@ -123,13 +124,15 @@ static unsigned i2c6_err_logged;
+ 
+ static int16_t audio_ring[AUDIO_RING_FRAMES * 2];
+ static uint32_t ring_rd, ring_wr;
+-static uint32_t vol_below;              /* eighths of a dB */
++static uint32_t vol_below;              /* eighths of a dB from HAL */
++static uint32_t vol_headroom = 96u;     /* default 12.0 dB (96/8 dB) ceiling headroom for D22 software volume */
+ static bool vol_muted;
+ static uint64_t total_written, total_dropped, total_played;
+ static uint32_t last_peak;
+ static uint64_t last_sound_ns;
+ static bool hw_ready;
+ static bool hw_running;
++static bool pa_active;
+ static enum rodin_pa_kind pa_kind;
+ static uint8_t pa_addrs[2];
+ static unsigned pa_count;
+@@ -582,7 +585,8 @@ mt6899_audio_power_on(void)
+ 		delay(1);
+ 	}
+ 
+-	/* 5. ATF SMCs for AFE domain sidebands and SRAM access */
++	/* 5. ATF SMCs: INIT (0) must run before DOMAIN_SIDEBANDS (7) and SRAM_REQUEST (3) */
++	uint64_t smc_in = rodin_audio_smc(MTK_AUDIO_SMC_INIT);
+ 	uint64_t smc_sb = rodin_audio_smc(MTK_AUDIO_SMC_SIDEBAND);
+ 	uint64_t smc_sr = rodin_audio_smc(MTK_AUDIO_SMC_SRAM_REQ);
+ 
+@@ -609,10 +613,10 @@ mt6899_audio_power_on(void)
+ 	uint32_t d2 = aud_rd32(mm_topck, 0x328u);
+ 	aud_wr32(mm_topck, 0x328u, (d2 & ~0xffu) | 0x1fu);
+ 
+-	printf("RODIN AUDIO: power/clks ready SPM=0x%x APLL2_EN=0x%x SIDEB=0x%x/0x%x SMC=0x%llx/0x%llx\n",
++	printf("RODIN AUDIO: power/clks ready SPM=0x%x APLL2_EN=0x%x SIDEB=0x%x/0x%x SMC=0x%llx/0x%llx/0x%llx\n",
+ 	    aud_rd32(mm_spm, 0x0e14u), aud_rd32(mm_apmixed, 0x914u),
+ 	    aud_rd32(mm_afe, 0x5678u), aud_rd32(mm_afe, 0x5688u),
+-	    (unsigned long long)smc_sb, (unsigned long long)smc_sr);
++	    (unsigned long long)smc_in, (unsigned long long)smc_sb, (unsigned long long)smc_sr);
+ }
+ 
+ static void
+@@ -632,19 +636,47 @@ mt6899_afe_setup(void)
+ 	aud_wr32(mm_afe, 0x0038u, 0x374u);              /* AFE_APLL2_TUNER_CFG */
+ 	aud_wr32(mm_afe, 0x0bd4u, 0x7fff0412u);
+ 	aud_wr32(mm_afe, 0x0c54u, 0x7fff0412u);
+-	aud_wr32(mm_afe, 0x1204u, 0xb8u);               /* ETDM pad/clock */
+-	aud_wr32(mm_afe, 0x1680u, 0x88b2a008u);         /* ETDM_0_3_COWORK_CON0 */
+-	/* ETDM_IN0 (clock master) & ETDM_OUT0 (I2S0 48 kHz 32b stereo) */
++	aud_wr32(mm_afe, 0x1204u, 0xb8u);               /* AFE_AUD_PAD_TOP_CFG0 */
++	aud_wr32(mm_afe, 0x4400u, 0x1u);                /* AFE_MEMIF_CON0 */
++	/* ETDM_0_3_COWORK_CON0..3 (exact measured HyperOS values) */
++	aud_wr32(mm_afe, 0x1680u, 0x88b2a008u);
++	aud_wr32(mm_afe, 0x1684u, 0x0022a300u);
++	aud_wr32(mm_afe, 0x1688u, 0xc5f6ed4cu);
++	aud_wr32(mm_afe, 0x168cu, 0x0066e744u);
++	/* ETDM_IN0 (clock master, 48 kHz 32b LRCK width=31) & ETDM_OUT0 (I2S0 48 kHz 32b stereo) */
+ 	aud_wr32(mm_afe, 0x1300u, 0x109ff802u);
++	aud_wr32(mm_afe, 0x1304u, 0x800984a5u);
+ 	aud_wr32(mm_afe, 0x1308u, 0x0410c462u);
+ 	aud_wr32(mm_afe, 0x130cu, 0x15f80000u);
+ 	aud_wr32(mm_afe, 0x1310u, 0x00a00100u);
++	aud_wr32(mm_afe, 0x1318u, 0x55555555u);
++	aud_wr32(mm_afe, 0x131cu, 0xaaaaaaaau);
++	aud_wr32(mm_afe, 0x1320u, 0x40004000u);
++	aud_wr32(mm_afe, 0x1324u, 0x00001000u);
+ 	aud_wr32(mm_afe, 0x1480u, 0x109ff800u);
++	aud_wr32(mm_afe, 0x1484u, 0x200184c5u);
++	aud_wr32(mm_afe, 0x1488u, 0x04f00406u);
++	aud_wr32(mm_afe, 0x148cu, 0x76543210u);
+ 	aud_wr32(mm_afe, 0x1490u, 0x0a000445u);
+-	/* Crossbar: DL_24CH_CH1 -> I2SOUT0_CH1, DL_24CH_CH2 -> I2SOUT0_CH2 */
++	aud_wr32(mm_afe, 0x1498u, 0x55555555u);
++	aud_wr32(mm_afe, 0x149cu, 0xaaaaaaaau);
++	aud_wr32(mm_afe, 0x14a0u, 0xfedcba98u);
++	/* Crossbar: clear CONN108/109 & 16/24-bit overrides, route DL_24CH_CH1/2 -> I2SOUT0_CH1/2 */
++	aud_wr32(mm_afe, 0x40ecu, 0u);                  /* AFE_CONN_16BIT_3 */
++	aud_wr32(mm_afe, 0x410cu, 0u);                  /* AFE_CONN_24BIT_3 */
++	aud_wr32(mm_afe, 0x2e00u, 0u);
++	aud_wr32(mm_afe, 0x2e08u, 0u);
++	aud_wr32(mm_afe, 0x2e10u, 0u);
++	aud_wr32(mm_afe, 0x2e14u, 0u);
++	aud_wr32(mm_afe, 0x2e18u, 0u);
++	aud_wr32(mm_afe, 0x2e20u, 0u);
++	aud_wr32(mm_afe, 0x2e28u, 0u);
++	aud_wr32(mm_afe, 0x2e30u, 0u);
++	aud_wr32(mm_afe, 0x2e34u, 0u);
++	aud_wr32(mm_afe, 0x2e38u, 0u);
+ 	aud_wr32(mm_afe, 0x2e04u, 0x00400000u);
+ 	aud_wr32(mm_afe, 0x2e24u, 0x00800000u);
+-	/* DL_24CH SRAM ring (0x11060000..0x11063FFF) */
++	/* DL_24CH SRAM ring (0x11060000..0x11063FFF), S24_LE (HD_MODE=1, HALIGN=0) */
+ 	aud_wr32(mm_afe, 0x4620u, 0u);
+ 	aud_wr32(mm_afe, 0x4624u, AFE_SRAM_PA);
+ 	aud_wr32(mm_afe, 0x4630u, 0u);
+@@ -654,7 +686,87 @@ mt6899_afe_setup(void)
+ 	aud_wr32(mm_afe, 0x0014u, 0x9u);                /* AUDIO_ENGEN_CON0 APLL2 ON */
+ }
+ 
+-/* ---- SmartPA (FourSemi FS19XX & Awinic AW88261) ---- */
++/* ---- SmartPA (FourSemi FS1958/FS19XX & Awinic AW88261) ---- */
++
++static int
++fs19xx_set_bf(uint8_t addr, uint16_t bf, uint16_t val)
++{
++	uint8_t reg = (uint8_t)(bf & 0xffu);
++	uint8_t pos = (uint8_t)((bf >> 8) & 0x0fu);
++	uint8_t len = (uint8_t)((bf >> 12) & 0x0fu);
++	if (len == 15u && pos == 0u) {
++		return i2c6_wr16(addr, reg, val);
++	}
++	uint16_t oldv = 0;
++	int e = i2c6_rd16(addr, reg, &oldv);
++	if (e != 0) {
++		return e;
++	}
++	uint32_t msk = (((1u << (len + 1u)) - 1u) << pos) & 0xffffu;
++	uint16_t newv = (uint16_t)((oldv & ~msk) | (((uint32_t)val << pos) & msk));
++	return (newv == oldv) ? 0 : i2c6_wr16(addr, reg, newv);
++}
++
++/*
++ * Cold-boot register preset for rodin's populated FourSemi FS1958 pair (0x34 Top/Left,
++ * 0x35 Bottom/Right), decoded from O10's /vendor/firmware/fs19xx.fsm (REG_COMMON + Music scene).
++ * Leaves both amplifiers muted (0x30=0x0310) and powered down (0x10=0x0001, 0x11=0x0000).
++ */
++static void
++fs19xx_cold_init(uint8_t a)
++{
++	static const struct { uint16_t bf, val; } comm_pre[] = {
++		{ 0xf0bd, 0x4446 }, { 0xf0be, 0x0306 }, { 0xf0bc, 0x0a83 }, { 0xf021, 0x85e0 },
++		{ 0x0cb6, 0x0000 }, { 0x008a, 0x0001 }, { 0x0429, 0x0000 }, { 0x0f39, 0x0001 },
++		{ 0xf041, 0x0005 }, { 0xf00b, 0xca91 }, { 0x05d9, 0x0000 }, { 0x16ee, 0x0003 },
++		{ 0xf04a, 0x8000 }, { 0xf04b, 0x8000 }, { 0xf04c, 0x76ab }, { 0xf011, 0x0001 },
++		{ 0x00e0, 0x0001 }, { 0xf011, 0x0000 }, { 0xf00b, 0x0000 }, { 0xf019, 0x0426 },
++	};
++	static const struct { uint16_t bf, val; } comm_post[] = {
++		{ 0xf019, 0x8426 }, { 0xf017, 0x980b }, { 0xf05f, 0x0015 }, { 0xf018, 0xd408 },
++		{ 0x644c, 0x006a }, { 0x38bc, 0x0004 }, { 0xf0bd, 0x3c43 }, { 0xf0be, 0x1810 },
++		{ 0xf0bf, 0x1211 }, { 0xf081, 0x0522 },
++	};
++	static const struct { uint16_t bf, val; } music_scene[] = {
++		{ 0xf020, 0x64e2 }, { 0xf015, 0x000f }, { 0x9616, 0x03ff }, { 0x0f3c, 0x0001 },
++		{ 0x1ebc, 0x0000 }, { 0x0d4c, 0x0001 }, { 0xf045, 0xffee }, { 0xf046, 0x007f },
++		{ 0xf047, 0x44a1 }, { 0xf048, 0x0000 }, { 0xf049, 0x0bb7 }, { 0x0011, 0x0001 },
++		{ 0xf00b, 0xca91 }, { 0xf0e9, 0x2014 }, { 0xf022, 0x0000 }, { 0xf0c4, 0x4077 },
++		{ 0xf0c7, 0x00e0 }, { 0xf0ed, 0x9000 }, { 0xf00b, 0x0000 }, { 0x0011, 0x0000 },
++		{ 0xf00b, 0xca91 }, { 0x0cd7, 0x0000 }, { 0xf00b, 0x0000 },
++	};
++
++	(void)i2c6_wr16(a, 0x10u, 0x0002u);             /* I2CR soft reset */
++	aud_sleep_ms(15);
++	(void)i2c6_wr16(a, 0x10u, 0x0001u);             /* PWDN */
++	(void)i2c6_wr16(a, 0x30u, 0x0310u);             /* mute */
++	aud_sleep_ms(5);
++	(void)i2c6_wr16(a, 0x14u, 0x01cau);
++
++	for (unsigned i = 0; i < sizeof(comm_pre) / sizeof(comm_pre[0]); i++) {
++		(void)fs19xx_set_bf(a, comm_pre[i].bf, comm_pre[i].val);
++	}
++	/* Channel-specific slot/routing: 0x34 = Top/Left, 0x35 = Bottom/Right */
++	(void)i2c6_wr16(a, 0x1au, a == 0x34u ? 0x0000u : 0x0011u);
++	(void)i2c6_wr16(a, 0x1cu, a == 0x34u ? 0x4042u : 0x4446u);
++	for (unsigned i = 0; i < sizeof(comm_post) / sizeof(comm_post[0]); i++) {
++		(void)fs19xx_set_bf(a, comm_post[i].bf, comm_post[i].val);
++	}
++	for (unsigned i = 0; i < sizeof(music_scene) / sizeof(music_scene[0]); i++) {
++		(void)fs19xx_set_bf(a, music_scene[i].bf, music_scene[i].val);
++	}
++	(void)i2c6_wr16(a, 0x30u, 0x0310u);             /* keep muted */
++	(void)i2c6_wr16(a, 0x10u, 0x0001u);             /* keep powered down */
++	(void)i2c6_wr16(a, 0x11u, 0x0000u);
++
++	uint16_t r14 = 0, r17 = 0, r1a = 0, r4c = 0;
++	(void)i2c6_rd16(a, 0x14u, &r14);
++	(void)i2c6_rd16(a, 0x17u, &r17);
++	(void)i2c6_rd16(a, 0x1au, &r1a);
++	(void)i2c6_rd16(a, 0x4cu, &r4c);
++	printf("RODIN AUDIO: FS19XX 0x%02x cold-init r14=0x%04x r17=0x%04x r1a=0x%04x r4c=0x%04x\n",
++	    a, r14, r17, r1a, r4c);
++}
+ 
+ static void
+ pa_probe(void)
+@@ -712,6 +824,11 @@ pa_probe(void)
+ 		rodin_gpio_pin_out(63, true);
+ 		aud_sleep_ms(12);
+ 	}
++	if (pa_kind == PA_FS19XX) {
++		for (unsigned i = 0; i < pa_count; i++) {
++			fs19xx_cold_init(pa_addrs[i]);
++		}
++	}
+ 	aud_wr32(mm_afe, 0x1300u, 0x109ff802u);
+ 	aud_wr32(mm_afe, 0x1480u, 0x109ff800u);
+ }
+@@ -840,7 +957,11 @@ hw_stream_start(uint32_t *sw_frame)
+ 	uint32_t c1 = aud_rd32(mm_afe, 0x462cu);
+ 	pa_start();
+ 	*sw_frame = (sram_hw_frame() + 384u) & SRAM_MASK; /* 8 ms lead */
++	pa_active = true;
++	lck_mtx_lock(&rodin_audio_mtx);
++	last_sound_ns = aud_now_ns();
+ 	hw_running = true;
++	lck_mtx_unlock(&rodin_audio_mtx);
+ 	printf("RODIN AUDIO: stream started CUR 0x%x -> 0x%x CON0=0x%x\n",
+ 	    c0, c1, aud_rd32(mm_afe, 0x4640u));
+ }
+@@ -848,7 +969,7 @@ hw_stream_start(uint32_t *sw_frame)
+ static void
+ hw_stream_stop(void)
+ {
+-	if (!hw_running) {
++	if (!pa_active) {
+ 		return;
+ 	}
+ 	pa_stop();
+@@ -859,7 +980,7 @@ hw_stream_stop(void)
+ 	for (uint32_t i = 0; i < AFE_SRAM_SIZE / 4u; i++) {
+ 		sram32[i] = 0u;
+ 	}
+-	hw_running = false;
++	pa_active = false;
+ 	printf("RODIN AUDIO: stream idle-stopped (written=%llu played=%llu dropped=%llu peak=%u)\n",
+ 	    (unsigned long long)total_written, (unsigned long long)total_played,
+ 	    (unsigned long long)total_dropped, last_peak);
+@@ -910,11 +1031,13 @@ rodin_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 			fade_pos = 0;
+ 			continue;
+ 		}
+-		uint32_t gain = aud_gain_q16(vol_below, vol_muted);
++		uint32_t gain = aud_gain_q16(vol_below + vol_headroom, vol_muted);
+ 		uint64_t now_ns = aud_now_ns();
+ 		bool idle_expired = (now_ns > last_sound_ns) &&
+ 		    ((now_ns - last_sound_ns) > (uint64_t)IDLE_STOP_MS * NSEC_PER_MSEC);
+ 		if (idle_expired) {
++			/* Mark stopped BEFORE unlocking so dither writes during pa_stop() do not re-trigger start */
++			hw_running = false;
+ 			ring_rd = ring_wr;
+ 			lck_mtx_unlock(&rodin_audio_mtx);
+ 			hw_stream_stop();
+@@ -948,9 +1071,20 @@ rodin_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 			}
+ 			int32_t sl = (l * (int32_t)g) >> 16;
+ 			int32_t sr = (r * (int32_t)g) >> 16;
++			if (sl > 32767) {
++				sl = 32767;
++			} else if (sl < -32768) {
++				sl = -32768;
++			}
++			if (sr > 32767) {
++				sr = 32767;
++			} else if (sr < -32768) {
++				sr = -32768;
++			}
+ 			uint32_t sidx = (sw_frame & SRAM_MASK) * 2u;
+-			sram32[sidx] = sl << 16;
+-			sram32[sidx + 1u] = sr << 16;
++			/* AFE_DL_24CH_CON0 = 0x82330a69 is S24_LE (HD_MODE=1, HALIGN=0): signed 24-bit in bits [23:0]. */
++			sram32[sidx] = sl << 8;
++			sram32[sidx + 1u] = sr << 8;
+ 			sw_frame = (sw_frame + 1u) & SRAM_MASK;
+ 		}
+ 		__asm__ volatile ("dsb osh" ::: "memory");
+@@ -1115,6 +1249,10 @@ rodin_audio_test_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
+ 	return 0;
+ }
+ 
++SYSCTL_UINT(_kern, OID_AUTO, rodin_audio_headroom, CTLFLAG_RW | CTLFLAG_LOCKED,
++    &vol_headroom, 0,
++    "0411: speaker ceiling headroom in eighths of a dB (default 96 = 12.0 dB)");
++
+ SYSCTL_PROC(_kern, OID_AUTO, rodin_audio_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+     NULL, 0, rodin_audio_test_sysctl, "I",
+     "0409: query SmartPA kind (0=none,1=FS19XX,2=AW88261) or write 1 to play 440 Hz test tone");
+@@ -1124,6 +1262,7 @@ rodin_audio_init(void)
+ {
+ 	uint32_t enabled = 1;
+ 	(void)PE_parse_boot_argn("rodinaudio", &enabled, sizeof(enabled));
++	(void)PE_parse_boot_argn("rodinheadroom", &vol_headroom, sizeof(vol_headroom));
+ 	if (enabled == 0) {
+ 		rodin_audio_rollback_plugin();
+ 		printf("RODIN AUDIO: disabled by boot-arg rodinaudio=0\n");
+-- 
+2.51.0.windows.2
+

@@ -63,6 +63,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #include "hakios.audio.h"
@@ -257,6 +258,11 @@ say(const char *format, ...)
 		n = sizeof(line) - 1;
 	}
 	write(2, line, (size_t)n);
+	int cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+	if (cfd >= 0) {
+		(void)write(cfd, line, (size_t)n);
+		close(cfd);
+	}
 }
 
 /* The volume control's scale: a straight line of decibels over VOLUME_RANGE_DB. */

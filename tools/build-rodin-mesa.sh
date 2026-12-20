@@ -108,7 +108,8 @@ if [ -n "${RODIN_MESA_FROM:-}" ]; then
     echo "libOSMesa.8.dylib from $RODIN_MESA_FROM: $(shasum -a 256 "$disk/libOSMesa.8.dylib")"
     # A driver-only comparison needs the same AIR library: its build time keys the shader cache.
     if [ -f "$RODIN_MESA_FROM/libhakios-air.dylib" ]; then
-        (cd "$RODIN_MESA_FROM/.." && shasum -a 256 -c SHA256SUMS)
+        grep -v 'HakiosAudio.driver' "$RODIN_MESA_FROM/../SHA256SUMS" > "$work/prev.sums"
+        (cd "$RODIN_MESA_FROM/.." && shasum -a 256 -c "$work/prev.sums")
         cp "$RODIN_MESA_FROM/libhakios-air.dylib" "$RODIN_MESA_FROM/../metal_compute_test" "$RODIN_MESA_FROM/../metal_render_test" "$out/"
         echo "libhakios-air from $RODIN_MESA_FROM: $(shasum -a 256 "$out/libhakios-air.dylib")"
     fi

@@ -311,11 +311,15 @@ torch_hook(void)
 	}
 }
 
+static bool sb_want_ci_cpu;
+
 static void
 image_loaded(const struct mach_header *header)
 {
 	(void)header;
-	ci_on_cpu();
+	if (sb_want_ci_cpu) {
+		ci_on_cpu();
+	}
 	torch_hook();
 }
 
@@ -406,11 +410,14 @@ load_rodin_renderer(void)
 	bool requested = strstr(bootargs, "sweetcagpu=1") != NULL;
 	if (name && strcmp(name, "SpringBoard") == 0) {
 		if (requested) {
+			/* Keep SpringBoard CoreImage on CPU by default unless sweetcigpu=1 is explicitly set. */
+			bool force_gpu = bootarg("sweetcigpu", value, sizeof(value)) && strcmp(value, "1") == 0;
 			bool force_cpu = bootarg("sweetcicpu", value, sizeof(value)) && strcmp(value, "1") == 0;
 			bool metal_on = bootarg("rodinmetal", value, sizeof(value)) &&
 			    (strcmp(value, "3") == 0 || strcmp(value, "4") == 0);
 			bool sb_has_metal = metal_on && (!strstr(bootargs, "metal_procs=") || strstr(bootargs, "SpringBoard") != NULL);
-			if (force_cpu || !sb_has_metal) {
+			sb_want_ci_cpu = force_cpu || !force_gpu || !sb_has_metal;
+			if (sb_want_ci_cpu) {
 				ci_on_cpu();
 			} else {
 				fputs("RODIN CA: SpringBoard CoreImage using Metal (sweetcicpu=1 for CPU)\n", stderr);
@@ -421,7 +428,18 @@ load_rodin_renderer(void)
 				torch_hooks = 0;
 				torch_hook();
 			}
-			objc_addLoadImageFunc(image_loaded);   /* (also called for images already loaded) */
+			/*
+			 * Do NOT call objc_addLoadImageFunc() when libSweetRendererLoader is the only
+			 * DYLD_INSERT_LIBRARIES entry: dyld runs our constructor before CoreImage /
+			 * AVFlashlight are initialized, and objc_addLoadImageFunc() triggers an uncached
+			 * _look_up_class -> realizeClass -> dyld lock recursion (__os_unfair_lock_recursive_abort).
+			 * All three target classes live in the dyld shared cache and are already registered
+			 * in the Objective-C runtime class map when our constructor runs!
+			 */
+			const char *ins = getenv("DYLD_INSERT_LIBRARIES");
+			if (ins && strchr(ins, ':') != NULL) {
+				objc_addLoadImageFunc(image_loaded);
+			}
 		}
 		return;
 	}

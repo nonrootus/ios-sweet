@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0415-rodin-cam-i2c-vufs18-dma36.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0414-rodin-imu-keep-iomap.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0413-rodin-cam-imu-oled-dt2w-24bit-pan-fps-opt.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0412-rodin-fps-dvfsrc-chg3a-vib-photos.patch"
@@ -663,3 +664,7 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 # 0414 keeps io_map MMIO pages permanently mapped in rodin_imu.c (16 KB pmap_remove_options panic fix) and avoids 0x8f560000 Wi-Fi DMA pool.
 git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0414-rodin-imu-keep-iomap.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0414-rodin-imu-keep-iomap.patch"
+# 0415 fixes MT6363 VUFS18 1.8V camera DOVDD + OP_EN2 enable under rodin_pmif_mtx, I2C7/IMP_S physical bases (0x11d02000/0x11d03000), mtk_i2c_init_hw softreset, WRRD start bit, and 36-bit CAMSV1 DMA allocation.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0415-rodin-cam-i2c-vufs18-dma36.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0415-rodin-cam-i2c-vufs18-dma36.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN CAM: MT6363 VUFS18 vosel=' > /dev/null

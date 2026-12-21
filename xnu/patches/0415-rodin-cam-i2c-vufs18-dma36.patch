@@ -1,0 +1,291 @@
+diff --git a/bsd/dev/rodin_cam.c b/bsd/dev/rodin_cam.c
+index 0d2f8de..4927276 100644
+--- a/bsd/dev/rodin_cam.c
++++ b/bsd/dev/rodin_cam.c
+@@ -65,6 +65,7 @@ extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern void clean_dcache64(addr64_t addr, unsigned count, int phys);
+ extern void rodin_gpio_pin_mode(unsigned pin, unsigned mode);
+ extern void rodin_gpio_pin_out(unsigned pin, bool high);
++extern int rodin_pmic_cam_vufs18_enable(void);
+ 
+ /* ---- MT6899 Physical Register Bases ---- */
+ #define TOPCK_PA                0x10000000u
+@@ -80,8 +81,8 @@ extern void rodin_gpio_pin_out(unsigned pin, bool high);
+ #define IOCFG_TR_PA             0x11c30000u
+ #define I2C8_PA                 0x11cb1000u
+ #define IMP_E_PA                0x11cb2000u
+-#define I2C7_PA                 0x11f01000u
+-#define IMP_S_PA                0x11f02000u
++#define I2C7_PA                 0x11d02000u
++#define IMP_S_PA                0x11d03000u
+ #define CAMMAIN_PA              0x1a000000u
+ #define LARB13_PA               0x1a001000u
+ #define LARB14_PA               0x1a002000u
+@@ -138,14 +139,19 @@ extern void rodin_gpio_pin_out(unsigned pin, bool high);
+ #define I2C_CONTROL             0x10u
+ #define I2C_TRANSFER_LEN        0x14u
+ #define I2C_TRANSAC_LEN         0x18u
++#define I2C_DELAY_LEN           0x1cu
+ #define I2C_TIMING              0x20u
+ #define I2C_START               0x24u
+ #define I2C_EXT_CONF            0x28u
+ #define I2C_LTIMING             0x2cu
++#define I2C_HS                  0x30u
+ #define I2C_IO_CONFIG           0x34u
+ #define I2C_FIFO_ADDR_CLR       0x38u
++#define I2C_DEBUGCTRL           0x3cu
+ #define I2C_TRANSFER_LEN_AUX    0x44u
+ #define I2C_CLOCK_DIV           0x48u
++#define I2C_SOFTRESET           0x50u
++#define I2C_OFFSET              0x90u
+ #define I2C_SLAVE_ADDR1         0x94u
+ 
+ #define I2C_CTL_RS              (1u << 1)
+@@ -865,54 +871,14 @@ cam_map_mmio(void)
+ static void
+ cam_ensure_vufs18_on(void)
+ {
+-	if (!mm_pmif) {
+-		return;
+-	}
+-	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+-	unsigned spin = 0;
+-	while (PMIF_FSM(cam_rd32(mm_pmif, PMIF_SWINF2_STA)) != PMIF_FSM_IDLE) {
+-		if (++spin > 200u) {
+-			ml_set_interrupts_enabled(intr);
+-			return;
+-		}
+-		delay(1);
+-	}
+-	/* Read MT6363 VUFS18_EN (0x1c3f) */
+-	uint32_t rcmd = (6u << 30) | (MT6363_SID << 24) | MT6363_VUFS18_EN;
+-	cam_wr32(mm_pmif, PMIF_SWINF2_ACC, rcmd);
+-	for (spin = 0; spin < 200u; spin++) {
+-		if (PMIF_FSM(cam_rd32(mm_pmif, PMIF_SWINF2_STA)) == PMIF_FSM_WFVLDCLR) {
+-			break;
+-		}
+-		delay(1);
+-	}
+-	if (PMIF_FSM(cam_rd32(mm_pmif, PMIF_SWINF2_STA)) == PMIF_FSM_WFVLDCLR) {
+-		uint32_t en = cam_rd32(mm_pmif, PMIF_SWINF2_RDATA) & 0xffu;
+-		cam_wr32(mm_pmif, PMIF_SWINF2_VLD_CLR, 1u);
+-		for (spin = 0; spin < 100u; spin++) {
+-			if (PMIF_FSM(cam_rd32(mm_pmif, PMIF_SWINF2_STA)) == PMIF_FSM_IDLE) {
+-				break;
+-			}
+-			delay(1);
+-		}
+-		if ((en & 1u) == 0 && PMIF_FSM(cam_rd32(mm_pmif, PMIF_SWINF2_STA)) == PMIF_FSM_IDLE) {
+-			/* Enable VUFS18 bit 0 (voltage already preset to 1.8 V by preloader) */
+-			uint32_t wcmd = (7u << 29) | (MT6363_SID << 24) | MT6363_VUFS18_EN;
+-			cam_wr32(mm_pmif, PMIF_SWINF2_WDATA, 1u);
+-			cam_wr32(mm_pmif, PMIF_SWINF2_ACC, wcmd);
+-			for (spin = 0; spin < 200u; spin++) {
+-				if (PMIF_FSM(cam_rd32(mm_pmif, PMIF_SWINF2_STA)) == PMIF_FSM_IDLE) {
+-					break;
+-				}
+-				delay(1);
+-			}
+-		}
+-	}
+-	ml_set_interrupts_enabled(intr);
++	(void)rodin_pmic_cam_vufs18_enable();
++	delay(500);
+ }
+ 
+ /* ---- MT6899 I2C v2 Camera Bus Controller (I2C2, I2C7, I2C8) ---- */
+ 
++static bool cam_i2c_hw_inited[3];
++
+ static vm_offset_t
+ cam_i2c_mmio(enum cam_i2c_bus_id bus)
+ {
+@@ -932,13 +898,13 @@ cam_i2c_clk_enable(enum cam_i2c_bus_id bus)
+ {
+ 	cam_wr32(mm_perao, 0x030u, 0x02u);      /* peraop_dma_b ungate */
+ 	cam_wr32(mm_topck, 0x0c8u, 0x80u);      /* i2c_sel ungate */
+-	/* IMP_IIC_WRAP +0xe04 = AP_CLOCK_CG_CLR (ungate) */
++	/* IMP_IIC_WRAP +0xe04 = AP_CLOCK_CG_CLR (ungate all wrap I2C channels) */
+ 	if (bus == CAM_BUS_I2C2) {
+-		cam_wr32(mm_imp_en, 0x0e04u, 0x01u);
++		cam_wr32(mm_imp_en, 0x0e04u, 0xffu);
+ 	} else if (bus == CAM_BUS_I2C7) {
+-		cam_wr32(mm_imp_s, 0x0e04u, 0x01u);
++		cam_wr32(mm_imp_s, 0x0e04u, 0xffu);
+ 	} else {
+-		cam_wr32(mm_imp_e, 0x0e04u, 0x02u);
++		cam_wr32(mm_imp_e, 0x0e04u, 0xffu);
+ 	}
+ }
+ 
+@@ -960,21 +926,38 @@ cam_i2c_bus_init(enum cam_i2c_bus_id bus)
+ 		cam_gpio_mode(PIN_I2C8_SDA, 1u);
+ 	}
+ 
+-	if (cam_rd16(base, I2C_TIMING) == 0) {
++	if (!cam_i2c_hw_inited[(unsigned)bus]) {
++		/* Exact traced mtk_i2c_init_hw sequence on rodin (i2cw.txt 2657.478768) */
++		cam_wr16(base, I2C_START, 0u);
++		cam_wr16(base, I2C_INTR_STAT, 0u);
++		cam_wr16(base, I2C_SOFTRESET, 0x0021u);
++		delay(50);
++		cam_wr16(base, I2C_SOFTRESET, 0u);
+ 		cam_wr16(base, I2C_IO_CONFIG, 0x0003u);
+-		cam_wr16(base, I2C_CLOCK_DIV, 0x0000u);
++		cam_wr16(base, I2C_HS, 0u);
++		cam_wr16(base, I2C_LTIMING, 0u);
+ 		if (bus == CAM_BUS_I2C8) {
+ 			/* 1 MHz Fast-Mode Plus for IMX882 */
+ 			cam_wr16(base, I2C_EXT_CONF, 0x3e01u);
++			cam_wr16(base, I2C_CLOCK_DIV, 0u);
++			cam_wr16(base, I2C_OFFSET, 0u);
++			cam_wr16(base, I2C_DEBUGCTRL, 0u);
+ 			cam_wr16(base, I2C_TIMING, 0x0034u);
++			cam_wr16(base, I2C_HS, 0u);
+ 			cam_wr16(base, I2C_LTIMING, 0x010cu);
+ 		} else {
+ 			/* 400 kHz Fast-Mode for SC820CS & WL2866D */
+ 			cam_wr16(base, I2C_EXT_CONF, 0x9c01u);
++			cam_wr16(base, I2C_CLOCK_DIV, 0u);
++			cam_wr16(base, I2C_OFFSET, 0u);
++			cam_wr16(base, I2C_DEBUGCTRL, 0u);
+ 			cam_wr16(base, I2C_TIMING, 0x0322u);
++			cam_wr16(base, I2C_HS, 0u);
+ 			cam_wr16(base, I2C_LTIMING, 0x0121u);
+ 		}
+ 		cam_wr16(base, I2C_CONTROL, I2C_CTL_ACKERR_DET_EN | I2C_CTL_CLK_EXT_EN);
++		cam_wr16(base, I2C_DELAY_LEN, 0x0002u);
++		cam_i2c_hw_inited[(unsigned)bus] = true;
+ 	}
+ 	cam_wr16(base, I2C_INTR_MASK, 0u);
+ 	cam_wr16(base, I2C_INTR_STAT, 0x3ffu);
+@@ -1052,7 +1035,7 @@ cam_i2c_wrrd(enum cam_i2c_bus_id bus, uint8_t addr7, const uint8_t *wbuf, uint16
+ 	for (uint16_t i = 0; i < wlen; i++) {
+ 		*(volatile uint8_t *)(base + I2C_DATA_PORT) = wbuf[i];
+ 	}
+-	cam_wr16(base, I2C_START, I2C_START_TRANSAC | I2C_START_RS_MUL_TRIG);
++	cam_wr16(base, I2C_START, I2C_START_TRANSAC);
+ 	for (unsigned i = 0; i < 1000u; i++) {
+ 		st = cam_rd16(base, I2C_INTR_STAT);
+ 		if (st & (I2C_ST_COMP | bad)) {
+@@ -1063,6 +1046,11 @@ cam_i2c_wrrd(enum cam_i2c_bus_id bus, uint8_t addr7, const uint8_t *wbuf, uint16
+ 	cam_wr16(base, I2C_INTR_STAT, st);
+ 	if (!(st & I2C_ST_COMP) || (st & bad)) {
+ 		cam_wr16(base, I2C_FIFO_ADDR_CLR, 1u);
++		if (i2c_err_logged < 12u) {
++			i2c_err_logged++;
++			printf("RODIN CAM: i2c%d wrrd(0x%02x) failed st=0x%04x\n",
++			    bus == CAM_BUS_I2C2 ? 2 : (bus == CAM_BUS_I2C7 ? 7 : 8), addr7, st);
++		}
+ 		lck_mtx_unlock(&rodin_cam_i2c_mtx);
+ 		return (st & bad) ? ENXIO : ETIMEDOUT;
+ 	}
+@@ -2716,11 +2704,13 @@ SYSCTL_PROC(_kern, OID_AUTO, rodin_cam_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
+ static void
+ cam_alloc_dma_buffers(void)
+ {
+-	ppnum_t max_pnum_4g = (ppnum_t)atop_64(0x00000000fffff000ULL);
++	/* ISP8 CAMSV1 programs 36-bit physical addresses via SVDMA_BASE_MSB (pa >> 32);
++	 * XNU DRAM on rodin lives at 0x1c0000000..0x3bfffffff. */
++	ppnum_t max_pnum_36b = (ppnum_t)atop_64(0x0000000fffffffffULL);
+ 	cam_shm_alloc_bytes = round_page(RODIN_CAM_SHM_BYTES);
+ 
+ 	kern_return_t kr = kmem_alloc_contig(kernel_map, &cam_shm_va, cam_shm_alloc_bytes,
+-	    PAGE_MASK, max_pnum_4g, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++	    PAGE_MASK, max_pnum_36b, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
+ 	if (kr != KERN_SUCCESS) {
+ 		kr = kmem_alloc(kernel_map, &cam_shm_va, cam_shm_alloc_bytes,
+ 		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
+@@ -2736,16 +2726,16 @@ cam_alloc_dma_buffers(void)
+ 	(void)mach_make_memory_entry_64(kernel_map, &entry_sz, (mach_vm_offset_t)cam_shm_va,
+ 	    MAP_MEM_VM_SHARE | VM_PROT_READ, &cam_shm_port, MACH_PORT_NULL);
+ 
+-	/* Allocate <4 GiB physically contiguous RAW10 DMA buffers for ISP8 CAMSV1 */
++	/* Allocate 36-bit physically contiguous RAW10 DMA buffers for ISP8 CAMSV1 */
+ 	vm_size_t try_sizes[2] = { round_page(RAW_DMA_BUF_SIZE), round_page(RAW_DMA_FALLBACK_SIZE) };
+ 	for (unsigned s = 0u; s < 2u && raw_dma_count == 0u; s++) {
+ 		vm_size_t sz = try_sizes[s];
+ 		for (unsigned b = 0u; b < 2u; b++) {
+ 			vm_offset_t va = 0;
+-			if (kmem_alloc_contig(kernel_map, &va, sz, PAGE_MASK, max_pnum_4g, 0,
+-			    KMA_LOMEM | KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS && va != 0) {
++			if (kmem_alloc_contig(kernel_map, &va, sz, PAGE_MASK, max_pnum_36b, 0,
++			    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS && va != 0) {
+ 				uint64_t pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va));
+-				if (pa != 0 && (pa + (uint64_t)sz) <= 0x100000000ULL) {
++				if (pa != 0 && (pa + (uint64_t)sz) <= 0x1000000000ULL) {
+ 					raw_dma_va[raw_dma_count] = va;
+ 					raw_dma_pa[raw_dma_count] = pa;
+ 					raw_dma_bytes = sz;
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 5afd944..2212780 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -193,6 +193,9 @@ static const struct {
+ #define MT6363_VCN13_VOCAL      0x1f88  /* read-only diagnostic */
+ #define MT6363_VBOCK0           0x024c  /* VS2 buck voltage: 0x74 = 1.45 V */
+ #define MT6363_VS2_VOTER_SET    0x149b  /* bit 4 = connsys' vote */
++#define MT6363_VUFS18_EN        0x1c3f  /* bit 0 enable, bit 1 LP (1.8 V camera DOVDD + I2C pull-up) */
++#define MT6363_VUFS18_OPEN      0x1c46  /* bit 7 SW_OP_EN (OP_EN0 + 2) */
++#define MT6363_VUFS18_VOSEL     0x1f18  /* bits 3:0, ldo_volt_table3: 12 = 1.8 V */
+ #define MT6368_VANT18_EN        0x1c23  /* bit 0 enable, bit 1 low power (owner's yes 2026-11-21) */
+ #define MT6368_VANT18_MON       0x1c27  /* read-only monitor */
+ #define MT6368_VANT18_OPEN      0x1c2a  /* bit 7 SW_OP_EN */
+@@ -233,7 +236,8 @@ rodin_pmic_readable(uint8_t sid, uint16_t addr)
+ 		       addr == MT6363_VCN13_MON || addr == MT6363_VCN13_VOSEL_SLP || addr == MT6363_VCN13_VOCAL ||
+ 		       addr == MT6363_VCN13_RC67_EN || addr == MT6363_VCN13_RC89_EN ||
+ 		       addr == MT6363_VCN13_RC67_CFG || addr == MT6363_VCN13_RC89_CFG ||
+-		       addr == MT6363_VCN13_RC67_MD || addr == MT6363_VCN13_RC89_MD;
++		       addr == MT6363_VCN13_RC67_MD || addr == MT6363_VCN13_RC89_MD ||
++		       addr == MT6363_VUFS18_EN || addr == MT6363_VUFS18_OPEN || addr == MT6363_VUFS18_VOSEL;
+ 	case MT6368_SID:
+ 		return addr == MT6368_LDO_VTP_EN || addr == MT6368_VTP_VOSEL || addr == 0x08 || addr == 0x09 ||
+ 		       addr == MT6368_VANT18_MON || addr == MT6368_VANT18_OPEN ||
+@@ -264,6 +268,7 @@ rodin_pmic_writable(uint8_t sid, uint16_t addr)
+ 		       addr == MT6363_VCN13_RC67_CFG || addr == MT6363_VCN13_RC89_CFG ||
+ 		       addr == MT6363_VCN13_RC67_MD || addr == MT6363_VCN13_RC89_MD ||
+ 		       addr == MT6363_VBOCK0 || addr == MT6363_VS2_VOTER_SET ||
++		       addr == MT6363_VUFS18_EN || addr == MT6363_VUFS18_OPEN || addr == MT6363_VUFS18_VOSEL ||
+ 		       addr == 0x0a14 || addr == 0x0a33 || addr == 0x0a34;
+ 	}
+ 	return sid == MT6368_SID && (addr == MT6368_LDO_VTP_EN ||
+@@ -382,6 +387,39 @@ rodin_pmic_write(uint8_t sid, uint16_t addr, uint8_t val)
+ 	return e;
+ }
+ 
++int rodin_pmic_cam_vufs18_enable(void);
++int
++rodin_pmic_cam_vufs18_enable(void)
++{
++	static bool logged;
++	uint8_t vosel = 0, open2 = 0, en = 0;
++
++	lck_mtx_lock(&rodin_pmif_mtx);
++	int e = rodin_pmic_read_locked(MT6363_SID, MT6363_VUFS18_VOSEL, &vosel);
++	if (e == 0 && (vosel & 0x0fu) != 12u) {
++		e = rodin_pmic_write_locked(MT6363_SID, MT6363_VUFS18_VOSEL, (uint8_t)((vosel & 0xf0u) | 12u));
++	}
++	if (e == 0) {
++		e = rodin_pmic_read_locked(MT6363_SID, MT6363_VUFS18_OPEN, &open2);
++	}
++	if (e == 0 && (open2 & 0x80u) == 0u) {
++		e = rodin_pmic_write_locked(MT6363_SID, MT6363_VUFS18_OPEN, (uint8_t)(open2 | 0x80u));
++	}
++	if (e == 0) {
++		e = rodin_pmic_read_locked(MT6363_SID, MT6363_VUFS18_EN, &en);
++	}
++	if (e == 0 && (en & 0x03u) != 0x01u) {
++		e = rodin_pmic_write_locked(MT6363_SID, MT6363_VUFS18_EN, 0x01u);
++	}
++	lck_mtx_unlock(&rodin_pmif_mtx);
++	if (!logged) {
++		logged = true;
++		printf("RODIN CAM: MT6363 VUFS18 vosel=0x%02x open=0x%02x en=0x%02x (err=%d)\n",
++		    vosel, open2, en, e);
++	}
++	return e;
++}
++
+ static void
+ rodin_wait_ms(uint32_t ms)
+ {

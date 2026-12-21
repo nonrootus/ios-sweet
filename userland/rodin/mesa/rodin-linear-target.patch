@@ -22,18 +22,20 @@
     int afrc_rate = screen->force_afrc_rate;
     if (afrc_rate < 0)
        afrc_rate = pres->base.compression_rate;
-@@ -907,7 +922,24 @@
+@@ -907,7 +922,28 @@
      * want the real bitrate and not DEFAULT */
     pres->base.compression_rate = pan_afrc_get_rate(fmt, chosen_mod);
  
 -   return panfrost_resource_init_image(screen, pres, &iprops, plane_idx, NULL);
 +   /* rodin: align internal single-level 2D linear row pitches to 64 bytes (matching IOSurface's
 +    * 64-byte row alignment and ARM64 / Mali-G720 cache lines, e.g. 4544 instead of 4512 for 1125 px)
-+    * so tile-buffer writebacks, mirror blits, and CPU readbacks never split cache lines per row. */
++    * so tile-buffer writebacks, mirror blits, and CPU readbacks never split cache lines per row.
++    * pan_image_layout_init rejects explicit stride when crc is enabled or depth > 1; guard both. */
 +   struct pan_image_layout_constraints explicit_layout = {0};
-+   const struct pan_image_layout_constraints *layout = NULL;
-+   if (iprops.modifier == DRM_FORMAT_MOD_LINEAR &&
++   if (!iprops.crc &&
++       iprops.modifier == DRM_FORMAT_MOD_LINEAR &&
 +       iprops.dim == MALI_TEXTURE_DIMENSION_2D &&
++       iprops.extent_px.depth == 1 &&
 +       iprops.nr_slices == 1 && iprops.array_size == 1 &&
 +       iprops.nr_samples == 1 &&
 +       (pres->base.bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW)) &&
@@ -41,14 +43,16 @@
 +       util_format_get_num_planes(fmt) == 1) {
 +      explicit_layout.wsi_row_pitch_B =
 +         ALIGN_POT(iprops.extent_px.width * util_format_get_blocksize(fmt), 64);
-+      layout = &explicit_layout;
++      if (panfrost_resource_init_image(screen, pres, &iprops, plane_idx, &explicit_layout))
++         return true;
++      memset(&pres->plane, 0, sizeof(pres->plane));
 +   }
 +
-+   return panfrost_resource_init_image(screen, pres, &iprops, plane_idx, layout);
++   return panfrost_resource_init_image(screen, pres, &iprops, plane_idx, NULL);
  }
  
  static void
-@@ -1168,22 +1200,33 @@
+@@ -1168,22 +1204,33 @@
        if (template->bind & PIPE_BIND_SHARED)
           flags |= PAN_BO_SHAREABLE;
  

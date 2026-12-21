@@ -313,6 +313,8 @@ struct air_module {
  */
 struct air_module *air_module_read(void *mem_ctx, const void *data, size_t size,
                                    const char **error);
+struct air_module *air_module_read_header(void *mem_ctx, const void *data, size_t size,
+                                          const char **error);
 
 void air_module_print(const struct air_module *m, FILE *fp);
 

@@ -343,10 +343,6 @@ void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
 /* an SSA value, with aggregates and pointers refused */
 nir_def *air_get_ssa(struct air_ctx *c, const struct air_value *v);
 
-/* header/metadata-only bitcode reader (skips FUNCTION_BLOCK_ID instruction decoding) */
-struct air_module *air_module_read_header(void *mem_ctx, const void *data, size_t size,
-                                          const char **error);
-
 /* the NIR type of an AIR type: bit size and components */
 unsigned air_narrow_bits(const struct air_type *t);
 unsigned air_nir_bit_size(struct air_ctx *c, const struct air_type *t);

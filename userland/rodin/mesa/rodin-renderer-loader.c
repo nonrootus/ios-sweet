@@ -18,7 +18,9 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <mach-o/loader.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
@@ -146,11 +148,12 @@ ci_on_cpu(void)
 
 /*
  * SpringBoard: the flashlight. AVFlashlight asks mediaserverd, which asks the camera for its LED; there is no camera here. The
- * kernel has the LED itself (kern.rodin_torch: 0 off, 1..4), so AVFlashlight's methods go there. Control Center shows the button
- * only where MobileGestalt says "camera-flash": the module is asked for its needs without that one.
+ * kernel has the LED itself (kern.rodin_torch: 0 off, 1..4 discrete OCP81377 current steps), so AVFlashlight's methods go there.
+ * Control Center shows the button only where MobileGestalt says "camera-flash": the module is asked for its needs without that one.
  * Nothing is changed on the disk, and only if the kernel has the sysctl. Every method is replaced only if it is there.
  */
 static float torch_level;
+static int torch_last_hw = -1;
 static int torch_hooks = -1;            /* methods replaced; -1: no flashlight in the kernel */
 static IMP torch_original_needs;
 static IMP torch_original_enabled;
@@ -158,25 +161,38 @@ static IMP torch_original_enabled;
 static bool
 torch_set(float level)
 {
-	int value = level <= 0 ? 0 : level >= 1 ? 4 : 1 + (int)(level * 4);
-	if (value > 4) {
-		value = 4;
+	float clamped = !(level > 0.0f) ? 0.0f : (level > 1.0f ? 1.0f : level);
+	int step = 0;
+	if (clamped > 0.0f) {
+		step = (int)ceilf(clamped * 4.0f);
+		if (step < 1) {
+			step = 1;
+		} else if (step > 4) {
+			step = 4;
+		}
 	}
-	if (sysctlbyname("kern.rodin_torch", NULL, NULL, &value, sizeof(value)) != 0) {
-		perror("RODIN TORCH: kern.rodin_torch");
-		return false;
+	if (step != torch_last_hw) {
+		int hw_val = step;
+		if (sysctlbyname("kern.rodin_torch", NULL, NULL, &hw_val, sizeof(hw_val)) != 0) {
+			perror("RODIN TORCH: kern.rodin_torch");
+			return false;
+		}
+		torch_last_hw = step;
 	}
-	torch_level = value ? level : 0;
+	torch_level = step > 0 ? clamped : 0.0f;
 	return true;
 }
 
-static void
+static bool
 torch_change(id self, float level)
 {
-	/* the button follows it by key-value observing */
-	((void (*)(id, SEL, CFStringRef))objc_msgSend)(self, sel_registerName("willChangeValueForKey:"), CFSTR("flashlightLevel"));
-	(void)torch_set(level);
-	((void (*)(id, SEL, CFStringRef))objc_msgSend)(self, sel_registerName("didChangeValueForKey:"), CFSTR("flashlightLevel"));
+	/* SpringBoard's SBUIFlashlightController follows @"flashlightLevel" via KVO */
+	SEL will_sel = sel_registerName("willChangeValueForKey:");
+	SEL did_sel = sel_registerName("didChangeValueForKey:");
+	((void (*)(id, SEL, CFStringRef))objc_msgSend)(self, will_sel, CFSTR("flashlightLevel"));
+	bool ok = torch_set(level);
+	((void (*)(id, SEL, CFStringRef))objc_msgSend)(self, did_sel, CFSTR("flashlightLevel"));
+	return ok;
 }
 
 static BOOL torch_yes(id self, SEL cmd) { (void)self; (void)cmd; return YES; }
@@ -205,21 +221,20 @@ torch_set_level(id self, SEL cmd, float level, id *error)
 	if (error) {
 		*error = nil;
 	}
-	torch_change(self, level);
-	return YES;
+	return torch_change(self, level) ? YES : NO;
 }
 
 static BOOL
 torch_on(id self, SEL cmd, id *error)
 {
-	return torch_set_level(self, cmd, 1, error);
+	return torch_set_level(self, cmd, 1.0f, error);
 }
 
 static void
 torch_off(id self, SEL cmd)
 {
 	(void)cmd;
-	torch_change(self, 0);
+	(void)torch_change(self, 0.0f);
 }
 
 /* a set of the module's needs, without the camera's flash */
@@ -291,6 +306,14 @@ torch_hook(void)
 		torch_replace(cls, "dealloc", (IMP)torch_dealloc);
 		torch_replace(cls, "isAvailable", (IMP)torch_yes);
 		torch_replace(cls, "isOverheated", (IMP)torch_no);
+		/* Ensure direct KVO / selector access for -overheated and -available also succeeds */
+		SEL over_sel = sel_registerName("overheated");
+		Method over_m = class_getInstanceMethod(cls, over_sel);
+		if (over_m && (!class_getSuperclass(cls) || over_m != class_getInstanceMethod(class_getSuperclass(cls), over_sel))) {
+			(void)method_setImplementation(over_m, (IMP)torch_no);
+		} else {
+			(void)class_addMethod(cls, over_sel, (IMP)torch_no, "B@:");
+		}
 		torch_replace(cls, "flashlightLevel", (IMP)torch_get_level);
 		torch_replace(cls, "setFlashlightLevel:withError:", (IMP)torch_set_level);
 		torch_replace(cls, "turnPowerOnWithError:", (IMP)torch_on);
@@ -312,8 +335,13 @@ torch_hook(void)
 }
 
 static int vib_hooks = -1;
-static IMP vib_original_play;
+static IMP vib_orig_impact;
+static IMP vib_orig_impact_intensity;
+static IMP vib_orig_selection;
+static IMP vib_orig_notification;
+static IMP kb_orig_key_down;
 static uint64_t vib_last_ns;
+static uint64_t kb_last_ns;
 
 static void
 vib_marker(id self, SEL cmd)
@@ -323,68 +351,148 @@ vib_marker(id self, SEL cmd)
 }
 
 static void
-vib_play_feedback(id self, SEL cmd, id feedback, double minInterval, double *since, BOOL regularPace)
+vib_pulse(int val, uint64_t min_gap_ns, uint64_t *slot)
 {
-	if (vib_original_play) {
-		((void (*)(id, SEL, id, double, double *, BOOL))vib_original_play)(
-		    self, cmd, feedback, minInterval, since, regularPace);
-	}
 	struct timespec ts;
-	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-		uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-		uint64_t prev = __atomic_load_n(&vib_last_ns, __ATOMIC_RELAXED);
-		if (now_ns - prev >= 25000000ull &&
-		    __atomic_compare_exchange_n(&vib_last_ns, &prev, now_ns, false,
-			__ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-			Class selCls = objc_lookUpClass("UISelectionFeedbackGenerator");
-			Class notCls = objc_lookUpClass("UINotificationFeedbackGenerator");
-			int mode = 2;
-			if (selCls && ((BOOL (*)(id, SEL, Class))objc_msgSend)(self, sel_registerName("isKindOfClass:"), selCls)) {
-				mode = 1;
-			} else if (notCls && ((BOOL (*)(id, SEL, Class))objc_msgSend)(self, sel_registerName("isKindOfClass:"), notCls)) {
-				mode = 3;
-			}
-			(void)sysctlbyname("kern.rodin_vib", NULL, NULL, &mode, sizeof(mode));
-		}
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return;
+	}
+	uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+	uint64_t prev = __atomic_load_n(slot, __ATOMIC_RELAXED);
+	if (now_ns - prev >= min_gap_ns &&
+	    __atomic_compare_exchange_n(slot, &prev, now_ns, false,
+		__ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		(void)sysctlbyname("kern.rodin_vib", NULL, NULL, &val, sizeof(val));
 	}
 }
 
 static void
-vib_hook(void)
+vib_impact_occurred(id self, SEL cmd)
 {
-	static bool done;
-	if (vib_hooks < 0 || done) {
-		return;
+	if (vib_orig_impact) {
+		((void (*)(id, SEL))vib_orig_impact)(self, cmd);
 	}
-	Class cls = objc_lookUpClass("UIFeedbackGenerator");
+	vib_pulse(2, 25000000ull, &vib_last_ns);
+}
+
+static void
+vib_impact_intensity(id self, SEL cmd, double intensity)
+{
+	if (vib_orig_impact_intensity) {
+		((void (*)(id, SEL, double))vib_orig_impact_intensity)(self, cmd, intensity);
+	}
+	vib_pulse(intensity < 0.45 ? 1 : 2, 25000000ull, &vib_last_ns);
+}
+
+static void
+vib_selection_changed(id self, SEL cmd)
+{
+	if (vib_orig_selection) {
+		((void (*)(id, SEL))vib_orig_selection)(self, cmd);
+	}
+	vib_pulse(1, 25000000ull, &vib_last_ns);
+}
+
+static void
+vib_notification_occurred(id self, SEL cmd, long notification_type)
+{
+	if (vib_orig_notification) {
+		((void (*)(id, SEL, long))vib_orig_notification)(self, cmd, notification_type);
+	}
+	vib_pulse(3, 25000000ull, &vib_last_ns);
+}
+
+static uintptr_t
+kb_play_key_click_on_down(id self, SEL cmd, id key)
+{
+	uintptr_t ret = 0;
+	if (kb_orig_key_down) {
+		ret = ((uintptr_t (*)(id, SEL, id))kb_orig_key_down)(self, cmd, key);
+	}
+	/* Crisp 10 ms typing tick rate-limited to >= 22 ms between keys */
+	vib_pulse(10, 22000000ull, &kb_last_ns);
+	return ret;
+}
+
+static IMP
+vib_swizzle_once(Class cls, const char *sel_name, IMP replacement)
+{
 	if (!cls) {
-		return;
+		return NULL;
 	}
-	done = true;
-	SEL mark = sel_registerName("rodinVibHooked");
-	if (class_getInstanceMethod(cls, mark) != NULL) {
-		return;
-	}
-	SEL sel = sel_registerName("_playFeedback:withMinimumIntervalPassed:since:prefersRegularPace:");
+	SEL sel = sel_registerName(sel_name);
 	Method m = class_getInstanceMethod(cls, sel);
-	if (m && class_addMethod(cls, mark, (IMP)vib_marker, "v@:")) {
-		vib_original_play = method_setImplementation(m, (IMP)vib_play_feedback);
-		vib_hooks = 1;
-		fputs("RODIN VIB: UIFeedbackGenerator drives kern.rodin_vib\n", stderr);
+	if (!m) {
+		return NULL;
+	}
+	Class sup = class_getSuperclass(cls);
+	if (sup && m == class_getInstanceMethod(sup, sel)) {
+		return NULL;
+	}
+	vib_hooks++;
+	return method_setImplementation(m, replacement);
+}
+
+static void
+rodin_haptics_init(bool verbose)
+{
+	static bool fg_done, kb_done;
+	if (vib_hooks < 0) {
+		return;
+	}
+	if (!fg_done) {
+		Class fg_cls = objc_lookUpClass("UIFeedbackGenerator");
+		if (fg_cls) {
+			fg_done = true;
+			SEL mark = sel_registerName("rodinVibHooked");
+			if (class_getInstanceMethod(fg_cls, mark) == NULL &&
+			    class_addMethod(fg_cls, mark, (IMP)vib_marker, "v@:")) {
+				Class imp_cls = objc_lookUpClass("UIImpactFeedbackGenerator");
+				Class sel_cls = objc_lookUpClass("UISelectionFeedbackGenerator");
+				Class not_cls = objc_lookUpClass("UINotificationFeedbackGenerator");
+				vib_orig_impact = vib_swizzle_once(imp_cls, "impactOccurred", (IMP)vib_impact_occurred);
+				vib_orig_impact_intensity = vib_swizzle_once(imp_cls,
+				    "impactOccurredWithIntensity:", (IMP)vib_impact_intensity);
+				vib_orig_selection = vib_swizzle_once(sel_cls, "selectionChanged", (IMP)vib_selection_changed);
+				vib_orig_notification = vib_swizzle_once(not_cls,
+				    "notificationOccurred:", (IMP)vib_notification_occurred);
+				if (verbose) {
+					fputs("RODIN VIB: UIFeedbackGenerator drives kern.rodin_vib\n", stderr);
+				}
+			}
+		}
+	}
+	if (!kb_done) {
+		Class kb_cls = objc_lookUpClass("UIKeyboardLayoutStar");
+		if (kb_cls) {
+			kb_done = true;
+			SEL kb_mark = sel_registerName("rodinKeyVibHooked");
+			if (class_getInstanceMethod(kb_cls, kb_mark) == NULL &&
+			    class_addMethod(kb_cls, kb_mark, (IMP)vib_marker, "v@:")) {
+				kb_orig_key_down = vib_swizzle_once(kb_cls,
+				    "playKeyClickSoundOnDownForKey:", (IMP)kb_play_key_click_on_down);
+				if (verbose && kb_orig_key_down) {
+					fputs("RODIN VIB: UIKeyboardLayoutStar typing haptics active\n", stderr);
+				}
+			}
+		}
 	}
 }
 
 static bool sb_want_ci_cpu;
+static bool proc_is_sb;
 
 static void
 image_loaded(const struct mach_header *header)
 {
 	(void)header;
-	if (sb_want_ci_cpu) {
-		ci_on_cpu();
+	if (proc_is_sb) {
+		if (sb_want_ci_cpu) {
+			ci_on_cpu();
+		}
+		torch_hook();
 	}
-	torch_hook();
-	vib_hook();
+	rodin_haptics_init(proc_is_sb);
 }
 
 static double
@@ -473,6 +581,7 @@ load_rodin_renderer(void)
 	read_bootargs();
 	bool requested = strstr(bootargs, "sweetcagpu=1") != NULL;
 	if (name && strcmp(name, "SpringBoard") == 0) {
+		proc_is_sb = true;
 		if (requested) {
 			/* Keep SpringBoard CoreImage on CPU by default unless sweetcigpu=1 is explicitly set. */
 			bool force_gpu = bootarg("sweetcigpu", value, sizeof(value)) && strcmp(value, "1") == 0;
@@ -486,23 +595,23 @@ load_rodin_renderer(void)
 			} else {
 				fputs("RODIN CA: SpringBoard CoreImage using Metal (sweetcicpu=1 for CPU)\n", stderr);
 			}
-			int value = 0;
-			size_t size = sizeof(value);
-			if (sysctlbyname("kern.rodin_torch", &value, &size, NULL, 0) == 0) {
+			int probe = 0;
+			size_t size = sizeof(probe);
+			if (sysctlbyname("kern.rodin_torch", &probe, &size, NULL, 0) == 0) {
 				torch_hooks = 0;
 				torch_hook();
 			}
-			size = sizeof(value);
-			if (sysctlbyname("kern.rodin_vib", &value, &size, NULL, 0) == 0) {
+			size = sizeof(probe);
+			if (sysctlbyname("kern.rodin_vib", &probe, &size, NULL, 0) == 0) {
 				vib_hooks = 0;
-				vib_hook();
+				rodin_haptics_init(true);
 			}
 			/*
 			 * Do NOT call objc_addLoadImageFunc() when libSweetRendererLoader is the only
 			 * DYLD_INSERT_LIBRARIES entry: dyld runs our constructor before CoreImage /
 			 * AVFlashlight are initialized, and objc_addLoadImageFunc() triggers an uncached
 			 * _look_up_class -> realizeClass -> dyld lock recursion (__os_unfair_lock_recursive_abort).
-			 * All three target classes live in the dyld shared cache and are already registered
+			 * All target classes live in the dyld shared cache and are already registered
 			 * in the Objective-C runtime class map when our constructor runs!
 			 */
 			const char *ins = getenv("DYLD_INSERT_LIBRARIES");
@@ -512,7 +621,23 @@ load_rodin_renderer(void)
 		}
 		return;
 	}
-	if (!name || strcmp(name, "backboardd") != 0 || !requested) {
+	if (!name || strcmp(name, "backboardd") != 0) {
+		/* GUI apps linking UIKit: install de-duplicated UIFeedbackGenerator + keyboard typing haptics */
+		if (name && (objc_lookUpClass("UIResponder") != Nil || objc_lookUpClass("UIKeyboardLayoutStar") != Nil)) {
+			int probe = 0;
+			size_t size = sizeof(probe);
+			if (sysctlbyname("kern.rodin_vib", &probe, &size, NULL, 0) == 0) {
+				vib_hooks = 0;
+				rodin_haptics_init(false);
+				const char *ins = getenv("DYLD_INSERT_LIBRARIES");
+				if (ins && strchr(ins, ':') != NULL) {
+					objc_addLoadImageFunc(image_loaded);
+				}
+			}
+		}
+		return;
+	}
+	if (!requested) {
 		return;
 	}
 	if (!supported_shared_cache()) {

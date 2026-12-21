@@ -1,20 +1,86 @@
 --- mesa/src/gallium/drivers/panfrost/pan_resource.c
 +++ mesa-linear/src/gallium/drivers/panfrost/pan_resource.c
-@@ -788,6 +788,17 @@
+@@ -788,6 +788,21 @@
     if (unlikely(dev->debug & PAN_DBG_LINEAR))
        return DRM_FORMAT_MOD_LINEAR;
  
-+   /* rodin: EAGL reads every frame back from the full-screen target. Out of a tiled or compressed layout
-+    * that took about 4.5 ms more a frame than out of a linear one (xnu83/84 against xnu82). Everything else keeps
-+    * its layout: draws were cheaper with it. Metal's textures (FRONTEND_PRIV, air_panfrost.c) keep theirs too: nobody
-+    * reads them back, and CoreAnimation's second target cost 11 MB of writes a full-screen pass (xnu132).
++   /* rodin: EAGL reads every frame back from the full-screen target (portrait or landscape). Out of a tiled or
++    * compressed layout that took about 4.5 ms more a frame than out of a linear one (xnu83/84 against xnu82).
++    * Everything else keeps its layout: draws were cheaper with it. Metal's textures (FRONTEND_PRIV, air_panfrost.c)
++    * keep theirs too: nobody reads them back, and CoreAnimation's second target cost 11 MB of writes a full-screen
++    * pass (xnu132).
 +    */
-+   if (pres->base.target == PIPE_TEXTURE_2D && pres->base.width0 >= 1000 &&
-+       pres->base.height0 >= 2000 && pres->base.last_level == 0 &&
-+       pres->base.nr_samples <= 1 && (pres->base.bind & PIPE_BIND_RENDER_TARGET) &&
-+       util_format_get_blocksize(fmt) == 4 && !(pres->base.flags & PIPE_RESOURCE_FLAG_FRONTEND_PRIV))
++   if (pres->base.target == PIPE_TEXTURE_2D &&
++       MIN2(pres->base.width0, pres->base.height0) >= 1000 &&
++       MAX2(pres->base.width0, pres->base.height0) >= 2000 &&
++       pres->base.last_level == 0 && pres->base.nr_samples <= 1 &&
++       (pres->base.bind & PIPE_BIND_RENDER_TARGET) &&
++       util_format_get_blocksize(fmt) == 4 &&
++       !(pres->base.flags & PIPE_RESOURCE_FLAG_FRONTEND_PRIV))
 +      return DRM_FORMAT_MOD_LINEAR;
 +
     int afrc_rate = screen->force_afrc_rate;
     if (afrc_rate < 0)
        afrc_rate = pres->base.compression_rate;
+@@ -907,7 +922,24 @@
+     * want the real bitrate and not DEFAULT */
+    pres->base.compression_rate = pan_afrc_get_rate(fmt, chosen_mod);
+ 
+-   return panfrost_resource_init_image(screen, pres, &iprops, plane_idx, NULL);
++   /* rodin: align internal single-level 2D linear row pitches to 64 bytes (matching IOSurface's
++    * 64-byte row alignment and ARM64 / Mali-G720 cache lines, e.g. 4544 instead of 4512 for 1125 px)
++    * so tile-buffer writebacks, mirror blits, and CPU readbacks never split cache lines per row. */
++   struct pan_image_layout_constraints explicit_layout = {0};
++   const struct pan_image_layout_constraints *layout = NULL;
++   if (iprops.modifier == DRM_FORMAT_MOD_LINEAR &&
++       iprops.dim == MALI_TEXTURE_DIMENSION_2D &&
++       iprops.nr_slices == 1 && iprops.array_size == 1 &&
++       iprops.nr_samples == 1 &&
++       (pres->base.bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW)) &&
++       !util_format_is_compressed(fmt) &&
++       util_format_get_num_planes(fmt) == 1) {
++      explicit_layout.wsi_row_pitch_B =
++         ALIGN_POT(iprops.extent_px.width * util_format_get_blocksize(fmt), 64);
++      layout = &explicit_layout;
++   }
++
++   return panfrost_resource_init_image(screen, pres, &iprops, plane_idx, layout);
+ }
+ 
+ static void
+@@ -1168,22 +1200,33 @@
+       if (template->bind & PIPE_BIND_SHARED)
+          flags |= PAN_BO_SHAREABLE;
+ 
++#ifdef __APPLE__
++      /* rodin: BO_SET_LABEL is a no-op on Darwin; skip per-resource asprintf + free churn unless tracing/dumping */
++      char *res_label = (dev->debug & (PAN_DBG_TRACE | PAN_DBG_DUMP))
++                           ? panfrost_resource_new_label(so, so->image.props.modifier, NULL)
++                           : NULL;
++      so->bo = panfrost_bo_create(
++         dev, so->plane.layout.data_size_B, flags,
++         res_label ? res_label : panfrost_resource_type_str(so));
++#else
+       char *res_label =
+          panfrost_resource_new_label(so, so->image.props.modifier , NULL);
+ 
+       so->bo =
+          panfrost_bo_create(dev, so->plane.layout.data_size_B, flags, res_label);
+-      pan_crc_state_set_ptr(&so->crc_state, &so->bo->ptr);
++#endif
+ 
+       if (!so->bo) {
++         free(res_label);
+          panfrost_resource_destroy(screen, &so->base);
+          return NULL;
+       }
+ 
++      pan_crc_state_set_ptr(&so->crc_state, &so->bo->ptr);
+       so->plane.base = so->bo->ptr.gpu;
+ 
+       so->constant_stencil = true;
+-      so->owns_label = true;
++      so->owns_label = res_label != NULL;
+    }
+ 
+    if (drm_is_afbc(so->modifier)) {

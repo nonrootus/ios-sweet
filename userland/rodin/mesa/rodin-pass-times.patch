@@ -22,16 +22,14 @@
  void GENX(csf_prepare_tiler)(struct panfrost_batch *batch,
 --- mesa/src/gallium/drivers/panfrost/pan_csf.c
 +++ mesa-rodin/src/gallium/drivers/panfrost/pan_csf.c
-@@ -7,6 +7,8 @@
- #include "decode.h"
+@@ -8,4 +8,6 @@
  
  #include "drm-uapi/panthor_drm.h"
 +#include "drm-uapi/drm_fourcc.h"
 +#include "util/u_drm.h"
  
  #include "genxml/cs_builder.h"
- 
-@@ -904,6 +906,56 @@
+@@ -904,6 +906,59 @@
  }
  
 +/* RodinMali 0366 reads this optional suffix using the queue array's stride.
@@ -47,21 +45,24 @@
 +               const struct pan_fb_info *fb)
 +{
 +   out->magic = 0x524d5001u;
-+   out->draws = batch->draw_count;
-+   if (!panfrost_has_fragment_job(batch)) {
++   out->draws = MIN2(batch->draw_count, 0xffffu);
++   if (!fb || !panfrost_has_fragment_job(batch)) {
 +      out->key = 1;
 +      return;
 +   }
 +
 +   /* Size, CSF fragment bounding box (not covered pixels), first two RTs.
-+    * Shared handles and scanout-sized images are separate observations. */
++    * Shared handles and scanout-sized images (portrait or landscape) are separate observations. */
 +   uint64_t size = (uint64_t)fb->width * fb->height;
-+   out->key = fb->width == 1125 && fb->height == 2436 ? 5 :
++   bool full_scanout = (fb->width == 1125 && fb->height == 2436) ||
++                       (fb->width == 2436 && fb->height == 1125);
++   out->key = full_scanout ? 5 :
 +              size >= 2000000 ? 4 : size >= 262144 ? 3 : 2;
 +   if (batch->minx < batch->maxx && batch->miny < batch->maxy &&
 +       batch->maxx <= fb->width && batch->maxy <= fb->height) {
-+      out->area = (batch->maxx - batch->minx) * (batch->maxy - batch->miny);
-+      out->key |= (out->area == size ? 3u : out->area * 4ull >= size ? 2u : 1u) << 4;
++      uint64_t area = (uint64_t)(batch->maxx - batch->minx) * (batch->maxy - batch->miny);
++      out->area = (uint32_t)MIN2(area, 16384ull * 16384ull);
++      out->key |= (area == size ? 3u : area * 4ull >= size ? 2u : 1u) << 4;
 +   }
 +   for (unsigned i = 0; i < MIN2(fb->rt_count, 2u); i++) {
 +      if (!fb->rts[i].view || !batch->key.cbufs[i].texture)
@@ -89,7 +90,9 @@
 +                       const struct pan_fb_info *fb)
  {
     PAN_TRACE_FUNC(PAN_TRACE_GL_CSF);
-@@ -943,8 +995,10 @@
+@@ -941,11 +996,13 @@
+    util_dynarray_append(&syncops, signalop);
+ 
 -   struct drm_panthor_queue_submit qsubmit;
 +   struct rodin_pass_submit tagged = {0};
     struct drm_panthor_group_submit gsubmit;
@@ -103,3 +106,4 @@
 +   csf_prepare_gsubmit(ctx, &gsubmit, &tagged.queue, 1);
 +   gsubmit.queue_submits.stride = sizeof(tagged);
     ret = csf_submit_gsubmit(ctx, &gsubmit);
+    panthor_kmod_vm_sync_unlock(dev->kmod.vm,

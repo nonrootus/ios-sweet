@@ -15,6 +15,10 @@
 
 #include "drm-uapi/drm.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define DRM_NODE_PRIMARY        0
 #define DRM_NODE_RENDER         2
 #define DRM_CLOEXEC             O_CLOEXEC
@@ -77,5 +81,9 @@ struct rodin_drm_surface {
 };
 int rodin_drm_surface(struct rodin_drm_surface *s);
 uint64_t rodin_drm_import_size(int prime_fd);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

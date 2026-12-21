@@ -18,16 +18,92 @@
  
     struct pan_kmod_bo *kmod_bo = bo->kmod_bo;
     struct pan_kmod_vm *vm = bo->dev->kmod.vm;
-@@ -246,7 +253,7 @@
-        * seconds old, but we don't really care, as long as unused BOs
-        * are dropped at some point.
+@@ -203,15 +210,23 @@
+    struct list_head *bucket = pan_bucket(dev, size);
+    struct panfrost_bo *bo = NULL;
+ 
+-   /* Iterate the bucket looking for something suitable */
++   /* Iterate the bucket looking for something suitable.
++    * rodin: ignore PAN_BO_DELAY_MMAP when matching (resources allocate with DELAY_MMAP while shadow/pool
++    * replacements clear DELAY_MMAP), cap MAX_BO_CACHE_BUCKET waste to 2x size so 11 MiB screen BOs are not
++    * consumed by 4 MiB requests, and probe past up to 4 busy entries on dontwait before bailing. */
++   unsigned busy_probes = 0;
++   const uint32_t match_mask = ~PAN_BO_DELAY_MMAP;
+    list_for_each_entry_safe(struct panfrost_bo, entry, bucket, bucket_link) {
+-      if (panfrost_bo_size(entry) < size || entry->flags != flags)
++      size_t entry_size = panfrost_bo_size(entry);
++      if (entry_size < size || entry_size > size * 2 ||
++          (entry->flags & match_mask) != (flags & match_mask))
+          continue;
+ 
+-      /* If the oldest BO in the cache is busy, likely so is
+-       * everything newer, so bail. */
+-      if (!panfrost_bo_wait(entry, dontwait ? 0 : INT64_MAX, true))
+-         break;
++      if (!panfrost_bo_wait(entry, dontwait ? 0 : INT64_MAX, true)) {
++         if (!dontwait || ++busy_probes >= 4)
++            break;
++         continue;
++      }
+ 
+       /* This one works, splice it out of the cache */
+       list_del(&entry->bucket_link);
+@@ -222,6 +237,7 @@
+          continue;
+       }
+       /* Let's go! */
++      entry->flags = flags;
+       bo = entry;
+       break;
+    }
+@@ -231,27 +247,24 @@
+ }
+ 
+ static void
+-panfrost_bo_cache_evict_stale_bos(struct panfrost_device *dev)
+-{
+-   struct timespec time;
+-
+-   clock_gettime(CLOCK_MONOTONIC, &time);
++panfrost_bo_cache_evict_stale_bos(struct panfrost_device *dev, time_t now_sec)
++{
++   unsigned evicted = 0;
++
+    list_for_each_entry_safe(struct panfrost_bo, entry, &dev->bo_cache.lru,
+                             lru_link) {
+-      /* We want all entries that have been used more than 1 sec
+-       * ago to be dropped, others can be kept.
+-       * Note the <= 2 check and not <= 1. It's here to account for
+-       * the fact that we're only testing ->tv_sec, not ->tv_nsec.
+-       * That means we might keep entries that are between 1 and 2
+-       * seconds old, but we don't really care, as long as unused BOs
+-       * are dropped at some point.
++      /* rodin: keep BOs 16 s across reading pauses (creating one is 3 kernel calls + IOKit mmap),
++       * and trickle-evict at most 2 stale BOs per put so the first 120 Hz touch-scroll frame after idle
++       * never stalls on dozens of synchronous 8-CPU IOConnectUnmapMemory64 TLB shootdowns at once.
         */
 -      if (time.tv_sec - entry->last_used <= 2)
-+      if (time.tv_sec - entry->last_used <= 8)   /* rodin: 2; making one is three calls into the kernel */
++      if (now_sec - entry->last_used <= 16)
           break;
  
        list_del(&entry->bucket_link);
-@@ -456,8 +463,7 @@
+       list_del(&entry->lru_link);
+       panfrost_bo_free(entry);
++      if (++evicted >= 2)
++         break;
+    }
+ }
+ 
+@@ -285,7 +298,7 @@
+    /* Let's do some cleanup in the BO cache while we hold the
+     * lock.
+     */
+-   panfrost_bo_cache_evict_stale_bos(dev);
++   panfrost_bo_cache_evict_stale_bos(dev, time.tv_sec);
+ 
+    /* Update the label to help debug BO cache memory usage issues */
+    panfrost_bo_set_label(bo, "Unused (BO cache)");
+@@ -460,8 +473,7 @@
      * the slot has been returned already.
      */
     if (bo->dev && p_atomic_read(&bo->refcnt) == 0) {

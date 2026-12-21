@@ -13,6 +13,11 @@
 #include "util/macros.h"
 #include "util/ralloc.h"
 
+#ifndef LIKELY
+#define LIKELY(x)   __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#endif
+
 enum {
    ABBREV_ID_END_BLOCK = 0,
    ABBREV_ID_ENTER_SUBBLOCK = 1,
@@ -42,18 +47,52 @@ bs_fail(struct air_bitstream *bs, const char *fmt, ...)
    vsnprintf(bs->error, sizeof(bs->error), fmt, ap);
    va_end(ap);
    bs->pos = bs->size_bits;
+   bs->bitbuf = 0;
+   bs->buf_bits = 0;
 }
 
-static uint64_t
+static inline uint64_t
 read_fixed(struct air_bitstream *bs, unsigned width)
 {
-   if (width == 0)
+   if (UNLIKELY(width == 0))
       return 0;
-   if (width > 64 || bs->pos + width > bs->size_bits) {
+
+   if (LIKELY(width <= bs->buf_bits)) {
+      uint64_t mask = width == 64 ? ~0ull : ((1ull << width) - 1);
+      uint64_t v = bs->bitbuf & mask;
+      bs->bitbuf = width == 64 ? 0 : (bs->bitbuf >> width);
+      bs->buf_bits -= width;
+      bs->pos += width;
+      return v;
+   }
+
+   if (UNLIKELY(width > 64 || bs->pos > bs->size_bits || width > bs->size_bits - bs->pos)) {
       bs_fail(bs, "read of %u bits past the end at bit %" PRIu64, width, bs->pos);
       return 0;
    }
 
+   /* Refill up to 64 bits in one unaligned load when 8 bytes remain in stream. */
+   size_t byte_idx = (size_t)(bs->pos >> 3);
+   unsigned bit_off = (unsigned)(bs->pos & 7);
+   size_t full_bytes = (size_t)(bs->size_bits >> 3);
+   if (LIKELY(byte_idx + 8 <= full_bytes && width <= 64 - bit_off)) {
+      uint64_t raw;
+      memcpy(&raw, bs->data + byte_idx, sizeof(raw));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+      raw = __builtin_bswap64(raw);
+#endif
+      raw >>= bit_off;
+      unsigned avail = 64 - bit_off;
+      uint64_t mask = width == 64 ? ~0ull : ((1ull << width) - 1);
+      uint64_t v = raw & mask;
+      bs->bitbuf = width == 64 ? 0 : (raw >> width);
+      bs->buf_bits = avail - width;
+      bs->pos += width;
+      return v;
+   }
+
+   bs->bitbuf = 0;
+   bs->buf_bits = 0;
    uint64_t v = 0;
    unsigned got = 0;
    while (got < width) {
@@ -67,19 +106,40 @@ read_fixed(struct air_bitstream *bs, unsigned width)
    return v;
 }
 
-static uint64_t
+static inline uint64_t
 read_vbr(struct air_bitstream *bs, unsigned width)
 {
-   if (width < 2 || width > 32) {
+   if (UNLIKELY(width < 2 || width > 32)) {
       bs_fail(bs, "VBR width %u", width);
       return 0;
    }
    const uint64_t hi = 1ull << (width - 1);
+   if (LIKELY(width <= bs->buf_bits)) {
+      uint64_t chunk = bs->bitbuf & ((1ull << width) - 1);
+      bs->bitbuf >>= width;
+      bs->buf_bits -= width;
+      bs->pos += width;
+      if (LIKELY(!(chunk & hi)))
+         return chunk;
+      uint64_t v = chunk & (hi - 1);
+      unsigned shift = width - 1;
+      for (;;) {
+         chunk = read_fixed(bs, width);
+         if (LIKELY(shift < 64))
+            v |= (chunk & (hi - 1)) << shift;
+         else if (chunk & (hi - 1))
+            bs_fail(bs, "VBR value wider than 64 bits");
+         if (!(chunk & hi) || bs->error[0])
+            return v;
+         shift += width - 1;
+      }
+   }
+
    uint64_t v = 0;
    unsigned shift = 0;
    for (;;) {
       uint64_t chunk = read_fixed(bs, width);
-      if (shift < 64)
+      if (LIKELY(shift < 64))
          v |= (chunk & (hi - 1)) << shift;
       else if (chunk & (hi - 1))
          bs_fail(bs, "VBR value wider than 64 bits");
@@ -89,10 +149,25 @@ read_vbr(struct air_bitstream *bs, unsigned width)
    }
 }
 
-static void
+uint64_t
+air_bs_read_vbr(struct air_bitstream *bs, unsigned width)
+{
+   return read_vbr(bs, width);
+}
+
+static inline void
 align32(struct air_bitstream *bs)
 {
-   bs->pos = MIN2(ALIGN_POT(bs->pos, 32), bs->size_bits);
+   uint64_t next = MIN2(ALIGN_POT(bs->pos, 32), bs->size_bits);
+   uint64_t skip = next - bs->pos;
+   if (skip <= bs->buf_bits) {
+      bs->bitbuf = skip == 64 ? 0 : (bs->bitbuf >> skip);
+      bs->buf_bits -= (unsigned)skip;
+   } else {
+      bs->bitbuf = 0;
+      bs->buf_bits = 0;
+   }
+   bs->pos = next;
 }
 
 static bool
@@ -127,13 +202,17 @@ blockinfo_index(struct air_bitstream *bs, unsigned block_id, bool create)
       bs_fail(bs, "BLOCKINFO for more than %u block ids", MAX_BLOCKINFO_IDS);
       return -1;
    }
-   __typeof__(bs->blockinfo) info = reralloc(bs->mem_ctx, bs->blockinfo, __typeof__(*bs->blockinfo),
-                                             bs->num_blockinfo + 1);
-   if (!info) {
-      bs_fail(bs, "no memory for BLOCKINFO");
-      return -1;
+   if (bs->num_blockinfo == bs->blockinfo_cap) {
+      unsigned cap = MIN2((unsigned)MAX_BLOCKINFO_IDS, MAX2(8u, bs->blockinfo_cap * 2));
+      __typeof__(bs->blockinfo) info =
+         reralloc(bs->mem_ctx, bs->blockinfo, __typeof__(*bs->blockinfo), cap);
+      if (!info) {
+         bs_fail(bs, "no memory for BLOCKINFO");
+         return -1;
+      }
+      bs->blockinfo = info;
+      bs->blockinfo_cap = cap;
    }
-   bs->blockinfo = info;
    bs->blockinfo[bs->num_blockinfo].block_id = block_id;
    memset(&bs->blockinfo[bs->num_blockinfo].abbrevs, 0, sizeof(struct air_abbrev_list));
    return bs->num_blockinfo++;
@@ -195,30 +274,44 @@ read_abbrev(struct air_bitstream *bs)
    return bs->error[0] ? NULL : a;
 }
 
-static void
+static bool
+ensure_ops(struct air_bitstream *bs, uint64_t need)
+{
+   if (LIKELY(need <= bs->ops_cap))
+      return true;
+   if (need > UINT32_MAX / 2) {
+      bs_fail(bs, "no memory for a record of %" PRIu64 " operands", need);
+      return false;
+   }
+   unsigned cap = MAX2(64u, bs->ops_cap);
+   while (cap < need)
+      cap *= 2;
+   uint64_t *ops = reralloc(bs->mem_ctx, bs->ops, uint64_t, cap);
+   if (!ops) {
+      bs_fail(bs, "no memory for a record of %" PRIu64 " operands", need);
+      return false;
+   }
+   bs->ops = ops;
+   bs->ops_cap = cap;
+   return true;
+}
+
+static inline void
 push_op(struct air_bitstream *bs, unsigned *n, uint64_t v)
 {
-   if (*n == bs->ops_cap) {
-      /* (the doubling stops short of wrapping: a capacity that wrapped to a
-       * small one would be written past)
-       */
-      unsigned cap = bs->ops_cap < UINT32_MAX / 2 ? MAX2(64, bs->ops_cap * 2) : 0;
-      uint64_t *ops = cap ? reralloc(bs->mem_ctx, bs->ops, uint64_t, cap) : NULL;
-      if (!ops) {
-         bs_fail(bs, "no memory for a record of %u operands", *n + 1);
+   if (UNLIKELY(*n == bs->ops_cap)) {
+      if (!ensure_ops(bs, (uint64_t)*n + 1))
          return;
-      }
-      bs->ops = ops;
-      bs->ops_cap = cap;
    }
    bs->ops[(*n)++] = v;
 }
 
-static uint64_t
+static const char char6_table[64] =
+   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+
+static inline uint64_t
 read_scalar(struct air_bitstream *bs, const struct air_abbrev_op *op)
 {
-   static const char char6[] =
-      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
    switch (op->kind) {
    case AIR_ABBREV_LITERAL:
       return op->value;
@@ -227,7 +320,7 @@ read_scalar(struct air_bitstream *bs, const struct air_abbrev_op *op)
    case AIR_ABBREV_VBR:
       return read_vbr(bs, op->value);
    case AIR_ABBREV_CHAR6:
-      return char6[read_fixed(bs, 6)];
+      return (uint8_t)char6_table[read_fixed(bs, 6) & 63];
    default:
       bs_fail(bs, "array or blob where a scalar belongs");
       return 0;
@@ -269,8 +362,20 @@ read_abbreviated(struct air_bitstream *bs, const struct air_abbrev *a)
             bs_fail(bs, "array of %" PRIu64 " elements, more than its block holds", len);
             break;
          }
-         for (uint64_t j = 0; j < len && !bs->error[0]; j++)
-            push_op(bs, &n, read_scalar(bs, elt));
+         if (!ensure_ops(bs, (uint64_t)n + len))
+            break;
+         if (elt->kind == AIR_ABBREV_CHAR6) {
+            for (uint64_t j = 0; j < len && !bs->error[0]; j++)
+               bs->ops[n++] = (uint8_t)char6_table[read_fixed(bs, 6) & 63];
+         } else if (elt->kind == AIR_ABBREV_FIXED) {
+            unsigned w = (unsigned)elt->value;
+            for (uint64_t j = 0; j < len && !bs->error[0]; j++)
+               bs->ops[n++] = read_fixed(bs, w);
+         } else {
+            unsigned w = (unsigned)elt->value;
+            for (uint64_t j = 0; j < len && !bs->error[0]; j++)
+               bs->ops[n++] = read_vbr(bs, w);
+         }
          break;
       } else if (op->kind == AIR_ABBREV_BLOB) {
          uint64_t len = read_vbr(bs, 6);
@@ -283,6 +388,8 @@ read_abbreviated(struct air_bitstream *bs, const struct air_abbrev *a)
          e.blob = bs->data + bs->pos / 8;
          e.blob_size = len;
          bs->pos += len * 8;
+         bs->bitbuf = 0;
+         bs->buf_bits = 0;
          align32(bs);
       } else {
          push_op(bs, &n, read_scalar(bs, op));
@@ -455,8 +562,12 @@ air_bs_next(struct air_bitstream *bs)
             e.kind = AIR_BS_ERROR;
             return e;
          }
+         if (!ensure_ops(bs, count)) {
+            e.kind = AIR_BS_ERROR;
+            return e;
+         }
          for (uint64_t i = 0; i < count && !bs->error[0]; i++)
-            push_op(bs, &n, read_vbr(bs, 6));
+            bs->ops[n++] = read_vbr(bs, 6);
          e.num_ops = n;
          e.ops = bs->ops;
          if (bs->error[0])
@@ -510,6 +621,8 @@ bool
 air_bs_skip_block(struct air_bitstream *bs)
 {
    bs->pos = bs->pending_end;
+   bs->bitbuf = 0;
+   bs->buf_bits = 0;
    return true;
 }
 

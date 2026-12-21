@@ -8,49 +8,129 @@
  #include "drm-uapi/drm_fourcc.h"
  
  /* rodin-drm (built into the panthor kmod library): an IOSurface as a buffer, kernel patch 0357 */
-@@ -164,10 +165,33 @@
-  * rodin: OES_EGL_image with an IOSurface's ID as the image (as sweet's Adreno OSMesa and hakios-klimt's do): a texture
-  * that is the surface's own memory. EAGL samples surfaces that way and has the GPU copy a frame into its surface.
-  */
+@@ -149,10 +150,57 @@
+ 
+ static struct pipe_frontend_screen *global_fscreen = NULL;
+ 
++#if defined(__APPLE__)
 +/*
-+ * The last surfaces made into images, kept: EAGL asks for the same surface again and again (xnu92: one full-screen surface
-+ * a few times a second), and a resource made anew each time imported the surface's buffer anew, bound 11 MB into the
-+ * GPU's address space and unbound it after (VM_BIND 100-400 ms per 5 s). Surface IDs are not given out again (they count
-+ * up), and a kept surface stays alive in the kernel while its buffer is here. Oldest out first.
++ * rodin: 64-entry LRU cache of imported IOSurface pipe_resources. At 120 Hz on iOS 16, SpringBoard / Nagram / Photos
++ * composite 16-40+ IOSurface layers and triple-buffered targets per frame; an 8-entry FIFO ring thrashed every 8.33 ms,
++ * forcing kernel surfaceImport + VM_BIND + GPU MMU flush on every layer. SweetSurface IDs wrap at 4096, so every lookup
++ * verifies live dimensions, row_bytes, offset, alloc size, and pixel_format via rodin_drm_surface() and evicts stale IDs
++ * immediately when a surface closes or its ID is recycled.
 + */
-+#define RODIN_KEPT_SURFACES 8
-+static struct { uint32_t surface; struct pipe_resource *texture; } rodin_kept[RODIN_KEPT_SURFACES];
-+static unsigned rodin_kept_next;
++#define RODIN_KEPT_SURFACES 64
++static struct {
++   uint32_t surface;
++   uint64_t size;
++   uint32_t offset, row_bytes, width, height, pixel_format;
++   uint64_t last_use;
++   struct pipe_resource *texture;
++} rodin_kept[RODIN_KEPT_SURFACES];
++static uint64_t rodin_kept_clock;
 +static simple_mtx_t rodin_kept_lock = SIMPLE_MTX_INITIALIZER;
 +
- static bool
- osmesa_get_egl_image(struct pipe_frontend_screen *fscreen, void *image, struct st_egl_image *out)
++static void
++rodin_kept_evict_id_locked(uint32_t surface)
++{
++   for (unsigned i = 0; i < RODIN_KEPT_SURFACES; i++) {
++      if (rodin_kept[i].texture && rodin_kept[i].surface == surface) {
++         pipe_resource_reference(&rodin_kept[i].texture, NULL);
++         memset(&rodin_kept[i], 0, sizeof(rodin_kept[i]));
++      }
++   }
++}
++
++static void
++rodin_kept_clear(void)
++{
++   simple_mtx_lock(&rodin_kept_lock);
++   for (unsigned i = 0; i < RODIN_KEPT_SURFACES; i++) {
++      if (rodin_kept[i].texture) {
++         pipe_resource_reference(&rodin_kept[i].texture, NULL);
++         memset(&rodin_kept[i], 0, sizeof(rodin_kept[i]));
++      }
++   }
++   simple_mtx_unlock(&rodin_kept_lock);
++}
++#endif
++
+ static void
+ destroy_st_manager(void)
+ {
+    if (global_fscreen) {
++#if defined(__APPLE__)
++      rodin_kept_clear();
++#endif
+       if (global_fscreen->screen)
+          global_fscreen->screen->destroy(global_fscreen->screen);
+       FREE(global_fscreen);
+@@ -169,10 +217,38 @@
  {
     struct rodin_drm_surface s = { .surface = (uint32_t)(uintptr_t)image };
+ 
+-   if (!fscreen->screen || !fscreen->screen->resource_from_handle || rodin_drm_surface(&s) ||
++   if (!fscreen->screen || !fscreen->screen->resource_from_handle || !s.surface)
++      return false;
++
++   if (rodin_drm_surface(&s) ||
+        (s.pixel_format != 0x42475241u /* 'BGRA' */ && s.pixel_format != 0x26424741u /* '&BGA' */) ||
+-       s.planes > 1)
++       s.planes > 1) {
++      simple_mtx_lock(&rodin_kept_lock);
++      rodin_kept_evict_id_locked(s.surface);
++      simple_mtx_unlock(&rodin_kept_lock);
+       return false;
++   }
 +
 +   simple_mtx_lock(&rodin_kept_lock);
 +   for (unsigned i = 0; i < RODIN_KEPT_SURFACES; i++) {
 +      if (rodin_kept[i].texture && rodin_kept[i].surface == s.surface) {
-+         memset(out, 0, sizeof(*out));
-+         pipe_resource_reference(&out->texture, rodin_kept[i].texture);
-+         out->format = rodin_kept[i].texture->format;
-+         simple_mtx_unlock(&rodin_kept_lock);
-+         return true;
++         if (rodin_kept[i].width == s.width && rodin_kept[i].height == s.height &&
++             rodin_kept[i].row_bytes == s.row_bytes && rodin_kept[i].offset == s.offset &&
++             rodin_kept[i].size == s.size && rodin_kept[i].pixel_format == s.pixel_format) {
++            rodin_kept[i].last_use = ++rodin_kept_clock;
++            memset(out, 0, sizeof(*out));
++            pipe_resource_reference(&out->texture, rodin_kept[i].texture);
++            out->format = rodin_kept[i].texture->format;
++            simple_mtx_unlock(&rodin_kept_lock);
++            return true;
++         }
++         /* Recycled surface ID with different layout/allocation: drop stale BO before re-importing */
++         pipe_resource_reference(&rodin_kept[i].texture, NULL);
++         memset(&rodin_kept[i], 0, sizeof(rodin_kept[i]));
++         break;
 +      }
 +   }
 +   simple_mtx_unlock(&rodin_kept_lock);
  
-    if (!fscreen->screen || !fscreen->screen->resource_from_handle || rodin_drm_surface(&s) ||
-        s.pixel_format != 0x42475241u /* 'BGRA' */ || s.planes > 1)
-@@ -203,6 +227,12 @@
+    struct pipe_resource templ;
+    memset(&templ, 0, sizeof(templ));
+@@ -204,6 +280,27 @@
        return false;
     }
     out->format = templ.format;
 +
 +   simple_mtx_lock(&rodin_kept_lock);
-+   unsigned k = rodin_kept_next++ % RODIN_KEPT_SURFACES;
-+   pipe_resource_reference(&rodin_kept[k].texture, out->texture);
-+   rodin_kept[k].surface = s.surface;
++   unsigned slot = 0;
++   for (unsigned i = 0; i < RODIN_KEPT_SURFACES; i++) {
++      if (!rodin_kept[i].texture || rodin_kept[i].surface == s.surface) {
++         slot = i;
++         break;
++      }
++      if (rodin_kept[i].last_use < rodin_kept[slot].last_use)
++         slot = i;
++   }
++   pipe_resource_reference(&rodin_kept[slot].texture, out->texture);
++   rodin_kept[slot].surface = s.surface;
++   rodin_kept[slot].size = s.size;
++   rodin_kept[slot].offset = s.offset;
++   rodin_kept[slot].row_bytes = s.row_bytes;
++   rodin_kept[slot].width = s.width;
++   rodin_kept[slot].height = s.height;
++   rodin_kept[slot].pixel_format = s.pixel_format;
++   rodin_kept[slot].last_use = ++rodin_kept_clock;
 +   simple_mtx_unlock(&rodin_kept_lock);
     return true;
  }

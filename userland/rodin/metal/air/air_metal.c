@@ -43,31 +43,26 @@
 #include "util/blend.h"
 #include "target-helpers/inline_sw_helper.h"
 #include "null/null_sw_winsys.h"
-#ifdef GALLIUM_FREEDRENO
-#include "freedreno/drm/freedreno_drm_public.h"
-/* for rwa_texture_from_surface: a resource over memory somebody else allocated is a
- * winsys_handle, and the one modifier an IOSurface of this port's kernel can carry is
- * linear (MINISURF has no tiling and no compression at all). */
 #include "frontend/winsys_handle.h"
 #include "drm-uapi/drm_fourcc.h"
-#include "util/driconf.h"
 #include "util/simple_mtx.h"
+#include <sys/resource.h>
+#include <time.h>
+#include "util/blob.h"
+#include "util/mesa-blake3.h"
+#include "nir_serialize.h"
+#ifdef GALLIUM_FREEDRENO
+#include "freedreno/drm/freedreno_drm_public.h"
+#include "util/driconf.h"
 #include "ir3/ir3_compiler.h"
 #include "ir3_descriptor.h"
 #include "ir3/ir3_nir.h"
 #include "ir3/ir3_shader.h"
 #include "common/freedreno_dev_info.h"
-#include <sys/resource.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
-#endif
-#include <time.h>
-#ifdef __APPLE__
 #include <malloc/malloc.h>
 #endif
-#include "util/blob.h"
-#include "util/mesa-blake3.h"
-#include "nir_serialize.h"
 #include "util/xmlconfig.h"
 #include <xf86drm.h>
 #endif
@@ -593,6 +588,8 @@ widen_16bit(nir_shader *nir)
                   x = nir_ssa_for_alu_src(&b, alu, 0);
                switch (alu->op) {
                case nir_op_f2f16:
+               case nir_op_f2f16_rtz:
+               case nir_op_f2f16_rtne:
                   r = sw ? x : w16_quantize(&b, x);
                   break;
                case nir_op_f2f32:
@@ -1706,6 +1703,7 @@ fail:
       device->pipe->destroy(device->pipe);
    if (device->screen)
       device->screen->destroy(device->screen);
+   free(device->stage_cache);
    free(device);
    glsl_type_singleton_decref();
    return NULL;
@@ -1725,6 +1723,7 @@ rwa_device_close(struct rwa_device *device)
    pipe_resource_reference(&device->null_res, NULL);
    device->pipe->destroy(device->pipe);
    device->screen->destroy(device->screen);
+   free(device->stage_cache);
    free(device);
    glsl_type_singleton_decref();
 }
@@ -9736,6 +9735,15 @@ unbind:
 
 /* -- rwa_ir3_cost: the phone's compiler, run here (air_metal.h) ------------------------------ */
 
+static double
+cost_now_ms(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+#ifdef GALLIUM_FREEDRENO
 static unsigned long long
 cost_in_use(void)
 {
@@ -9746,14 +9754,6 @@ cost_in_use(void)
 #else
    return 0;
 #endif
-}
-
-static double
-cost_now_ms(void)
-{
-   struct timespec ts;
-   clock_gettime(CLOCK_MONOTONIC, &ts);
-   return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
 static unsigned
@@ -9972,3 +9972,43 @@ out:
    glsl_type_singleton_decref();
    return ret;
 }
+#else
+int
+rwa_ir3_cost(const void *bitcode, size_t size, const char *entry, unsigned chip_id,
+             struct rwa_ir3_cost *cost, char *why, size_t why_size)
+{
+   (void)bitcode;
+   (void)size;
+   (void)entry;
+   (void)chip_id;
+   if (cost)
+      memset(cost, 0, sizeof(*cost));
+   say(why, why_size, "ir3 compiler is not built into this software-only library");
+   return -1;
+}
+
+int
+rwa_ir3_pair_cost(const void *vertex_bitcode, size_t vertex_size, const char *vertex_entry,
+                  const void *fragment_bitcode, size_t fragment_size, const char *fragment_entry,
+                  unsigned chip_id, struct rwa_ir3_cost *vcost, struct rwa_ir3_cost *fcost,
+                  unsigned *linked, unsigned *inputs, char *why, size_t why_size)
+{
+   (void)vertex_bitcode;
+   (void)vertex_size;
+   (void)vertex_entry;
+   (void)fragment_bitcode;
+   (void)fragment_size;
+   (void)fragment_entry;
+   (void)chip_id;
+   if (vcost)
+      memset(vcost, 0, sizeof(*vcost));
+   if (fcost)
+      memset(fcost, 0, sizeof(*fcost));
+   if (linked)
+      *linked = 0;
+   if (inputs)
+      *inputs = 0;
+   say(why, why_size, "ir3 compiler is not built into this software-only library");
+   return -1;
+}
+#endif

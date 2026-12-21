@@ -1,22 +1,48 @@
 --- mesa/src/gallium/drivers/panfrost/pan_context.c
 +++ mesa-scratch/src/gallium/drivers/panfrost/pan_context.c
-@@ -64,7 +64,19 @@
-
+@@ -51,7 +51,7 @@
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_CONTEXT);
+ 
+-   if (!panfrost_render_condition_check(pan_context(pipe)))
++   if (pan_context(pipe)->is_noop || !panfrost_render_condition_check(pan_context(pipe)))
+       return;
+ 
+    /* Only get batch after checking the render condition, since the check can
+@@ -64,6 +64,26 @@
+ 
     /* At the start of the batch, we can clear for free */
     if (batch->draw_count == 0) {
-+      unsigned minx = batch->minx, miny = batch->miny, maxx = batch->maxx, maxy = batch->maxy;
-       panfrost_batch_clear(batch, buffers, color, depth, stencil);
 +      /* rodin: a clear given a scissor is of an attachment whose contents matter only where the pass draws
 +       * (Metal's MTLLoadActionDontCare, CoreAnimation's scratch): every tile the batch covers is cleared, but the
-+       * batch is not made to cover the whole framebuffer for it. Nothing else passes a scissor here
-+       * (clear_scissored is not claimed).
++       * batch is not made to cover the whole framebuffer for it. Clamp to framebuffer bounds and skip empty scissors
++       * so BBOX_MAX never underflows (0 - 1) or exceeds framebuffer dimensions.
 +       */
 +      if (scissor_state) {
-+         batch->minx = MIN2(minx, scissor_state->minx);
-+         batch->miny = MIN2(miny, scissor_state->miny);
-+         batch->maxx = MAX2(maxx, scissor_state->maxx);
-+         batch->maxy = MAX2(maxy, scissor_state->maxy);
++         unsigned sminx = MIN2(scissor_state->minx, ctx->pipe_framebuffer.width);
++         unsigned sminy = MIN2(scissor_state->miny, ctx->pipe_framebuffer.height);
++         unsigned smaxx = MIN2(scissor_state->maxx, ctx->pipe_framebuffer.width);
++         unsigned smaxy = MIN2(scissor_state->maxy, ctx->pipe_framebuffer.height);
++         if (sminx >= smaxx || sminy >= smaxy)
++            return;
++         unsigned minx = batch->minx, miny = batch->miny, maxx = batch->maxx, maxy = batch->maxy;
++         panfrost_batch_clear(batch, buffers, color, depth, stencil);
++         batch->minx = MIN2(minx, sminx);
++         batch->miny = MIN2(miny, sminy);
++         batch->maxx = MAX2(maxx, smaxx);
++         batch->maxy = MAX2(maxy, smaxy);
++         return;
 +      }
+       panfrost_batch_clear(batch, buffers, color, depth, stencil);
        return;
     }
-
+@@ -101,6 +121,9 @@
+ 
+    /* Submit all pending jobs */
+    panfrost_flush_all_batches(ctx, "Gallium flush");
++
++   if (ctx->is_noop && !fence)
++      return;
+ 
+    if (fence) {
+       struct pipe_fence_handle *f = panfrost_fence_create(ctx);

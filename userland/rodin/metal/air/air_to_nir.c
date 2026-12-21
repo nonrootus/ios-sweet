@@ -1230,10 +1230,13 @@ md_int(const struct air_md *node, unsigned i, uint64_t *out)
 static int
 md_key(const struct air_md *node, const char *key)
 {
-   for (unsigned i = 0; i < (node ? node->num_ops : 0); i++) {
-      const char *s = md_str(node, i);
-      if (s && !strcmp(s, key))
-         return i;
+   if (!node)
+      return -1;
+   size_t klen = strlen(key);
+   for (unsigned i = 0; i < node->num_ops; i++) {
+      const struct air_md *op = node->ops[i];
+      if (op && op->kind == AIR_MD_STRING && op->len == klen && !memcmp(op->str, key, klen))
+         return (int)i;
    }
    return -1;
 }
@@ -1308,7 +1311,7 @@ air_module_stage(void *mem_ctx, const void *bitcode, size_t size, const char **c
                  const char **error)
 {
    void *ctx = ralloc_context(mem_ctx);
-   struct air_module *m = air_module_read(ctx, bitcode, size, error);
+   struct air_module *m = air_module_read_header(ctx, bitcode, size, error);
    if (!m) {
       ralloc_free(ctx);
       return -1;
@@ -1343,7 +1346,7 @@ air_module_function_constants(void *mem_ctx, const void *bitcode, size_t size,
 {
    void *ctx = ralloc_context(mem_ctx);
    const char *err;
-   struct air_module *m = air_module_read(ctx, bitcode, size, &err);
+   struct air_module *m = air_module_read_header(ctx, bitcode, size, &err);
    *out = NULL;
    if (!m) {
       ralloc_free(ctx);
@@ -3009,6 +3012,8 @@ eval_run_function(struct air_ctx *c, struct air_eval_env *env, const struct air_
    }
 }
 
+static void air_static_run(struct air_ctx *c);
+
 /* what air.static_init stores to `g`, or a function constant's own value */
 static bool
 eval_global(struct air_ctx *c, struct air_eval_env *env, const struct air_value *g,
@@ -3042,20 +3047,11 @@ eval_global(struct air_ctx *c, struct air_eval_env *env, const struct air_value 
       *out = *(struct air_eval *)he->data;
       return true;
    }
-   /* a run of every constructor, in module order, as @llvm.global_ctors runs them */
-   struct air_eval_env run = { .mem = ralloc_context(NULL) };
-   run.vals = _mesa_pointer_hash_table_create(run.mem);
-   run.stores = _mesa_pointer_hash_table_create(run.mem);
-   for (unsigned i = 0; i < c->m->num_functions; i++) {
-      const struct air_function *f = c->m->functions[i];
-      if (!f->is_declaration && f->section && !strcmp(f->section, "air.static_init"))
-         eval_run_function(c, &run, f);
-   }
-   struct hash_entry *he = _mesa_hash_table_search(run.stores, g);
+   air_static_run(c);
+   struct hash_entry *he = _mesa_hash_table_search(c->static_stores, g);
    bool ok = he && he->data;
    if (ok)
       *out = *(struct air_eval *)he->data;
-   ralloc_free(run.mem);
    (void)depth;
    return ok;
 }
@@ -3498,7 +3494,7 @@ air_eval(struct air_ctx *c, struct air_eval_env *env, const struct air_value *v,
             return false;
          bool defined = false;
          for (unsigned k = 0; c->options && k < c->options->num_constants; k++)
-            if (c->options->constants[k].index == index)
+            if (c->options->constants[k].index == (unsigned)index)
                defined = !c->options->constants[k].undefined;
          out->n = 1;
          out->bits = 1;
@@ -7810,9 +7806,10 @@ air_find_unused_resources(nir_shader *nir, struct air_shader_info *info)
                break;
             }
             const char *iname = nir_intrinsic_infos[intr->intrinsic].name;
-            if (strncmp(iname, "image_", 6) && strncmp(iname, "bindless_image_", 15))
+            if ((iname[0] != 'i' || strncmp(iname, "image_", 6)) &&
+                (iname[0] != 'b' || strncmp(iname, "bindless_image_", 15)))
                continue;
-            if (!strncmp(iname, "bindless_", 9) || !nir_src_is_const(intr->src[0]) ||
+            if (iname[0] == 'b' || !nir_src_is_const(intr->src[0]) ||
                 nir_src_as_uint(intr->src[0]) >= 64)
                dynamic = true;
             else
@@ -8203,11 +8200,12 @@ air_ms(void)
    fprintf(stderr, "AIR_TIME %-14s %7.2f ms\n", label, _n - air_t); air_t = air_ms(); } } while (0)
 
 static nir_shader *
-air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
+air_to_nir_attempt(void *mem_ctx, const struct air_module *m, bool reads_ptr_from_local,
+                   const char *entry_point,
                    const struct air_to_nir_options *options,
                    const nir_shader_compiler_options *nir_options,
                    struct air_shader_info *info, const char **error,
-                   struct air_ptr_numeric *num);
+                   void *err_ctx, struct air_ptr_numeric *num);
 
 /* One translation, and again with pointers in private memory kept as numbers where the first said
  * it needed that (air_ptr_numeric), and again where that met a place too late (each time with
@@ -8218,56 +8216,67 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
            const nir_shader_compiler_options *nir_options,
            struct air_shader_info *info, const char **error)
 {
+   void *parse_ctx = ralloc_context(mem_ctx);
+   const char *read_error = NULL;
+   bool air_timing = getenv("AIR_TIME") != NULL;
+   double air_t = air_timing ? air_ms() : 0;
+   struct air_module *m = air_module_read(parse_ctx, bitcode, size, &read_error);
+   AIR_T("read");
+   if (!m) {
+      if (error)
+         *error = ralloc_asprintf(mem_ctx, "reader: %s", read_error);
+      ralloc_free(parse_ctx);
+      return NULL;
+   }
+   bool reads_ptr_from_local = module_reads_ptr_from_local(m);
+
    struct air_ptr_numeric num = { 0 };
    nir_shader *nir = NULL;
+   const char *attempt_err = NULL;
    for (unsigned attempt = 0; attempt < 6; attempt++) {
       num.want = num.grew = num.read = false;
-      nir = air_to_nir_attempt(mem_ctx, bitcode, size, entry_point, options, nir_options, info,
-                               error, &num);
+      attempt_err = NULL;
+      nir = air_to_nir_attempt(mem_ctx, m, reads_ptr_from_local, entry_point, options, nir_options,
+                               info, error ? &attempt_err : NULL, parse_ctx, &num);
       if (nir || (!(num.want && !num.on) && !num.grew))
          break;
       if (num.want)
          num.on = true;
    }
+   if (error)
+      *error = (!nir && attempt_err) ? ralloc_strdup(mem_ctx, attempt_err) : NULL;
+   ralloc_free(parse_ctx);
    return nir;
 }
 
 static nir_shader *
-air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
+air_to_nir_attempt(void *mem_ctx, const struct air_module *m, bool reads_ptr_from_local,
+                   const char *entry_point,
                    const struct air_to_nir_options *options,
                    const nir_shader_compiler_options *nir_options,
                    struct air_shader_info *info, const char **error,
-                   struct air_ptr_numeric *num)
+                   void *err_ctx, struct air_ptr_numeric *num)
 {
    void *ctx = ralloc_context(mem_ctx);
    struct air_shader_info local_info = { 0 };
    struct air_ctx c = {
       .mem_ctx = ctx,
+      .m = m,
+      .reads_ptr_from_local = reads_ptr_from_local,
       .options = options,
       .info = info ? info : &local_info,
       .num = num,
    };
    memset(c.info, 0, sizeof(*c.info));
 
-   const char *read_error = NULL;
    bool air_timing = getenv("AIR_TIME") != NULL;
    double air_t = air_timing ? air_ms() : 0;
-   c.m = air_module_read(ctx, bitcode, size, &read_error);
-   AIR_T("read");
-   if (!c.m) {
-      if (error)
-         *error = ralloc_asprintf(mem_ctx, "reader: %s", read_error);
-      ralloc_free(ctx);
-      return NULL;
-   }
-
-   c.reads_ptr_from_local = module_reads_ptr_from_local(c.m);
 
    const struct air_md *entry = NULL;
    int stage = module_stage(c.m, &entry);
    if (stage == -2) {
       if (error)
-         *error = ralloc_strdup(mem_ctx, "stage: no entry point metadata");
+         *error = ralloc_strdup(err_ctx, "stage: no entry point metadata");
       ralloc_free(ctx);
       return NULL;
    }
@@ -8280,7 +8289,7 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
    if (stage == MESA_SHADER_NONE) {
       if (!options || !options->library_wrapper) {
          if (error)
-            *error = ralloc_strdup(mem_ctx,
+            *error = ralloc_strdup(err_ctx,
                                    "stage: air.visible, a library function (not yet)");
          ralloc_free(ctx);
          return NULL;
@@ -8292,21 +8301,21 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
    if (!entry->num_ops || !entry->ops[0] || entry->ops[0]->kind != AIR_MD_VALUE ||
        entry->ops[0]->value->kind != AIR_VALUE_FUNCTION) {
       if (error)
-         *error = ralloc_strdup(mem_ctx, "stage: entry point metadata without a function");
+         *error = ralloc_strdup(err_ctx, "stage: entry point metadata without a function");
       ralloc_free(ctx);
       return NULL;
    }
    const struct air_function *fn = (const struct air_function *)entry->ops[0]->value;
    if (entry_point && strcmp(entry_point, fn->base.name ? fn->base.name : "")) {
       if (error)
-         *error = ralloc_asprintf(mem_ctx, "stage: this module's entry point is %s",
+         *error = ralloc_asprintf(err_ctx, "stage: this module's entry point is %s",
                                   fn->base.name);
       ralloc_free(ctx);
       return NULL;
    }
    if (fn->is_declaration) {
       if (error)
-         *error = ralloc_strdup(mem_ctx, "stage: the entry point has no body");
+         *error = ralloc_strdup(err_ctx, "stage: the entry point has no body");
       ralloc_free(ctx);
       return NULL;
    }
@@ -8459,7 +8468,7 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
 
    if (c.error[0]) {
       if (error)
-         *error = ralloc_strdup(mem_ctx, c.error);
+         *error = ralloc_strdup(err_ctx, c.error);
       ralloc_free(c.nir);
       ralloc_free(ctx);
       return NULL;
@@ -8492,10 +8501,6 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
    }
 
    c.nir->scratch_size = c.scratch_size;
-   if (c.nir->constant_data_size) {
-      c.info->constant_data = ralloc_memdup(mem_ctx, c.nir->constant_data, c.nir->constant_data_size);
-      c.info->constant_data_size = c.nir->constant_data_size;
-   }
    c.nir->info.shared_size = c.shared_size;
    c.info->threadgroup_bytes = c.shared_size;
    c.nir->info.io_lowered = false;
@@ -8620,7 +8625,7 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
                     nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_debug_break;
       if (reached) {
          if (error)
-            *error = ralloc_strdup(mem_ctx, c.unlinked);
+            *error = ralloc_strdup(err_ctx, c.unlinked);
          ralloc_free(c.nir);
          ralloc_free(ctx);
          return NULL;
@@ -8705,6 +8710,11 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
                                      info->num_notes * sizeof(*info->notes));
          for (unsigned i = 0; i < info->num_notes; i++)
             info->notes[i] = ralloc_strdup(mem_ctx, info->notes[i]);
+      }
+      if (c.nir->constant_data_size) {
+         info->constant_data = ralloc_memdup(mem_ctx, c.nir->constant_data,
+                                             c.nir->constant_data_size);
+         info->constant_data_size = c.nir->constant_data_size;
       }
       info->entry_point = ralloc_strdup(mem_ctx, info->entry_point);
       air_find_written_buffers(c.nir, info);

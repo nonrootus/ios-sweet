@@ -412,6 +412,8 @@ air_panfrost_takes_intrinsic(nir_intrinsic_op op)
    case nir_intrinsic_demote_if:
    case nir_intrinsic_global_atomic:
    case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_store:
    case nir_intrinsic_image_load:
@@ -419,6 +421,7 @@ air_panfrost_takes_intrinsic(nir_intrinsic_op op)
    case nir_intrinsic_image_size:
    case nir_intrinsic_image_store:
    case nir_intrinsic_image_texel_address:
+   case nir_intrinsic_is_helper_invocation:
    case nir_intrinsic_lea_attr_pan:
    case nir_intrinsic_lea_buf_pan:
    case nir_intrinsic_lea_tex_pan:
@@ -447,6 +450,7 @@ air_panfrost_takes_intrinsic(nir_intrinsic_op op)
    case nir_intrinsic_load_global_constant:
    case nir_intrinsic_load_global_cvt_pan:
    case nir_intrinsic_load_global_invocation_id:
+   case nir_intrinsic_load_helper_invocation:
    case nir_intrinsic_load_idvs_output_buf_index_pan:
    case nir_intrinsic_load_input:
    case nir_intrinsic_load_instance_id:
@@ -493,6 +497,8 @@ air_panfrost_takes_intrinsic(nir_intrinsic_op op)
    case nir_intrinsic_shader_clock:
    case nir_intrinsic_shared_atomic:
    case nir_intrinsic_shared_atomic_swap:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
    case nir_intrinsic_store_combined_output_pan:
    case nir_intrinsic_store_global:
    case nir_intrinsic_store_global_cvt_pan:

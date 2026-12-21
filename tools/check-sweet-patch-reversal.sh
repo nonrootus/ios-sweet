@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0413-rodin-cam-imu-oled-dt2w-24bit-pan-fps-opt.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0412-rodin-fps-dvfsrc-chg3a-vib-photos.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0411-rodin-audio-s24le-etdm-fs1958.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0410-rodin-audio-hal-park-and-i2c6.patch"
@@ -651,3 +652,10 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0412-rodin
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN VIB: I2C0' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'rodin_chg_ma' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'bound to core %u (cpu %d) after %u submits' > /dev/null
+# 0413 adds MT6899 camera (/dev/hakios-cam), LSM6DSVQ IMU + 0x20/0x8A auto-rotate, OLED DCS 0x28/0x10 sleep + 4095 HBM, GT9916K DT2W, 24-bit FS1958 audio, UFS PAN fix, 1+3+4 scheduler, 8GB VM, HFS SSD, and Mali/FB/TCP optimizations.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0413-rodin-cam-imu-oled-dt2w-24bit-pan-fps-opt.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0413-rodin-cam-imu-oled-dt2w-24bit-pan-fps-opt.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN THP: double-tap wake' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: OLED panel entered deep sleep' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'hakios-cam' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'rodin_orient_force' > /dev/null

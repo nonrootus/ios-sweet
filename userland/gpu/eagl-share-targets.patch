@@ -1,8 +1,131 @@
 diff --git a/userland/gpu/eagl.c b/userland/gpu/eagl.c
-index 5b557ff..6ef5b55 100644
+index bb7f3d4..e69b779 100644
 --- a/userland/gpu/eagl.c
 +++ b/userland/gpu/eagl.c
-@@ -356,8 +356,11 @@ static uint32_t slot_calls[SLOTS];
+@@ -143,7 +143,13 @@ typedef GLDEBUGPROC GLDEBUGPROCKHR;
+ #define GL_SYNC_FLUSH_COMMANDS_BIT      0x00000001
+ 
+ #define VBLUR_LEVELS    8               /* levels of a blur whose radius varies, the picture itself included */
+-#define VBLUR_CHAINS    6               /* ... such blurs kept track of at a time */
++#define VBLUR_CHAINS    16              /* ... such blurs kept track of at a time (avoid multi-layer FBO thrash) */
++#define EAGL_MAX_IMAGES         512
++#define EAGL_IMAGE_BUCKETS      1024
++#define EAGL_MIRROR_CACHE       8
++#define EAGL_FBO_SETS           64
++#define EAGL_PROG_CACHE         64
++#define EAGL_UNIFORM_VEC_SLOTS  16
+ 
+ struct eagl;
+ static int eagl_tracing;                /* this frame's calls are written down (boot-arg gltrace=FIRST-LAST) */
+@@ -206,15 +212,35 @@ eagl_trace_floats(const float *values, int count)
+ 	write(2, line, (size_t)n);
+ }
+ 
++static inline uint64_t
++fast_ticks(void)
++{
++#if defined(__aarch64__)
++	uint64_t t;
++	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
++	return t;
++#else
++	return mach_absolute_time();
++#endif
++}
++
+ static uint64_t
+-now_us(void)
++ticks_to_us(uint64_t ticks)
+ {
+ 	static mach_timebase_info_data_t base;
++	static uint64_t denom_us;
+ 
+-	if (base.denom == 0) {
++	if (__builtin_expect(denom_us == 0, 0)) {
+ 		mach_timebase_info(&base);
++		denom_us = (uint64_t)base.denom * 1000ull;
+ 	}
+-	return mach_absolute_time() * base.numer / base.denom / 1000;
++	return (uint64_t)(((__uint128_t)ticks * base.numer) / denom_us);
++}
++
++static uint64_t
++now_us(void)
++{
++	return ticks_to_us(fast_ticks());
+ }
+ 
+ /* ---- a context -------------------------------------------------------------------------------- */
+@@ -253,10 +279,45 @@ struct image {
+ 	unsigned last_used;             /* (texture budget) the frame in which it was last bound */
+ 	uint32_t resident;              /* ... bytes of the GPU's pool its copy holds; 0 if none or given back */
+ 	bool evicted;                   /* ... its storage was given back: filled again when it is bound */
++	uint16_t hash_next;             /* 1-based next index in e->image_buckets[] */
++	GLsizei alloc_w, alloc_h;       /* allocated level-0 storage dimensions on private texture */
++	GLenum alloc_internal;
++	unsigned scissor_noted;         /* last e->scissor_gen recorded in sweet_probe_damage_note */
+ 	int damage[4], damage_effective[4];     /* (sweet-readback-probe.inc) */
+ 	bool damage_any, damage_full, damage_seen, damage_effective_full;
+ };
+ 
++struct mirror_cache_entry {
++	uint32_t surface_id;
++	GLsizei width, height;
++	GLuint texture;
++	unsigned last_used;
++};
++
++struct fbo_cache_way {
++	GLuint fbo, colour;
++	bool valid;
++};
++
++struct prog_cache_entry {
++	GLuint program;
++	uint16_t vec_valid;
++	uint8_t vec_tag[EAGL_UNIFORM_VEC_SLOTS];
++	uint32_t vec_data[EAGL_UNIFORM_VEC_SLOTS][4];
++	struct {
++		GLint loc;
++		uint8_t tag;
++		uint32_t data[16];
++	} mat[2];
++	struct {
++		GLint loc;
++		GLsizei count;
++		uint8_t tag;
++		uint32_t data[20];
++	} arr[2];
++	uint8_t mat_next, arr_next;
++};
++
+ #include "sweet-readback-probe-state.h"
+ 
+ struct eagl {
+@@ -264,8 +325,21 @@ struct eagl {
+ 	id object;                      /* the EAGLContext */
+ 	struct redwood_gl *gl;
+ 	unsigned long api;
+-	struct image images[256];
++	struct image images[EAGL_MAX_IMAGES];
+ 	unsigned image_count;
++	uint16_t image_buckets[EAGL_IMAGE_BUCKETS];
++	uint64_t resident_bytes;
++	struct mirror_cache_entry mirrors[EAGL_MIRROR_CACHE];
++	unsigned mirror_tick;
++	struct fbo_cache_way fbo_cache[EAGL_FBO_SETS][2];
++	uint8_t fbo_way_next[EAGL_FBO_SETS];
++	struct prog_cache_entry prog_cache[EAGL_PROG_CACHE];
++	bool bound_program_valid;
++	bool scissor_known, scissor_enabled, scissor_box_known;
++	GLint scissor_box[4];
++	unsigned scissor_gen;
++	bool blend_known, blend_enabled;
++	uint8_t attrib_known, attrib_enabled;
+ 	uint8_t *b3a8_pixels;
+ 	size_t b3a8_capacity;
+ 	struct sweet_probe probe;
+@@ -356,8 +430,11 @@ static uint32_t slot_calls[SLOTS];
  static uint64_t slot_us[SLOTS];         /* topaz: time spent in each entry */
  static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
  static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
@@ -16,7 +139,1790 @@ index 5b557ff..6ef5b55 100644
  /*
   * A frame is not drawn into its surface's memory but into a texture of the library's own, and the
   * GPU copies it into the surface at the frame's end (one blit; the display's driver waits for that
-@@ -4167,6 +4170,7 @@ install(void)
+@@ -412,8 +489,8 @@ eagl_enter(struct eagl *e, unsigned offset)
+ 	}
+ 	slot_calls[offset / 8]++;
+ 	e->calls++;
+-	e->gl_t0 = now_us();
+-	if (slow_calls_us != 0) {
++	e->gl_t0 = fast_ticks();
++	if (__builtin_expect(slow_calls_us != 0, 0)) {
+ 		call_began_us = e->gl_t0;
+ 	}
+ }
+@@ -423,25 +500,27 @@ eagl_leave(struct eagl *e, unsigned offset)
+ {
+ 	GLenum error;
+ 
+-	if (check_errors && offset != 0x338 && (error = glGetError()) != 0) {
++	if (__builtin_expect(check_errors, 0) && offset != 0x338 && (error = glGetError()) != 0) {
+ 		if (e->errors++ < 60) {
+ 			say("redwood-gl: %s: error %#x\n", eagl_slot_name(offset), error);
+ 		}
+ 	}
+ 	{
+-		uint64_t dt = now_us() - e->gl_t0;
++		uint64_t end_t = fast_ticks();
++		uint64_t dt = end_t - e->gl_t0;
+ 		if (e->in_frame) {
+ 			e->gl_us += dt;
+ 		}
+ 		slot_us[offset / 8] += dt;
+-	}
+-	if (slow_calls_us != 0) {
+-		uint64_t now = now_us();
+-
+-		/* "tl: slow NAME US at US, frame N": a call that took long, and when it ended (tools/frames.py) */
+-		if (now - call_began_us >= slow_calls_us) {
+-			say("tl: slow %s %llu at %llu, frame %u%s\n", eagl_slot_name(offset), now - call_began_us, now, e->frames + 1,
+-			    e->in_frame ? "" : " (before its first draw)");
++		if (__builtin_expect(slow_calls_us != 0, 0)) {
++			uint64_t dur_us = ticks_to_us(end_t - call_began_us);
++
++			/* "tl: slow NAME US at US, frame N": a call that took long, and when it ended (tools/frames.py) */
++			if (dur_us >= slow_calls_us) {
++				uint64_t now = ticks_to_us(end_t);
++				say("tl: slow %s %llu at %llu, frame %u%s\n", eagl_slot_name(offset), dur_us, now,
++				    e->frames + 1, e->in_frame ? "" : " (before its first draw)");
++			}
+ 		}
+ 	}
+ }
+@@ -541,11 +620,14 @@ summary(struct eagl *e)
+ 				}
+ 			}
+ 		}
++		uint64_t gl_total_us = ticks_to_us(e->gl_us);
++		uint64_t outside_us = e->frame_us > gl_total_us ? (e->frame_us - gl_total_us) / frames : 0;
+ 		say("redwood-gl: profile: %llu us a frame in GL calls, %llu outside them; frames ended on big cores %llu, little %llu; "
+-		    "most time: %s %llu, %s %llu, %s %llu, %s %llu, %s %llu us\n", e->gl_us / frames, (e->frame_us - e->gl_us) / frames,
+-		    e->frames_on_p, e->frames_on_e, eagl_slot_name(top[0] * 8), slot_us[top[0]], eagl_slot_name(top[1] * 8),
+-		    slot_us[top[1]], eagl_slot_name(top[2] * 8), slot_us[top[2]], eagl_slot_name(top[3] * 8), slot_us[top[3]],
+-		    eagl_slot_name(top[4] * 8), slot_us[top[4]]);
++		    "most time: %s %llu, %s %llu, %s %llu, %s %llu, %s %llu us\n", gl_total_us / frames, outside_us,
++		    e->frames_on_p, e->frames_on_e, eagl_slot_name(top[0] * 8), ticks_to_us(slot_us[top[0]]),
++		    eagl_slot_name(top[1] * 8), ticks_to_us(slot_us[top[1]]), eagl_slot_name(top[2] * 8),
++		    ticks_to_us(slot_us[top[2]]), eagl_slot_name(top[3] * 8), ticks_to_us(slot_us[top[3]]),
++		    eagl_slot_name(top[4] * 8), ticks_to_us(slot_us[top[4]]));
+ 	}
+ 	for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]) && formats[i].count; i++) {
+ 		say("redwood-gl:   textures: %s %#x/%#x/%#x: %u times, up to %u x %u\n", formats[i].how, formats[i].internal,
+@@ -560,13 +642,49 @@ summary(struct eagl *e)
+ 
+ /* ---- IOSurfaces ----------------------------------------------------------------------------------- */
+ 
++static inline unsigned
++image_bucket(GLuint texture)
++{
++	return (texture * 0x9e3779b1u) >> 22;
++}
++
++static bool
++mirror_is_cached(const struct eagl *e, GLuint tex)
++{
++	if (tex == 0) {
++		return false;
++	}
++	for (unsigned i = 0; i < EAGL_MIRROR_CACHE; i++) {
++		if (e->mirrors[i].texture == tex) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++mirror_in_use(const struct eagl *e, GLuint tex, const struct image *except)
++{
++	for (unsigned i = 0; i < e->image_count; i++) {
++		if (&e->images[i] != except && e->images[i].mirror == tex) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ static struct image *
+ image_of(struct eagl *e, GLuint texture)
+ {
+-	for (unsigned i = 0; i < e->image_count; i++) {
+-		if (e->images[i].texture == texture) {
+-			return &e->images[i];
++	if (texture == 0 || e->image_count == 0) {
++		return NULL;
++	}
++	for (unsigned idx = e->image_buckets[image_bucket(texture)]; idx != 0; ) {
++		struct image *img = &e->images[idx - 1];
++		if (img->texture == texture) {
++			return img;
+ 		}
++		idx = img->hash_next;
+ 	}
+ 	return NULL;
+ }
+@@ -575,20 +693,38 @@ static struct image *
+ image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
+ {
+ 	struct image *image = image_of(e, texture);
++	uint16_t saved_next = 0;
++	GLsizei saved_w = 0, saved_h = 0;
++	GLenum saved_internal = 0;
+ 
+ 	if (image == NULL) {
+ 		if (e->image_count == sizeof(e->images) / sizeof(e->images[0])) {
+ 			say("redwood-gl: more textures with IOSurfaces than there is room for\n");
+ 			return NULL;
+ 		}
+-		image = &e->images[e->image_count++];
++		unsigned pos = e->image_count++;
++		unsigned b = image_bucket(texture);
++		image = &e->images[pos];
++		saved_next = e->image_buckets[b];
++		e->image_buckets[b] = (uint16_t)(pos + 1);
+ 	} else {
+-		if (image->mirror != 0) {
++		saved_next = image->hash_next;
++		if (!image->shared && !image->evicted) {
++			saved_w = image->alloc_w;
++			saved_h = image->alloc_h;
++			saved_internal = image->alloc_internal;
++		}
++		e->resident_bytes -= image->resident;
++		if (image->mirror != 0 && !mirror_is_cached(e, image->mirror)) {
+ 			glDeleteTextures(1, &image->mirror);
+ 		}
+ 		CFRelease(image->surface);
+ 	}
+ 	memset(image, 0, sizeof(*image));
++	image->hash_next = saved_next;
++	image->alloc_w = saved_w;
++	image->alloc_h = saved_h;
++	image->alloc_internal = saved_internal;
+ 	image->texture = texture;
+ 	image->sub_ok = true;
+ 	image->surface = (IOSurfaceRef)CFRetain(surface);
+@@ -601,11 +737,32 @@ image_forget(struct eagl *e, GLuint texture)
+ 	struct image *image = image_of(e, texture);
+ 
+ 	if (image != NULL) {
+-		if (image->mirror != 0) {
++		unsigned pos = (unsigned)(image - e->images);
++		unsigned b = image_bucket(texture);
++		uint16_t *link = &e->image_buckets[b];
++		while (*link != 0 && *link != (uint16_t)(pos + 1)) {
++			link = &e->images[*link - 1].hash_next;
++		}
++		if (*link == (uint16_t)(pos + 1)) {
++			*link = image->hash_next;
++		}
++		e->resident_bytes -= image->resident;
++		if (image->mirror != 0 && !mirror_is_cached(e, image->mirror)) {
+ 			glDeleteTextures(1, &image->mirror);
+ 		}
+ 		CFRelease(image->surface);
+-		*image = e->images[--e->image_count];
++		unsigned last = --e->image_count;
++		if (pos != last) {
++			e->images[pos] = e->images[last];
++			unsigned lb = image_bucket(e->images[pos].texture);
++			uint16_t *llink = &e->image_buckets[lb];
++			while (*llink != 0 && *llink != (uint16_t)(last + 1)) {
++				llink = &e->images[*llink - 1].hash_next;
++			}
++			if (*llink == (uint16_t)(last + 1)) {
++				*llink = (uint16_t)(pos + 1);
++			}
++		}
+ 	}
+ }
+ 
+@@ -647,13 +804,15 @@ bytes_a_pixel(GLenum format, GLenum type)
+ static unsigned sweet_evictions, sweet_refills;
+ 
+ static void
+-sweet_texture_resident(struct image *image)
++sweet_texture_resident(struct eagl *e, struct image *image)
+ {
+ 	if (image->evicted) {
+ 		sweet_refills++;
+ 	}
+ 	image->evicted = false;
++	e->resident_bytes -= image->resident;
+ 	image->resident = image->target || image->shared ? 0 : (uint32_t)image->width * (uint32_t)image->height * 4u;
++	e->resident_bytes += image->resident;
+ }
+ 
+ static bool
+@@ -670,6 +829,9 @@ sweet_texture_bound(const struct eagl *e, GLuint texture)
+ static void
+ sweet_texture_budget(struct eagl *e)
+ {
++	if (e->resident_bytes <= SWEET_TEXTURE_BUDGET && e->frames % 600 != 0) {
++		return;
++	}
+ 	uint64_t resident = 0;
+ 	unsigned copies = 0, evicted_now = 0;
+ 
+@@ -677,6 +839,7 @@ sweet_texture_budget(struct eagl *e)
+ 		resident += e->images[i].resident;
+ 		copies += e->images[i].resident != 0;
+ 	}
++	e->resident_bytes = resident;
+ 	if (resident > SWEET_TEXTURE_BUDGET) {
+ 		GLint bound = 0, unpack = 0;
+ 
+@@ -709,7 +872,10 @@ sweet_texture_budget(struct eagl *e)
+ 				    oldest->format, oldest->type, NULL);
+ 			}
+ 			resident -= oldest->resident;
++			e->resident_bytes -= oldest->resident;
+ 			oldest->resident = 0;
++			oldest->alloc_w = oldest->alloc_h = 0;
++			oldest->alloc_internal = 0;
+ 			oldest->evicted = true;
+ 			evicted_now++;
+ 		}
+@@ -727,7 +893,8 @@ sweet_texture_budget(struct eagl *e)
+ /*
+  * For a surface drawn into (blit_targets): a second texture that is the surface's memory, for the
+  * frame to be copied into by the GPU; the texture CoreAnimation draws into stays the library's own.
+- * The texture that is bound is bound again after.
++ * The texture that is bound is bound again after. Keep an 8-entry LRU cache matching osmesa's
++ * RODIN_KEPT_SURFACES so swapchain re-attachments do not recreate GL textures every frame.
+  */
+ static bool
+ surface_mirrored(struct eagl *e, struct image *image)
+@@ -740,16 +907,47 @@ surface_mirrored(struct eagl *e, struct image *image)
+ 	    (size_t)image->width != IOSurfaceGetWidth(surface) || (size_t)image->height != IOSurfaceGetHeight(surface)) {
+ 		return false;
+ 	}
++	uint32_t sid = IOSurfaceGetID(surface);
++	for (unsigned i = 0; i < EAGL_MIRROR_CACHE; i++) {
++		if (e->mirrors[i].texture != 0 && e->mirrors[i].surface_id == sid &&
++		    e->mirrors[i].width == image->width && e->mirrors[i].height == image->height) {
++			e->mirrors[i].last_used = ++e->mirror_tick;
++			image->mirror = e->mirrors[i].texture;
++			e->shared++;
++			return true;
++		}
++	}
+ 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+ 	glGenTextures(1, &image->mirror);
+ 	glBindTexture(GL_TEXTURE_2D, image->mirror);
+-	if (!redwood_gl_surface_texture(e->gl, IOSurfaceGetID(surface))) {
++	if (!redwood_gl_surface_texture(e->gl, sid)) {
+ 		glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+ 		glDeleteTextures(1, &image->mirror);
+ 		image->mirror = 0;
+ 		return false;
+ 	}
+ 	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
++	struct mirror_cache_entry *slot = NULL;
++	for (unsigned i = 0; i < EAGL_MIRROR_CACHE; i++) {
++		if (e->mirrors[i].texture == 0) {
++			slot = &e->mirrors[i];
++			break;
++		}
++		if (!mirror_in_use(e, e->mirrors[i].texture, image) &&
++		    (slot == NULL || e->mirrors[i].last_used < slot->last_used)) {
++			slot = &e->mirrors[i];
++		}
++	}
++	if (slot != NULL) {
++		if (slot->texture != 0) {
++			glDeleteTextures(1, &slot->texture);
++		}
++		slot->surface_id = sid;
++		slot->width = image->width;
++		slot->height = image->height;
++		slot->texture = image->mirror;
++		slot->last_used = ++e->mirror_tick;
++	}
+ 	e->shared++;
+ 	return true;
+ }
+@@ -771,6 +969,8 @@ surface_shared(struct eagl *e, struct image *image)
+ 		return false;
+ 	}
+ 	image->shared = true;
++	image->alloc_w = image->alloc_h = 0;
++	image->alloc_internal = 0;
+ 	e->shared++;
+ 	return true;
+ }
+@@ -911,9 +1111,8 @@ xr10_layout(IOSurfaceRef surface, struct xr10_planes *planes)
+ }
+ 
+ static uint8_t *
+-b3a8_scratch(struct eagl *e, const struct image *image)
++scratch_bytes(struct eagl *e, size_t bytes)
+ {
+-	size_t bytes = (size_t)image->width * (size_t)image->height * 4;
+ 	if (bytes > e->b3a8_capacity) {
+ 		uint8_t *pixels = realloc(e->b3a8_pixels, bytes);
+ 		if (pixels == NULL) {
+@@ -925,6 +1124,12 @@ b3a8_scratch(struct eagl *e, const struct image *image)
+ 	return e->b3a8_pixels;
+ }
+ 
++static uint8_t *
++b3a8_scratch(struct eagl *e, const struct image *image)
++{
++	return scratch_bytes(e, (size_t)image->width * (size_t)image->height * 4);
++}
++
+ /* Mesa owns a regular RGBA8 render target. Preserve pixel-transfer state when
+  * moving a tightly packed CPU buffer to or from it. */
+ static void
+@@ -966,10 +1171,18 @@ xr10_upload(struct eagl *e, struct image *image)
+ 			const uint8_t *rgb = planes.rgb + row * planes.rgb_stride;
+ 			const uint8_t *alpha = planes.alpha ? planes.alpha + row * planes.alpha_stride : NULL;
+ 			uint8_t *rgba = pixels + (size_t)y * image->width * 4;
+-			for (GLsizei x = 0; x < image->width; x++) {
+-				uint32_t word;
+-				memcpy(&word, rgb + 4 * x, sizeof(word));
+-				sweet_b3a8_unpack(word, alpha ? alpha[x] : 255, rgba + 4 * x, 0);
++			if (alpha != NULL) {
++				for (GLsizei x = 0; x < image->width; x++) {
++					uint32_t word;
++					memcpy(&word, rgb + 4 * x, sizeof(word));
++					sweet_b3a8_unpack(word, alpha[x], rgba + 4 * x, 0);
++				}
++			} else {
++				for (GLsizei x = 0; x < image->width; x++) {
++					uint32_t word;
++					memcpy(&word, rgb + 4 * x, sizeof(word));
++					sweet_b3a8_unpack(word, 255, rgba + 4 * x, 0);
++				}
+ 			}
+ 		}
+ 	}
+@@ -1047,12 +1260,17 @@ xr10_readback(struct eagl *e, struct image *image)
+ 			uint8_t *rgb = planes.rgb + row * planes.rgb_stride;
+ 			uint8_t *alpha = planes.alpha ? planes.alpha + row * planes.alpha_stride : NULL;
+ 			const uint8_t *rgba = pixels + (size_t)y * image->width * 4;
+-			for (GLsizei x = 0; x < image->width; x++, rgba += 4) {
+-				uint32_t word = sweet_b3a8_pack(rgba);
+-				memcpy(rgb + 4 * x, &word, sizeof(word));
+-				if (alpha != NULL) {
++			if (alpha != NULL) {
++				for (GLsizei x = 0; x < image->width; x++, rgba += 4) {
++					uint32_t word = sweet_b3a8_pack(rgba);
++					memcpy(rgb + 4 * x, &word, sizeof(word));
+ 					alpha[x] = rgba[3];
+ 				}
++			} else {
++				for (GLsizei x = 0; x < image->width; x++, rgba += 4) {
++					uint32_t word = sweet_b3a8_pack(rgba);
++					memcpy(rgb + 4 * x, &word, sizeof(word));
++				}
+ 			}
+ 		}
+ 		if (e->frames < 8 || e->frames % 120 == 0) {
+@@ -1095,10 +1313,10 @@ abgr_readback(struct eagl *e, struct image *image)
+ 			const uint8_t *rgba = pixels + y * width * 4;
+ 			uint8_t *abgr = base + (image->invert ? height - 1 - y : y) * stride;
+ 			for (size_t x = 0; x < width; x++, rgba += 4, abgr += 4) {
+-				abgr[0] = rgba[3];
+-				abgr[1] = rgba[2];
+-				abgr[2] = rgba[1];
+-				abgr[3] = rgba[0];
++				uint32_t w;
++				memcpy(&w, rgba, 4);
++				w = __builtin_bswap32(w);
++				memcpy(abgr, &w, 4);
+ 			}
+ 		}
+ 	}
+@@ -1110,7 +1328,10 @@ surface_to_texture(struct eagl *e, struct image *image)
+ {
+ 	if (image->xr10) {
+ 		if (xr10_upload(e, image)) {
+-			sweet_texture_resident(image);
++			image->alloc_w = image->width;
++			image->alloc_h = image->height;
++			image->alloc_internal = GL_RGBA8;
++			sweet_texture_resident(e, image);
+ 		}
+ 		return;
+ 	}
+@@ -1133,22 +1354,36 @@ surface_to_texture(struct eagl *e, struct image *image)
+ 	if (!planar) {
+ 		sweet_probe_icon_bytes(e, image, base, row);
+ 	}
+-	if ((image->invert || alpha_first) && (flipped = calloc(row, (size_t)image->height)) != NULL) {
++	if ((image->invert || alpha_first) && (flipped = scratch_bytes(e, row * (size_t)image->height)) != NULL) {
++		bool to_bgra = image->format == GL_BGRA;
+ 		for (GLsizei y = 0; y < image->height; y++) {
+ 			const uint8_t *from = base + row * (size_t)(image->invert ? image->height - 1 - y : y);
+ 			uint8_t *to = flipped + row * (size_t)y;
+ 			size_t used = (size_t)image->width * pixel;     /* (the last row may end where its pixels do) */
++			size_t span = used < row ? used : row;
+ 
++			if (trace_placing && span < row) {
++				memset(to + span, 0, row - span);
++			}
+ 			if (!alpha_first) {
+-				memcpy(to, from, used < row ? used : row);
++				memcpy(to, from, span);
+ 				continue;
+ 			}
+ 			/* opacity, blue, green, red in memory: into the order OpenGL ES was told */
+-			for (size_t at = 0; at + 4 <= used && at + 4 <= row; at += 4) {
+-				to[at] = from[at + (image->format == GL_BGRA ? 1 : 3)];
+-				to[at + 1] = from[at + 2];
+-				to[at + 2] = from[at + (image->format == GL_BGRA ? 3 : 1)];
+-				to[at + 3] = from[at];
++			if (to_bgra) {
++				for (size_t at = 0; at + 4 <= span; at += 4) {
++					uint32_t w;
++					memcpy(&w, from + at, 4);
++					w = (w >> 8) | (w << 24);
++					memcpy(to + at, &w, 4);
++				}
++			} else {
++				for (size_t at = 0; at + 4 <= span; at += 4) {
++					uint32_t w;
++					memcpy(&w, from + at, 4);
++					w = __builtin_bswap32(w);
++					memcpy(to + at, &w, 4);
++				}
+ 			}
+ 		}
+ 		base = flipped;
+@@ -1160,35 +1395,34 @@ surface_to_texture(struct eagl *e, struct image *image)
+ 	/*
+ 	 * Filled again at the same size (BGRA bytes, one plane): into the storage the texture has.
+ 	 * glTexImage2D gave it new storage every time, an 11 MB buffer of the GPU's: 120-145 ms.
+-	 * (The first try did it for every kind and screens came out green.)
+ 	 */
+-	GLint had_width = 0, had_height = 0, had_format = 0;
++	GLenum want = internal_format(image->internal, image->format);
+ 	bool simple = !planar && image->format == GL_BGRA && image->type == GL_UNSIGNED_BYTE && image->to == GL_TEXTURE_2D &&
+ 	    image->sub_ok;
+-	if (simple) {
+-		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1000, &had_width);
+-		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1001, &had_height);
+-		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1003, &had_format);
+-	}
+-	if (simple && had_width == image->width && had_height == image->height &&
+-	    had_format == (GLint)internal_format(image->internal, image->format)) {
++	if (simple && image->alloc_w == image->width && image->alloc_h == image->height && image->alloc_internal == want) {
+ 		static unsigned sub_told;
+-		while (glGetError() != 0) {
+-		}
+-		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, image->width, image->height, image->format, image->type, base);
+-		GLenum error = glGetError();
+-		if (sub_told++ < 8) {
++		if (sub_told < 8) {
++			while (glGetError() != 0) {
++			}
++			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, image->width, image->height, image->format, image->type, base);
++			GLenum error = glGetError();
++			sub_told++;
+ 			say("redwood-gl: refill %dx%d into its storage (internal %#x): error %#x\n", image->width, image->height,
+-			    had_format, error);
+-		}
+-		if (error != 0) {
+-			image->sub_ok = false;
+-			glTexImage2D(image->to, 0, (GLint)internal_format(image->internal, image->format), image->width,
+-			    image->height, 0, image->format, image->type, base);
++			    (int)want, error);
++			if (error != 0) {
++				image->sub_ok = false;
++				glTexImage2D(image->to, 0, (GLint)want, image->width, image->height, 0, image->format, image->type, base);
++			}
++		} else {
++			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, image->width, image->height, image->format, image->type, base);
+ 		}
+ 	} else {
+-		glTexImage2D(image->to, 0, (GLint)internal_format(image->internal, image->format), image->width, image->height,
+-		    0, image->format, image->type, base);
++		glTexImage2D(image->to, 0, (GLint)want, image->width, image->height, 0, image->format, image->type, base);
++		if (image->to == GL_TEXTURE_2D) {
++			image->alloc_w = image->width;
++			image->alloc_h = image->height;
++			image->alloc_internal = want;
++		}
+ 	}
+ 	glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
+ 	glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+@@ -1218,13 +1452,62 @@ surface_to_texture(struct eagl *e, struct image *image)
+ 		}
+ 	}
+ 	IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+-	free(flipped);
+ 	image->seed = IOSurfaceGetSeed(surface);
+-	sweet_texture_resident(image);
++	sweet_texture_resident(e, image);
+ 	e->uploads++;
+ 	e->upload_bytes += row * (size_t)image->height;
+ }
+ 
++/*
++ * Initialize a mirrored target texture directly on the GPU from its zero-copy
++ * IOSurface mirror instead of hashing and uploading 11 MB through the CPU.
++ */
++static void
++mirror_to_texture(struct eagl *e, struct image *image)
++{
++	GLenum want = internal_format(image->internal, image->format);
++	if (image->alloc_w != image->width || image->alloc_h != image->height || image->alloc_internal != want) {
++		glTexImage2D(GL_TEXTURE_2D, 0, (GLint)want, image->width, image->height, 0, image->format, image->type, NULL);
++		image->alloc_w = image->width;
++		image->alloc_h = image->height;
++		image->alloc_internal = want;
++	}
++	GLint read = 0, draw = 0;
++	GLboolean scissored = e->scissor_known ? e->scissor_enabled : glIsEnabled(GL_SCISSOR_TEST);
++	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
++	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
++	if (e->reader == 0) {
++		glGenFramebuffers(1, &e->reader);
++	}
++	if (e->writer == 0) {
++		glGenFramebuffers(1, &e->writer);
++	}
++	glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
++	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
++	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
++	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
++	bool complete = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
++	    glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++	if (complete) {
++		if (scissored) {
++			glDisable(GL_SCISSOR_TEST);
++		}
++		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
++		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++		if (scissored) {
++			glEnable(GL_SCISSOR_TEST);
++		}
++	}
++	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
++	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
++	if (!complete) {
++		surface_to_texture(e, image);
++		return;
++	}
++	image->seed = IOSurfaceGetSeed(image->surface);
++	sweet_texture_resident(e, image);
++}
++
+ /* What has been drawn into a texture, into its IOSurface, unless it is there (frame_end() waits for it). */
+ static void
+ target_to_surface(struct eagl *e, struct image *image)
+@@ -1254,6 +1537,7 @@ target_to_surface(struct eagl *e, struct image *image)
+ 	}
+ 	if (image->mirror != 0) {
+ 		GLint read = 0, draw = 0;
++		GLboolean scissored = e->scissor_known ? e->scissor_enabled : glIsEnabled(GL_SCISSOR_TEST);
+ 
+ 		/* the frame into the surface's memory, by the GPU (blit_targets); upside down if it is drawn so */
+ 		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+@@ -1264,16 +1548,23 @@ target_to_surface(struct eagl *e, struct image *image)
+ 		if (e->writer == 0) {
+ 			glGenFramebuffers(1, &e->writer);
+ 		}
++		if (scissored) {
++			glDisable(GL_SCISSOR_TEST);
++		}
+ 		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+ 		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
+ 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
+ 		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
+ 		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
+ 		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++		if (scissored) {
++			glEnable(GL_SCISSOR_TEST);
++		}
+ 		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+ 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+ 		if (IOSurfaceLock(surface, 0, NULL) == 0) {
+ 			IOSurfaceUnlock(surface, 0, NULL);
++			image->seed = IOSurfaceGetSeed(surface);
+ 		}
+ 		return;
+ 	}
+@@ -1424,36 +1715,40 @@ frame_end(struct eagl *e, bool finished)
+ 	unsigned copied = 0, in_place = 0;
+ 
+ 	clear_now(e);
+-	before = now_us();
+ 	for (unsigned i = 0; i < e->image_count; i++) {
+ 		if (e->images[i].target && e->images[i].drawn && e->images[i].mirror != 0) {
+-			target_to_surface(e, &e->images[i]);    /* (the GPU's copy: before what follows sends it out) */
++			target_to_surface(e, &e->images[i]);    /* (the GPU's copy: recorded before flush/finish submits once) */
+ 			in_place++;
+-			glFlush();                              /* (also after a glFinish: the copy is new since) */
+ 		}
+ 		if (e->images[i].target && e->images[i].drawn && e->images[i].shared) {
+ 			in_place++;
+ 		}
+ 	}
+-	if (in_place != 0 && !finished && wait_for_frames) {
+-		glFinish();             /* the display's driver reads the surface as soon as it is told of it */
+-	} else if (in_place != 0 && !finished && sync_frames) {
+-		/*
+-		 * The display's driver waits for the last submission that named the surface -- and Mesa's
+-		 * freedreno may still hold a batch back after glFlush, to merge it with the next (submit
+-		 * merging, for small submissions). A fence that is asked to flush and waited for not at all
+-		 * sends everything held back to the kernel now; the GPU is not waited for. (Taken once for
+-		 * the cause of frames with parts missing; that was drawing into the surface itself, see
+-		 * blit_targets.)
+-		 */
+-		GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+-
+-		if (sync != NULL) {
+-			(void)glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+-			glDeleteSync(sync);
++	if (finished) {
++		before = now_us();
++		glFinish();
++		waited = now_us();
++	} else {
++		uint64_t flush_began = now_us();
++		glFlush();
++		before = now_us();
++		e->flushing += before - flush_began;
++		if (in_place != 0 && wait_for_frames) {
++			glFinish();             /* the display's driver reads the surface as soon as it is told of it */
++		} else if (in_place != 0 && sync_frames) {
++			/*
++			 * Push all queued batches (including target_to_surface blits) to the kernel queue now
++			 * without stalling the render thread; Rodin's display driver waits on the queue marks.
++			 */
++			GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++
++			if (sync != NULL) {
++				(void)glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
++				glDeleteSync(sync);
++			}
+ 		}
++		waited = now_us();
+ 	}
+-	waited = now_us();
+ 	for (unsigned i = 0; i < e->image_count; i++) {
+ 		if (e->images[i].target && e->images[i].drawn) {
+ 			copied += !e->images[i].shared;
+@@ -1530,7 +1825,7 @@ frame_end(struct eagl *e, bool finished)
+ 		summary(e);
+ 	}
+ 	census_report();
+-	if (e->frames == 600 && e->errors == 0) {
++	if (e->frames >= 60 || e->errors >= 60) {
+ 		check_errors = 0;
+ 	}
+ 	e->last_draws = e->draws;
+@@ -1573,8 +1868,14 @@ drawing(struct eagl *e)
+ 
+ 	frame_begin(e);
+ 	if (e->framebuffer != 0 && e->colour != 0 && (image = image_of(e, e->colour)) != NULL && image->target) {
++		if (!image->drawn) {
++			image->scissor_noted = 0;
++		}
+ 		image->drawn = image->painted = true;
+-		sweet_probe_damage_note(image);
++		if (!image->damage_full && image->scissor_noted != e->scissor_gen) {
++			image->scissor_noted = e->scissor_gen;
++			sweet_probe_damage_note(image);
++		}
+ 		if (frame_lines && image->width >= 1000 && image->height >= 2000) {
+ 			/* the display's picture (a surface of its size): where this frame first draws into it */
+ 			e->line.into_display++;
+@@ -1600,9 +1901,13 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
+ 	if (eagl_tracing) {
+ 		eagl_trace("glBindTexture(%#x, %u)\n", target, texture);
+ 	}
+-	glBindTexture(target, texture);
+ 	if (target == GL_TEXTURE_2D && e->unit < 8) {
+-		e->bound[e->unit] = texture;
++		if (eagl_tracing || check_errors || e->bound[e->unit] != texture) {
++			glBindTexture(target, texture);
++			e->bound[e->unit] = texture;
++		}
++	} else {
++		glBindTexture(target, texture);
+ 	}
+ 	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL) {
+ 		image->last_used = e->frames;
+@@ -1637,8 +1942,12 @@ my_glClear(void *context, GLbitfield mask)
+ 	if (e->colour != 0) {
+ 		/* what is about to be cleared may be what the next draw reads: see reads_what_it_writes() */
+ 		e->unclear = mask;
+-		e->unclear_boxed = glIsEnabled(GL_SCISSOR_TEST);
+-		glGetIntegerv(GL_SCISSOR_BOX, e->unclear_box);
++		e->unclear_boxed = e->scissor_known ? e->scissor_enabled : glIsEnabled(GL_SCISSOR_TEST);
++		if (e->scissor_box_known) {
++			memcpy(e->unclear_box, e->scissor_box, sizeof(e->unclear_box));
++		} else {
++			glGetIntegerv(GL_SCISSOR_BOX, e->unclear_box);
++		}
+ 		glGetFloatv(GL_COLOR_CLEAR_VALUE, e->unclear_colour);
+ 	} else {
+ 		glClear(mask);
+@@ -2039,7 +2348,7 @@ redwood_gl_function_values(void *context, unsigned function, unsigned index, siz
+ 
+ 	ca_context = context;
+ 	if (function >= 90 || index != 0 || values == NULL || components == 0 || count == 0 ||
+-	    components > 20 || count > 20 / components) {
++	    components > 20 || count > 20 || components * count > 20) {
+ 		return;
+ 	}
+ 	memcpy(function_values[function], values, components * count * sizeof(values[0]));
+@@ -2371,19 +2680,236 @@ clear_now(struct eagl *e)
+ 	if (e->unclear == 0) {
+ 		return;
+ 	}
+-	boxed = glIsEnabled(GL_SCISSOR_TEST);
+-	glGetIntegerv(GL_SCISSOR_BOX, box);
++	boxed = e->scissor_known ? e->scissor_enabled : glIsEnabled(GL_SCISSOR_TEST);
++	if (e->scissor_box_known) {
++		memcpy(box, e->scissor_box, sizeof(box));
++	} else {
++		glGetIntegerv(GL_SCISSOR_BOX, box);
++	}
+ 	glGetFloatv(GL_COLOR_CLEAR_VALUE, colour);
+-	(e->unclear_boxed ? glEnable : glDisable)(GL_SCISSOR_TEST);
+-	glScissor(e->unclear_box[0], e->unclear_box[1], e->unclear_box[2], e->unclear_box[3]);
++	if (boxed != e->unclear_boxed) {
++		(e->unclear_boxed ? glEnable : glDisable)(GL_SCISSOR_TEST);
++	}
++	if (memcmp(box, e->unclear_box, sizeof(box)) != 0) {
++		glScissor(e->unclear_box[0], e->unclear_box[1], e->unclear_box[2], e->unclear_box[3]);
++	}
+ 	glClearColor(e->unclear_colour[0], e->unclear_colour[1], e->unclear_colour[2], e->unclear_colour[3]);
+ 	glClear(e->unclear);
+ 	e->unclear = 0;
+-	(boxed ? glEnable : glDisable)(GL_SCISSOR_TEST);
+-	glScissor(box[0], box[1], box[2], box[3]);
++	if (boxed != e->unclear_boxed) {
++		(boxed ? glEnable : glDisable)(GL_SCISSOR_TEST);
++	}
++	if (memcmp(box, e->unclear_box, sizeof(box)) != 0) {
++		glScissor(box[0], box[1], box[2], box[3]);
++	}
+ 	glClearColor(colour[0], colour[1], colour[2], colour[3]);
+ }
+ 
++static inline GLint
++attrib_is_enabled(struct eagl *e, GLuint index)
++{
++	if (index < 8) {
++		if (!(e->attrib_known & (1u << index))) {
++			GLint en = 0;
++			glGetVertexAttribiv(index, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en);
++			e->attrib_known |= (uint8_t)(1u << index);
++			if (en) {
++				e->attrib_enabled |= (uint8_t)(1u << index);
++			} else {
++				e->attrib_enabled &= (uint8_t)~(1u << index);
++			}
++		}
++		return (e->attrib_enabled >> index) & 1u;
++	}
++	GLint en = 0;
++	glGetVertexAttribiv(index, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en);
++	return en;
++}
++
++static inline bool
++words_eq(const uint32_t *a, const void *b, unsigned nwords)
++{
++	uint64_t diff = 0;
++	unsigned i = 0;
++	const uint8_t *bp = (const uint8_t *)b;
++	for (; i + 2 <= nwords; i += 2) {
++		uint64_t x, y;
++		__builtin_memcpy(&x, a + i, 8);
++		__builtin_memcpy(&y, bp + i * 4, 8);
++		diff |= x ^ y;
++	}
++	if (i < nwords) {
++		uint32_t y;
++		__builtin_memcpy(&y, bp + i * 4, 4);
++		diff |= a[i] ^ y;
++	}
++	return diff == 0;
++}
++
++static inline struct prog_cache_entry *
++prog_cache_get(struct eagl *e, GLuint program)
++{
++	struct prog_cache_entry *pc = &e->prog_cache[program & (EAGL_PROG_CACHE - 1)];
++	if (pc->program != program) {
++		pc->program = program;
++		pc->vec_valid = 0;
++		pc->mat[0].tag = pc->mat[1].tag = 0;
++		pc->arr[0].count = pc->arr[1].count = 0;
++	}
++	return pc;
++}
++
++static inline void
++prog_cache_invalidate(struct eagl *e, GLuint program)
++{
++	struct prog_cache_entry *pc = &e->prog_cache[program & (EAGL_PROG_CACHE - 1)];
++	if (pc->program == program) {
++		pc->program = 0;
++		pc->vec_valid = 0;
++		pc->mat[0].tag = pc->mat[1].tag = 0;
++		pc->arr[0].count = pc->arr[1].count = 0;
++	}
++}
++
++static bool
++prog_cache_vec_hit(struct eagl *e, GLuint prog, GLint loc, uint8_t tag, unsigned nwords, const void *data)
++{
++	if (prog == 0 || loc < 0 || check_errors) {
++		return false;
++	}
++	struct prog_cache_entry *pc = prog_cache_get(e, prog);
++	for (unsigned j = 0; j < 2; j++) {
++		if (pc->arr[j].count > 0 && loc >= pc->arr[j].loc && loc < pc->arr[j].loc + pc->arr[j].count) {
++			pc->arr[j].count = 0;
++		}
++	}
++	if (loc >= EAGL_UNIFORM_VEC_SLOTS) {
++		return false;
++	}
++	uint16_t bit = (uint16_t)(1u << loc);
++	if ((pc->vec_valid & bit) && pc->vec_tag[loc] == tag && words_eq(pc->vec_data[loc], data, nwords)) {
++		return true;
++	}
++	pc->vec_valid |= bit;
++	pc->vec_tag[loc] = tag;
++	__builtin_memcpy(pc->vec_data[loc], data, nwords * 4);
++	return false;
++}
++
++static bool
++prog_cache_arr_hit(struct eagl *e, GLuint prog, GLint loc, GLsizei count, uint8_t tag, unsigned comp, const GLfloat *val)
++{
++	if (count == 1 && val != NULL) {
++		return prog_cache_vec_hit(e, prog, loc, tag, comp, val);
++	}
++	if (prog == 0 || loc < 0 || loc >= 65536 || count <= 0 || val == NULL || check_errors) {
++		return false;
++	}
++	struct prog_cache_entry *pc = prog_cache_get(e, prog);
++	if (loc < EAGL_UNIFORM_VEC_SLOTS) {
++		for (GLsizei i = 0; i < count && loc + i < EAGL_UNIFORM_VEC_SLOTS; i++) {
++			pc->vec_valid &= (uint16_t)~(1u << (loc + i));
++		}
++	}
++	if (count > 20 || (unsigned)count * comp > 20) {
++		for (unsigned j = 0; j < 2; j++) {
++			if (pc->arr[j].count > 0 && (int64_t)loc < (int64_t)pc->arr[j].loc + pc->arr[j].count &&
++			    (int64_t)pc->arr[j].loc < (int64_t)loc + count) {
++				pc->arr[j].count = 0;
++			}
++		}
++		return false;
++	}
++	unsigned total_words = (unsigned)count * comp;
++	int match_slot = -1;
++	for (unsigned j = 0; j < 2; j++) {
++		if (pc->arr[j].count > 0) {
++			if (pc->arr[j].loc == loc && pc->arr[j].count == count && pc->arr[j].tag == tag) {
++				match_slot = (int)j;
++			} else if (loc < pc->arr[j].loc + pc->arr[j].count && pc->arr[j].loc < loc + count) {
++				pc->arr[j].count = 0;
++			}
++		}
++	}
++	if (match_slot >= 0 && words_eq(pc->arr[match_slot].data, val, total_words)) {
++		return true;
++	}
++	unsigned dst = match_slot >= 0 ? (unsigned)match_slot : (pc->arr_next++ & 1u);
++	pc->arr[dst].loc = loc;
++	pc->arr[dst].count = count;
++	pc->arr[dst].tag = tag;
++	__builtin_memcpy(pc->arr[dst].data, val, total_words * 4);
++	return false;
++}
++
++static bool
++prog_cache_mat_hit(struct eagl *e, GLuint prog, GLint loc, GLsizei count, GLboolean transpose, unsigned words, const GLfloat *val)
++{
++	if (prog == 0 || loc < 0 || val == NULL || check_errors) {
++		return false;
++	}
++	struct prog_cache_entry *pc = prog_cache_get(e, prog);
++	if (count != 1) {
++		pc->mat[0].tag = pc->mat[1].tag = 0;
++		return false;
++	}
++	uint8_t tag = (uint8_t)(words | (transpose ? 0x80u : 0u));
++	for (unsigned j = 0; j < 2; j++) {
++		if (pc->mat[j].tag == tag && pc->mat[j].loc == loc) {
++			if (words_eq(pc->mat[j].data, val, words)) {
++				return true;
++			}
++			__builtin_memcpy(pc->mat[j].data, val, words * 4);
++			return false;
++		}
++	}
++	unsigned dst = pc->mat_next++ & 1u;
++	pc->mat[dst].loc = loc;
++	pc->mat[dst].tag = tag;
++	__builtin_memcpy(pc->mat[dst].data, val, words * 4);
++	return false;
++}
++
++static inline void
++cached_uniform_mat4(struct eagl *e, GLuint prog, GLint loc, const GLfloat *val)
++{
++	if (loc == -1 || prog_cache_mat_hit(e, prog, loc, 1, 0, 16, val)) {
++		return;
++	}
++	glUniformMatrix4fv(loc, 1, 0, val);
++}
++
++static inline void
++cached_uniform_fv(struct eagl *e, GLuint prog, GLint loc, unsigned comp, GLsizei count, const GLfloat *val)
++{
++	if (loc == -1 || prog_cache_arr_hit(e, prog, loc, count, (uint8_t)comp, comp, val)) {
++		return;
++	}
++	if (comp == 4) {
++		glUniform4fv(loc, count, val);
++	} else if (comp == 2) {
++		glUniform2fv(loc, count, val);
++	}
++}
++
++static inline void
++cached_uniform_1f(struct eagl *e, GLuint prog, GLint loc, GLfloat v0)
++{
++	if (loc == -1 || prog_cache_vec_hit(e, prog, loc, 1, 1, &v0)) {
++		return;
++	}
++	glUniform1f(loc, v0);
++}
++
++static inline void
++cached_uniform_1i(struct eagl *e, GLuint prog, GLint loc, GLint v0)
++{
++	if (loc == -1 || prog_cache_vec_hit(e, prog, loc, 5, 1, &v0)) {
++		return;
++	}
++	glUniform1i(loc, v0);
++}
++
+ /* One of our programs, made: CoreAnimation's own vertex arrays go in at the places it has them. */
+ static GLuint
+ plain_program(const char *fragment, const char *what)
+@@ -2632,11 +3158,11 @@ vblur_draw_begin(struct eagl *e, struct vblur_chain *chain, GLint enabled[4])
+ 		e->vblur_paint = glGetUniformLocation(e->vblur, "paint");
+ 	}
+ 	glUseProgram(e->vblur);
+-	glUniformMatrix4fv(e->vblur_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
+-	glUniform1f(e->vblur_radius, function_values[FUNCTION_VARIABLE_BLUR][0]);
+-	glUniform1i(e->vblur_levels, levels);
+-	glUniform1f(e->vblur_normalize, function_values[FUNCTION_VARIABLE_BLUR][1]);
+-	glUniform1i(e->vblur_paint, vblur_on == 2);
++	cached_uniform_mat4(e, e->vblur, e->vblur_matrix, e->matrix != NULL ? e->matrix : identity);
++	cached_uniform_1f(e, e->vblur, e->vblur_radius, function_values[FUNCTION_VARIABLE_BLUR][0]);
++	cached_uniform_1i(e, e->vblur, e->vblur_levels, levels);
++	cached_uniform_1f(e, e->vblur, e->vblur_normalize, function_values[FUNCTION_VARIABLE_BLUR][1]);
++	cached_uniform_1i(e, e->vblur, e->vblur_paint, vblur_on == 2);
+ 	for (int k = 1; k < 5; k++) {
+ 		glActiveTexture(GL_TEXTURE0 + k + 1);
+ 		glBindTexture(GL_TEXTURE_2D, k < chain->made ? chain->level[k] : e->bound[0]);
+@@ -2644,7 +3170,7 @@ vblur_draw_begin(struct eagl *e, struct vblur_chain *chain, GLint enabled[4])
+ 	glActiveTexture(GL_TEXTURE0 + e->unit);
+ 	e->vblur_bound = true;
+ 	for (GLuint i = 0; i < 4; i++) {
+-		glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
++		enabled[i] = attrib_is_enabled(e, i);
+ 		if (!enabled[i]) {
+ 			glEnableVertexAttribArray(i);
+ 		}
+@@ -2850,10 +3376,10 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
+ 	} else if (group_programs(e)) {
+ 		glDisable(GL_BLEND);
+ 		glUseProgram(e->group_flat);
+-		glUniformMatrix4fv(e->group_flat_matrix, 1, 0, identity);
+-		glUniform4fv(e->group_flat_colour, 1, flat);
++		cached_uniform_mat4(e, e->group_flat, e->group_flat_matrix, identity);
++		cached_uniform_fv(e, e->group_flat, e->group_flat_colour, 4, 1, flat);
+ 		for (GLuint i = 0; i < 3; i++) {
+-			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
++			enabled[i] = attrib_is_enabled(e, i);
+ 		}
+ 		glDisableVertexAttribArray(1);
+ 		glDisableVertexAttribArray(2);
+@@ -2980,9 +3506,9 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
+ 	clear_now(e);
+ 	if (cover) {
+ 		glUseProgram(e->group_cover);
+-		glUniformMatrix4fv(e->group_cover_matrix, 1, 0, matrix);
+-		glUniform4fv(e->group_cover_texmat, 1, texmat);
+-		e->group_blend = glIsEnabled(GL_BLEND);
++		cached_uniform_mat4(e, e->group_cover, e->group_cover_matrix, matrix);
++		cached_uniform_fv(e, e->group_cover, e->group_cover_texmat, 4, 1, texmat);
++		e->group_blend = e->blend_known ? e->blend_enabled : glIsEnabled(GL_BLEND);
+ 		glGetIntegerv(GL_BLEND_SRC_RGB, &e->group_blend_func[0]);
+ 		glGetIntegerv(GL_BLEND_DST_RGB, &e->group_blend_func[1]);
+ 		glGetIntegerv(GL_BLEND_SRC_ALPHA, &e->group_blend_func[2]);
+@@ -2996,10 +3522,10 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
+ 		group_covered++;
+ 	} else {
+ 		glUseProgram(e->group_over);
+-		glUniformMatrix4fv(e->group_over_matrix, 1, 0, matrix);
+-		glUniform4fv(e->group_over_texmat, 1, texmat);
+-		glUniform4fv(e->group_over_colours, 5, colours);
+-		e->group_blend = glIsEnabled(GL_BLEND);
++		cached_uniform_mat4(e, e->group_over, e->group_over_matrix, matrix);
++		cached_uniform_fv(e, e->group_over, e->group_over_texmat, 4, 1, texmat);
++		cached_uniform_fv(e, e->group_over, e->group_over_colours, 4, 5, colours);
++		e->group_blend = e->blend_known ? e->blend_enabled : glIsEnabled(GL_BLEND);
+ 		glGetIntegerv(GL_BLEND_SRC_RGB, &e->group_blend_func[0]);
+ 		glGetIntegerv(GL_BLEND_DST_RGB, &e->group_blend_func[1]);
+ 		glGetIntegerv(GL_BLEND_SRC_ALPHA, &e->group_blend_func[2]);
+@@ -3014,7 +3540,7 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
+ 		group_laid++;
+ 	}
+ 	for (GLuint i = 0; i < 3; i++) {
+-		glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
++		enabled[i] = attrib_is_enabled(e, i);
+ 		if (!enabled[i]) {
+ 			glEnableVertexAttribArray(i);
+ 		}
+@@ -3114,14 +3640,14 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
+ 		census_draw(e, function, vibrant ? CENSUS_VIBRANT : CENSUS_MASKING);
+ 		program = vibrant ? e->vibrant : e->masking;
+ 		glUseProgram(program);
+-		glUniformMatrix4fv(vibrant ? e->vibrant_matrix : e->masking_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
+-		glUniform4fv(vibrant ? e->vibrant_colours : e->masking_colours, 5, function_values[function]);
+-		if (vibrant && glIsEnabled(GL_BLEND)) {
++		cached_uniform_mat4(e, program, vibrant ? e->vibrant_matrix : e->masking_matrix, e->matrix != NULL ? e->matrix : identity);
++		cached_uniform_fv(e, program, vibrant ? e->vibrant_colours : e->masking_colours, 4, 5, function_values[function]);
++		if (vibrant && (e->blend_known ? e->blend_enabled : glIsEnabled(GL_BLEND))) {
+ 			e->blended = 1;                 /* the program has blended already */
+ 			glDisable(GL_BLEND);
+ 		}
+ 		for (GLuint i = 0; i < 3; i++) {
+-			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
++			enabled[i] = attrib_is_enabled(e, i);
+ 			if (!enabled[i]) {
+ 				glEnableVertexAttribArray(i);
+ 			}
+@@ -3144,10 +3670,10 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
+ 		}
+ 		census_draw(e, function, CENSUS_BOX);
+ 		glUseProgram(e->box);
+-		glUniformMatrix4fv(e->box_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
+-		glUniform2fv(e->box_places, 4, function_values[function]);
++		cached_uniform_mat4(e, e->box, e->box_matrix, e->matrix != NULL ? e->matrix : identity);
++		cached_uniform_fv(e, e->box, e->box_places, 2, 4, function_values[function]);
+ 		for (GLuint i = 0; i < 3; i++) {
+-			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
++			enabled[i] = attrib_is_enabled(e, i);
+ 			if (!enabled[i]) {
+ 				glEnableVertexAttribArray(i);
+ 			}
+@@ -3177,12 +3703,12 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
+ 	}
+ 	census_draw(e, function, rows == 1 ? CENSUS_TABLE : CENSUS_PLAIN);
+ 	glUseProgram(program);
+-	glUniformMatrix4fv(program == e->plain ? e->plain_matrix : e->lookup_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
++	cached_uniform_mat4(e, program, program == e->plain ? e->plain_matrix : e->lookup_matrix, e->matrix != NULL ? e->matrix : identity);
+ 	if (program == e->plain) {
+-		glUniform1f(e->plain_textured, e->bound[0] != 0 ? 1 : 0);
++		cached_uniform_1f(e, e->plain, e->plain_textured, e->bound[0] != 0 ? 1.0f : 0.0f);
+ 	}
+ 	for (GLuint i = 0; i < 3; i++) {
+-		glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
++		enabled[i] = attrib_is_enabled(e, i);
+ 		if (!enabled[i]) {
+ 			glEnableVertexAttribArray(i);
+ 		}
+@@ -3223,6 +3749,149 @@ plain_draw_end(struct eagl *e, const GLint enabled[4])
+ 	}
+ }
+ 
++static void
++my_glEnable(void *context, GLenum cap)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x248);
++	if (eagl_tracing) {
++		eagl_trace("glEnable(%#x)\n", cap);
++	}
++	if (cap == GL_SCISSOR_TEST) {
++		if (!eagl_tracing && !check_errors && e->scissor_known && e->scissor_enabled) {
++			EAGL_LEAVE(e, 0x248);
++			return;
++		}
++		e->scissor_known = true;
++		e->scissor_enabled = true;
++		e->scissor_gen++;
++	} else if (cap == GL_BLEND) {
++		if (!eagl_tracing && !check_errors && e->blend_known && e->blend_enabled) {
++			EAGL_LEAVE(e, 0x248);
++			return;
++		}
++		e->blend_known = true;
++		e->blend_enabled = true;
++	}
++	glEnable(cap);
++	EAGL_LEAVE(e, 0x248);
++}
++
++static void
++my_glDisable(void *context, GLenum cap)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x200);
++	if (eagl_tracing) {
++		eagl_trace("glDisable(%#x)\n", cap);
++	}
++	if (cap == GL_SCISSOR_TEST) {
++		if (!eagl_tracing && !check_errors && e->scissor_known && !e->scissor_enabled) {
++			EAGL_LEAVE(e, 0x200);
++			return;
++		}
++		e->scissor_known = true;
++		e->scissor_enabled = false;
++		e->scissor_gen++;
++	} else if (cap == GL_BLEND) {
++		if (!eagl_tracing && !check_errors && e->blend_known && !e->blend_enabled) {
++			EAGL_LEAVE(e, 0x200);
++			return;
++		}
++		e->blend_known = true;
++		e->blend_enabled = false;
++	}
++	glDisable(cap);
++	EAGL_LEAVE(e, 0x200);
++}
++
++static void
++my_glScissor(void *context, GLint x, GLint y, GLsizei width, GLsizei height)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x7e0);
++	if (eagl_tracing) {
++		eagl_trace("glScissor(%d, %d, %d, %d)\n", x, y, width, height);
++	}
++	if (!eagl_tracing && !check_errors && width >= 0 && height >= 0 && e->scissor_box_known &&
++	    e->scissor_box[0] == x && e->scissor_box[1] == y &&
++	    e->scissor_box[2] == width && e->scissor_box[3] == height) {
++		EAGL_LEAVE(e, 0x7e0);
++		return;
++	}
++	if (width >= 0 && height >= 0) {
++		e->scissor_box_known = true;
++		e->scissor_box[0] = x;
++		e->scissor_box[1] = y;
++		e->scissor_box[2] = width;
++		e->scissor_box[3] = height;
++		e->scissor_gen++;
++	}
++	glScissor(x, y, width, height);
++	EAGL_LEAVE(e, 0x7e0);
++}
++
++static void
++my_glEnableVertexAttribArray(void *context, GLuint index)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x1008);
++	if (eagl_tracing) {
++		eagl_trace("glEnableVertexAttribArray(%u)\n", index);
++	}
++	if (index < 8) {
++		uint8_t bit = (uint8_t)(1u << index);
++		if (!eagl_tracing && !check_errors && (e->attrib_known & bit) && (e->attrib_enabled & bit)) {
++			EAGL_LEAVE(e, 0x1008);
++			return;
++		}
++		e->attrib_known |= bit;
++		e->attrib_enabled |= bit;
++	}
++	glEnableVertexAttribArray(index);
++	EAGL_LEAVE(e, 0x1008);
++}
++
++static void
++my_glDisableVertexAttribArray(void *context, GLuint index)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x1010);
++	if (eagl_tracing) {
++		eagl_trace("glDisableVertexAttribArray(%u)\n", index);
++	}
++	if (index < 8) {
++		uint8_t bit = (uint8_t)(1u << index);
++		if (!eagl_tracing && !check_errors && (e->attrib_known & bit) && !(e->attrib_enabled & bit)) {
++			EAGL_LEAVE(e, 0x1010);
++			return;
++		}
++		e->attrib_known |= bit;
++		e->attrib_enabled &= (uint8_t)~bit;
++	}
++	glDisableVertexAttribArray(index);
++	EAGL_LEAVE(e, 0x1010);
++}
++
++static void
++my_glBindVertexArray(void *context, GLuint array)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x1808);
++	if (eagl_tracing) {
++		eagl_trace("glBindVertexArray(%u)\n", array);
++	}
++	e->attrib_known = 0;
++	glBindVertexArray(array);
++	EAGL_LEAVE(e, 0x1808);
++}
++
+ static void
+ my_glUseProgram(void *context, GLuint program)
+ {
+@@ -3232,7 +3901,12 @@ my_glUseProgram(void *context, GLuint program)
+ 	if (eagl_tracing) {
+ 		eagl_trace("glUseProgram(%u)\n", program);
+ 	}
++	if (!eagl_tracing && !check_errors && e->bound_program_valid && e->program == program) {
++		EAGL_LEAVE(e, 0x12c8);
++		return;
++	}
+ 	e->program = program;
++	e->bound_program_valid = true;
+ 	glUseProgram(program);
+ 	EAGL_LEAVE(e, 0x12c8);
+ }
+@@ -3246,22 +3920,197 @@ my_glActiveTexture(void *context, GLenum unit)
+ 	if (eagl_tracing) {
+ 		eagl_trace("glActiveTexture(%#x)\n", unit);
+ 	}
++	if (!eagl_tracing && !check_errors && unit >= 0x84c0 && unit < 0x84e0 && e->unit == unit - 0x84c0) {
++		EAGL_LEAVE(e, 0xab8);
++		return;
++	}
+ 	e->unit = unit - 0x84c0;
+ 	glActiveTexture(unit);
+ 	EAGL_LEAVE(e, 0xab8);
+ }
+ 
++static void
++my_glUniform1f(void *context, GLint location, GLfloat v0)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x12d8);
++	if (eagl_tracing) {
++		eagl_trace("glUniform1f(%d, %g)\n", location, (double)v0);
++	} else if (location == -1 || prog_cache_vec_hit(e, e->program, location, 1, 1, &v0)) {
++		EAGL_LEAVE(e, 0x12d8);
++		return;
++	}
++	glUniform1f(location, v0);
++	EAGL_LEAVE(e, 0x12d8);
++}
++
++static void
++my_glUniform2f(void *context, GLint location, GLfloat v0, GLfloat v1)
++{
++	struct eagl *e = context;
++	GLfloat v[2] = { v0, v1 };
++
++	EAGL_ENTER(e, 0x12e0);
++	if (eagl_tracing) {
++		eagl_trace("glUniform2f(%d, %g, %g)\n", location, (double)v0, (double)v1);
++	} else if (location == -1 || prog_cache_vec_hit(e, e->program, location, 2, 2, v)) {
++		EAGL_LEAVE(e, 0x12e0);
++		return;
++	}
++	glUniform2f(location, v0, v1);
++	EAGL_LEAVE(e, 0x12e0);
++}
++
++static void
++my_glUniform3f(void *context, GLint location, GLfloat v0, GLfloat v1, GLfloat v2)
++{
++	struct eagl *e = context;
++	GLfloat v[3] = { v0, v1, v2 };
++
++	EAGL_ENTER(e, 0x12e8);
++	if (eagl_tracing) {
++		eagl_trace("glUniform3f(%d, %g, %g, %g)\n", location, (double)v0, (double)v1, (double)v2);
++	} else if (location == -1 || prog_cache_vec_hit(e, e->program, location, 3, 3, v)) {
++		EAGL_LEAVE(e, 0x12e8);
++		return;
++	}
++	glUniform3f(location, v0, v1, v2);
++	EAGL_LEAVE(e, 0x12e8);
++}
++
++static void
++my_glUniform4f(void *context, GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3)
++{
++	struct eagl *e = context;
++	GLfloat v[4] = { v0, v1, v2, v3 };
++
++	EAGL_ENTER(e, 0x12f0);
++	if (eagl_tracing) {
++		eagl_trace("glUniform4f(%d, %g, %g, %g, %g)\n", location, (double)v0, (double)v1, (double)v2, (double)v3);
++	} else if (location == -1 || prog_cache_vec_hit(e, e->program, location, 4, 4, v)) {
++		EAGL_LEAVE(e, 0x12f0);
++		return;
++	}
++	glUniform4f(location, v0, v1, v2, v3);
++	EAGL_LEAVE(e, 0x12f0);
++}
++
++static void
++my_glUniform1i(void *context, GLint location, GLint v0)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x12f8);
++	if (eagl_tracing) {
++		eagl_trace("glUniform1i(%d, %d)\n", location, v0);
++	} else if (location == -1 || prog_cache_vec_hit(e, e->program, location, 5, 1, &v0)) {
++		EAGL_LEAVE(e, 0x12f8);
++		return;
++	}
++	glUniform1i(location, v0);
++	EAGL_LEAVE(e, 0x12f8);
++}
++
++static void
++my_glUniform1fv(void *context, GLint location, GLsizei count, const GLfloat *value)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x1318);
++	if (eagl_tracing) {
++		eagl_trace("glUniform1fv(%d, %d, %p)\n", location, count, (const void *)value);
++		eagl_trace_floats(value, count);
++	} else if (location == -1 || prog_cache_arr_hit(e, e->program, location, count, 1, 1, value)) {
++		EAGL_LEAVE(e, 0x1318);
++		return;
++	}
++	glUniform1fv(location, count, value);
++	EAGL_LEAVE(e, 0x1318);
++}
++
++static void
++my_glUniform2fv(void *context, GLint location, GLsizei count, const GLfloat *value)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x1320);
++	if (eagl_tracing) {
++		eagl_trace("glUniform2fv(%d, %d, %p)\n", location, count, (const void *)value);
++		eagl_trace_floats(value, count * 2);
++	} else if (location == -1 || prog_cache_arr_hit(e, e->program, location, count, 2, 2, value)) {
++		EAGL_LEAVE(e, 0x1320);
++		return;
++	}
++	glUniform2fv(location, count, value);
++	EAGL_LEAVE(e, 0x1320);
++}
++
++static void
++my_glUniform3fv(void *context, GLint location, GLsizei count, const GLfloat *value)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x1328);
++	if (eagl_tracing) {
++		eagl_trace("glUniform3fv(%d, %d, %p)\n", location, count, (const void *)value);
++		eagl_trace_floats(value, count * 3);
++	} else if (location == -1 || prog_cache_arr_hit(e, e->program, location, count, 3, 3, value)) {
++		EAGL_LEAVE(e, 0x1328);
++		return;
++	}
++	glUniform3fv(location, count, value);
++	EAGL_LEAVE(e, 0x1328);
++}
++
++static void
++my_glUniform4fv(void *context, GLint location, GLsizei count, const GLfloat *value)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x1330);
++	if (eagl_tracing) {
++		eagl_trace("glUniform4fv(%d, %d, %p)\n", location, count, (const void *)value);
++		eagl_trace_floats(value, count * 4);
++	} else if (location == -1 || prog_cache_arr_hit(e, e->program, location, count, 4, 4, value)) {
++		EAGL_LEAVE(e, 0x1330);
++		return;
++	}
++	glUniform4fv(location, count, value);
++	EAGL_LEAVE(e, 0x1330);
++}
++
++static void
++my_glUniformMatrix3fv(void *context, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x1360);
++	if (eagl_tracing) {
++		eagl_trace("glUniformMatrix3fv(%d, %d, %d, %p)\n", location, count, transpose, (const void *)value);
++		eagl_trace_floats(value, count * 9);
++	} else if (location == -1 || prog_cache_mat_hit(e, e->program, location, count, transpose, 9, value)) {
++		EAGL_LEAVE(e, 0x1360);
++		return;
++	}
++	glUniformMatrix3fv(location, count, transpose, value);
++	EAGL_LEAVE(e, 0x1360);
++}
++
+ static void
+ my_glUniformMatrix4fv(void *context, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value)
+ {
+ 	struct eagl *e = context;
+ 
+ 	EAGL_ENTER(e, 0x1368);
++	e->matrix = value;
+ 	if (eagl_tracing) {
+ 		eagl_trace("glUniformMatrix4fv(%d, %d, %d, %p)\n", location, count, transpose, (const void *)value);
+ 		eagl_trace_floats(value, 16);
++	} else if (location == -1 || prog_cache_mat_hit(e, e->program, location, count, transpose, 16, value)) {
++		EAGL_LEAVE(e, 0x1368);
++		return;
+ 	}
+-	e->matrix = value;
+ 	glUniformMatrix4fv(location, count, transpose, value);
+ 	EAGL_LEAVE(e, 0x1368);
+ }
+@@ -3371,8 +4220,6 @@ my_glFinish(void *context)
+ 	if (eagl_tracing) {
+ 		eagl_trace("glFinish()\n");
+ 	}
+-	clear_now(e);
+-	glFinish();
+ 	frame_end(e, true);
+ 	EAGL_LEAVE(e, 0x2d0);
+ }
+@@ -3381,16 +4228,11 @@ static void
+ my_glFlush(void *context)
+ {
+ 	struct eagl *e = context;
+-	uint64_t began;
+ 
+ 	EAGL_ENTER(e, 0x2d8);
+ 	if (eagl_tracing) {
+ 		eagl_trace("glFlush()\n");
+ 	}
+-	clear_now(e);
+-	began = now_us();
+-	glFlush();
+-	e->flushing += now_us() - began;
+ 	frame_end(e, false);
+ 	EAGL_LEAVE(e, 0x2d8);
+ }
+@@ -3404,8 +4246,6 @@ my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
+ 	(void)object;
+ 	(void)name;
+ 	EAGL_ENTER(e, 0xeb8);
+-	clear_now(e);
+-	glFinish();
+ 	frame_end(e, true);
+ 	EAGL_LEAVE(e, 0xeb8);
+ }
+@@ -3418,10 +4258,25 @@ my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
+ 	EAGL_ENTER(e, 0x1e0);
+ 	clear_now(e);
+ 	for (GLsizei i = 0; i < n; i++) {
+-		image_forget(e, textures[i]);
+-		vblur_forget(e, textures[i]);
+-		group_forget(e, textures[i]);
+-		if (textures[i] == e->colour) {
++		GLuint tex = textures[i];
++		image_forget(e, tex);
++		vblur_forget(e, tex);
++		group_forget(e, tex);
++		for (unsigned u = 0; u < 8; u++) {
++			if (e->bound[u] == tex) {
++				e->bound[u] = 0;
++			}
++		}
++		if (tex != 0) {
++			for (unsigned s = 0; s < EAGL_FBO_SETS; s++) {
++				for (unsigned w = 0; w < 2; w++) {
++					if (e->fbo_cache[s][w].valid && e->fbo_cache[s][w].colour == tex) {
++						e->fbo_cache[s][w].colour = 0;
++					}
++				}
++			}
++		}
++		if (tex == e->colour) {
+ 			e->colour = 0;          /* (a texture that is deleted leaves the framebuffer bound) */
+ 		}
+ 	}
+@@ -3498,6 +4353,14 @@ my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsiz
+ 	clear_now(e);
+ 	if (target == GL_TEXTURE_2D && e->unit < 8) {
+ 		group_forget(e, e->bound[e->unit]);
++		if (level == 0 && e->bound[e->unit] != 0) {
++			struct image *img = image_of(e, e->bound[e->unit]);
++			if (img != NULL && !img->shared) {
++				img->alloc_w = width;
++				img->alloc_h = height;
++				img->alloc_internal = internal_format((GLenum)internal, format);
++			}
++		}
+ 	}
+ 	uint64_t began = slow_calls_us != 0 ? now_us() : 0;
+ 	glTexImage2D(target, level, (GLint)internal_format((GLenum)internal, format), width, height, border, format, type, pixels);
+@@ -3567,6 +4430,38 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
+ 	EAGL_LEAVE(e, 0xbe8);
+ }
+ 
++static inline void
++fbo_cache_put(struct eagl *e, GLuint fbo, GLuint colour)
++{
++	if (fbo == 0) {
++		return;
++	}
++	unsigned s = (fbo * 0x9e3779b1u) >> 26;
++	for (unsigned w = 0; w < 2; w++) {
++		if (e->fbo_cache[s][w].valid && e->fbo_cache[s][w].fbo == fbo) {
++			e->fbo_cache[s][w].colour = colour;
++			return;
++		}
++	}
++	unsigned way = e->fbo_way_next[s]++ & 1u;
++	e->fbo_cache[s][way].fbo = fbo;
++	e->fbo_cache[s][way].colour = colour;
++	e->fbo_cache[s][way].valid = true;
++}
++
++static inline bool
++fbo_cache_lookup(const struct eagl *e, GLuint fbo, GLuint *colour_out)
++{
++	unsigned s = (fbo * 0x9e3779b1u) >> 26;
++	for (unsigned w = 0; w < 2; w++) {
++		if (e->fbo_cache[s][w].valid && e->fbo_cache[s][w].fbo == fbo) {
++			*colour_out = e->fbo_cache[s][w].colour;
++			return true;
++		}
++	}
++	return false;
++}
++
+ static void
+ my_glBindFramebuffer(void *context, GLenum target, GLuint framebuffer)
+ {
+@@ -3582,15 +4477,9 @@ my_glBindFramebuffer(void *context, GLenum target, GLuint framebuffer)
+ 		EAGL_LEAVE(e, 0x1508);
+ 		return;                 /* (not what is drawn into) */
+ 	}
+-	/*
+-	 * What is drawn into from here on is asked of the library, not kept by the framebuffer's
+-	 * name: CoreAnimation makes a framebuffer for every frame and the names do not come back,
+-	 * so there is no end of them (a table of 4096 was past its end six minutes into a tour,
+-	 * and from then on no frame was known to have been drawn into anything, or waited for).
+-	 */
+ 	e->framebuffer = framebuffer;
+ 	e->colour = 0;
+-	if (framebuffer != 0) {
++	if (framebuffer != 0 && !fbo_cache_lookup(e, framebuffer, &e->colour)) {
+ 		GLint kind = 0, name = 0;
+ 
+ 		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+@@ -3600,6 +4489,7 @@ my_glBindFramebuffer(void *context, GLenum target, GLuint framebuffer)
+ 			    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+ 			e->colour = (GLuint)name;
+ 		}
++		fbo_cache_put(e, framebuffer, e->colour);
+ 	}
+ 	EAGL_LEAVE(e, 0x1508);
+ }
+@@ -3613,6 +4503,7 @@ my_glFramebufferTexture2D(void *context, GLenum target, GLenum attachment, GLenu
+ 	clear_now(e);
+ 	if (attachment == GL_COLOR_ATTACHMENT0 && target != GL_READ_FRAMEBUFFER) {
+ 		e->colour = texture;
++		fbo_cache_put(e, e->framebuffer, texture);
+ 	}
+ 	if (eagl_tracing) {
+ 		eagl_trace("glFramebufferTexture2D(%#x, %#x, %#x, %u, %d)\n", target, attachment, to, texture, level);
+@@ -3621,6 +4512,24 @@ my_glFramebufferTexture2D(void *context, GLenum target, GLenum attachment, GLenu
+ 	EAGL_LEAVE(e, 0x1530);
+ }
+ 
++static void
++my_glFramebufferRenderbuffer(void *context, GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer)
++{
++	struct eagl *e = context;
++
++	EAGL_ENTER(e, 0x1540);
++	clear_now(e);
++	if (attachment == GL_COLOR_ATTACHMENT0 && target != GL_READ_FRAMEBUFFER) {
++		e->colour = 0;
++		fbo_cache_put(e, e->framebuffer, 0);
++	}
++	if (eagl_tracing) {
++		eagl_trace("glFramebufferRenderbuffer(%#x, %#x, %#x, %u)\n", target, attachment, renderbuffertarget, renderbuffer);
++	}
++	glFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer);
++	EAGL_LEAVE(e, 0x1540);
++}
++
+ static void
+ my_glDeleteFramebuffers(void *context, GLsizei n, const GLuint *framebuffers)
+ {
+@@ -3629,7 +4538,16 @@ my_glDeleteFramebuffers(void *context, GLsizei n, const GLuint *framebuffers)
+ 	EAGL_ENTER(e, 0x1510);
+ 	clear_now(e);
+ 	for (GLsizei i = 0; i < n; i++) {
+-		if (framebuffers[i] == e->framebuffer) {
++		GLuint fb = framebuffers[i];
++		if (fb != 0) {
++			unsigned s = (fb * 0x9e3779b1u) >> 26;
++			for (unsigned w = 0; w < 2; w++) {
++				if (e->fbo_cache[s][w].valid && e->fbo_cache[s][w].fbo == fb) {
++					e->fbo_cache[s][w].valid = false;
++				}
++			}
++		}
++		if (fb == e->framebuffer) {
+ 			e->framebuffer = e->colour = 0;
+ 		}
+ 	}
+@@ -3841,6 +4759,10 @@ my_glLinkProgram(void *context, GLuint program)
+ 	char said[1024] = "";
+ 
+ 	EAGL_ENTER(e, 0x12c0);
++	prog_cache_invalidate(e, program);
++	if (program == e->program) {
++		e->bound_program_valid = false;
++	}
+ 	glLinkProgram(program);
+ 	glGetProgramiv(program, GL_LINK_STATUS, &good);
+ 	e->programs++;
+@@ -3859,6 +4781,10 @@ my_glDeleteProgram(void *context, GLuint name)
+ 
+ 	EAGL_ENTER(e, 0x1280);
+ 	if (glIsProgram(name)) {
++		prog_cache_invalidate(e, name);
++		if (name == e->program) {
++			e->bound_program_valid = false;
++		}
+ 		glDeleteProgram(name);
+ 	} else {
+ 		glDeleteShader(name);
+@@ -3896,6 +4822,13 @@ my_initWithAPI(id self, SEL selector, unsigned long api, id properties)
+ 	current = e;
+ 	e->object = self;
+ 	e->api = api;
++	e->scissor_known = true;
++	e->scissor_enabled = false;
++	e->scissor_gen = 1;
++	e->blend_known = true;
++	e->blend_enabled = false;
++	e->attrib_known = 0xff;
++	e->attrib_enabled = 0;
+ 	e->table[0] = e;
+ 	eagl_fill_table(e->table);
+ 	contexts[place] = e;
+@@ -3985,6 +4918,10 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long
+ 			eagl_leave(e, 0x970);
+ 			return NO;
+ 		}
++		image->alloc_w = image->width;
++		image->alloc_h = image->height;
++		image->alloc_internal = GL_RGBA8;
++		sweet_texture_resident(e, image);
+ 	} else if (!surface_shared(e, image)) {
+ 		surface_changed(e, image);              /* (what it adds up to now) */
+ 		surface_to_texture(e, image);
+@@ -4018,10 +4955,27 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
+ 	    IOSurfaceGetBytesPerElement(surface) == 4 && IOSurfaceGetPlaneCount(surface) == 0;
+ 	size_t width = IOSurfaceGetWidth(surface), height = IOSurfaceGetHeight(surface);
+ 	if (target != GL_TEXTURE_2D || texture == 0 || (!xr10 && !single_plane) ||
+-	    (xr10 && (width > 8192 || height > 8192)) ||
+-	    (image = image_new(e, (GLuint)texture, surface)) == NULL) {
++	    (xr10 && (width > 8192 || height > 8192))) {
+ 		say("redwood-gl: -attachImage: target %#lx, texture %d, an IOSurface of '%.4s': not done\n", target, texture,
+ 		    (const char *)&(uint32_t){ __builtin_bswap32(pixels) });
++		eagl_leave(e, 0x970);
++		return NO;
++	}
++	{
++		struct image *existing = image_of(e, (GLuint)texture);
++		if (existing != NULL && existing->target && existing->surface == surface &&
++		    existing->width == (GLsizei)width && existing->height == (GLsizei)height &&
++		    existing->invert == (bool)inverted && existing->xr10 == xr10 &&
++		    (existing->shared || (existing->mirror != 0 && IOSurfaceGetSeed(surface) == existing->seed))) {
++			existing->last_used = e->frames;
++			eagl_leave(e, 0x970);
++			return YES;
++		}
++	}
++	if ((image = image_new(e, (GLuint)texture, surface)) == NULL) {
++		say("redwood-gl: -attachImage: target %#lx, texture %d, an IOSurface of '%.4s': not done\n", target, texture,
++		    (const char *)&(uint32_t){ __builtin_bswap32(pixels) });
++		eagl_leave(e, 0x970);
+ 		return NO;
+ 	}
+ 	image->target = true;
+@@ -4060,8 +5014,14 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
+ 	} else if (sweet_direct_keep_contents(e, image)) {
+ 		/* the last frame: the surface's own memory is stale while frames go to the panel */
+ 	} else if (!share_targets || surface_mirrored(e, image) || !surface_shared(e, image)) {
+-		surface_changed(e, image);              /* (what it adds up to now) */
+-		surface_to_texture(e, image);
++		if (image->mirror != 0) {
++			mirror_to_texture(e, image);
++		} else {
++			if (image->wrapped) {
++				surface_changed(e, image);      /* (what it adds up to now) */
++			}
++			surface_to_texture(e, image);
++		}
+ 	}
+ 	e->attaching += now_us() - began;
+ 	if (attached++ < 24) {
+@@ -4089,10 +5049,16 @@ my_dealloc(id self, SEL selector)
+ 			}
+ 		}
+ 		if (current == e) {
++			for (unsigned i = 0; i < EAGL_MIRROR_CACHE; i++) {
++				if (e->mirrors[i].texture != 0) {
++					glDeleteTextures(1, &e->mirrors[i].texture);
++				}
++			}
+ 			redwood_gl_make_current(NULL);
+ 			current = NULL;
+ 		}
+ 		redwood_gl_destroy(e->gl);
++		free(e->groups);
+ 		free(e->b3a8_pixels);
+ 		free(e);
+ 	}
+@@ -4116,6 +5082,14 @@ display_waits(void)
+ 		CFRelease(says);
+ 	}
+ 	IOObjectRelease(display);
++	if (!waits) {
++		/* rodin 0363: SweetFramebuffer queues swaps against RodinMaliGPU CSF sequence marks. */
++		io_service_t rodin = IOServiceGetMatchingService(0, IOServiceMatching("RodinMaliGPU"));
++		if (rodin != 0) {
++			waits = true;
++			IOObjectRelease(rodin);
++		}
++	}
+ 	return waits;
+ }
+ 
+@@ -4199,6 +5173,7 @@ install(void)
  			shown_texture = (GLuint)strtoul(argument + 7, NULL, 10);
  		}
  		share_surfaces = strstr(arguments, "glcopy=1") == NULL;

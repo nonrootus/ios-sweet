@@ -427,6 +427,7 @@ static const struct rwd_format rwd_formats[] = {
 	{  11, 'A008', 1, 0, "MTLPixelFormatR8Unorm_sRGB" },
 	{  30, '2C08', 2, 0, "MTLPixelFormatRG8Unorm" },        /* (the window server's two-channel masks: copied a frame at a time
 							 * until 27 October, 40% of backboardd's time) */
+	{  31, '2C08', 2, 0, "MTLPixelFormatRG8Unorm_sRGB" },
 	{  70, 'RGBA', 4, 0, "MTLPixelFormatRGBA8Unorm" },
 	{  71, 'RGBA', 4, 0, "MTLPixelFormatRGBA8Unorm_sRGB" },
 	{  80, 'BGRA', 4, 0, "MTLPixelFormatBGRA8Unorm" },
@@ -524,18 +525,21 @@ rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc, unsigned *byt
 	 * moment one of them changes, and this very sentence had 90 in the wrong half of it
 	 * before the table was read again.
 	 */
-	char served[160] = "", refused[160] = "";
+	char served[256] = "", refused[160] = "";
 	size_t sn = 0, rn = 0;
 
 	for (size_t i = 0; i < sizeof(rwd_formats) / sizeof(rwd_formats[0]); i++) {
 		char *into = rwd_formats[i].substituted ? refused : served;
+		size_t cap = rwd_formats[i].substituted ? sizeof(refused) : sizeof(served);
 		size_t *at = rwd_formats[i].substituted ? &rn : &sn;
-		int wrote = snprintf(into + *at, (rwd_formats[i].substituted ? sizeof(refused)
-								            : sizeof(served)) - *at,
-		    "%s%u", *at ? ", " : "", rwd_formats[i].metal);
+		if (*at + 1 >= cap) {
+			continue;
+		}
+		int wrote = snprintf(into + *at, cap - *at, "%s%u", *at ? ", " : "",
+		    rwd_formats[i].metal);
 
 		if (wrote > 0) {
-			*at += (size_t)wrote;
+			*at += (size_t)wrote < cap - *at ? (size_t)wrote : cap - *at - 1;
 		}
 	}
 	rwd_say(why, why_size, "pixel format %u is not one this import can lay over a single "
@@ -719,8 +723,34 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 		    (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc);
 		return NULL;
 	}
-	if (connection != 0 && rwd_surface_fits_adreno(&surface, bytes_per_pixel, why, why_size) != 0) {
-		return NULL;
+	if (connection != 0) {
+		if (rwd_surface_fits_adreno(&surface, bytes_per_pixel, why, why_size) != 0) {
+			return NULL;
+		}
+	} else {
+		/*
+		 * Panfrost Valhall/v12 WSI also requires 64-byte row alignment and sufficient
+		 * allocation size. Rejecting unaligned client-wrapped IOSurfaces here avoids a
+		 * wasted GEM_IMPORT + VM_BIND + MESA WSI pitch error + VM_UNBIND + GEM_CLOSE
+		 * round-trip before falling back to copyFromSurface:.
+		 */
+		if (surface.rowBytes % 64 != 0) {
+			rwd_say(why, why_size, "surface %u has %u bytes a row, which is not a "
+			    "multiple of 64 required by Panfrost WSI", id, surface.rowBytes);
+			return NULL;
+		}
+		if (fourcc != 0 && surface.rowBytes < (uint64_t)surface.width * bytes_per_pixel) {
+			rwd_say(why, why_size, "surface %u has %u bytes a row, less than %ux%u",
+			    id, surface.rowBytes, surface.width, bytes_per_pixel);
+			return NULL;
+		}
+		if (surface.size != 0 &&
+		    surface.size < (uint64_t)surface.rowBytes * surface.height + surface.offset) {
+			rwd_say(why, why_size, "surface %u is %llu bytes, less than %u rows of %u "
+			    "bytes from offset %u", id, (unsigned long long)surface.size,
+			    surface.height, surface.rowBytes, surface.offset);
+			return NULL;
+		}
 	}
 	/*
 	 * Everything that could be checked has been. The one thing left is the call that does

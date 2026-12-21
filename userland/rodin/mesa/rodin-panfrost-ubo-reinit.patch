@@ -5,11 +5,12 @@
     }
  
 -   info->ubo_mask &= (1 << nir->info.num_ubos) - 1;
+-}
 +   info->ubo_mask &= nir->info.num_ubos >= 32 ? ~0u : ((1u << nir->info.num_ubos) - 1u);
- }
++}
 --- mesa/src/gallium/drivers/panfrost/pan_shader.c
 +++ mesa-rodin/src/gallium/drivers/panfrost/pan_shader.c
-@@ -197,7 +197,7 @@
+@@ -197,8 +197,8 @@
      * present). Both of these are mapped on the CPU, but other UBOs are not.
      * When we switch to pushing UBOs with a compute kernel (or CSF instructions)
      * we can relax this. */
@@ -19,27 +20,52 @@
 +      s->info.first_ubo_is_default_ubo ? BITFIELD_BIT(0) : 0;
  
     if (out->sysvals.sysval_count != 0) {
+       inputs.fau.pushable_ubos |= BITFIELD_BIT(PAN_UBO_SYSVALS);
 --- mesa/src/gallium/drivers/panfrost/pan_cmdstream.c
 +++ mesa-rodin/src/gallium/drivers/panfrost/pan_cmdstream.c
-@@ -1636,10 +1636,14 @@
+@@ -1627,6 +1627,7 @@
+        * For now, use the straightforward correct implementation.
+        */
+       const void *mapped_ubo;
++      size_t ubo_avail = 4;
+       if (src.ubo == sysval_ubo) {
+          mapped_ubo = sysvals;
+       } else {
+@@ -1636,14 +1637,27 @@
           assert(!cb->buffer && cb->user_buffer &&
                  "only user buffers use this path");
  
 -         mapped_ubo = cb->user_buffer + cb->buffer_offset;
-+         mapped_ubo = cb->user_buffer
-+                         ? (const uint8_t *)cb->user_buffer + cb->buffer_offset
-+                         : NULL;
-       }
- 
+-      }
+-
 -      if (!mapped_ubo)
 -         return 0;
++         if (cb->user_buffer && src.offset < cb->buffer_size) {
++            mapped_ubo = (const uint8_t *)cb->user_buffer + cb->buffer_offset;
++            ubo_avail = MIN2((size_t)(cb->buffer_size - src.offset), (size_t)4);
++         } else {
++            mapped_ubo = NULL;
++         }
++      }
++
 +      if (!mapped_ubo) {
 +         push_cpu[i] = 0;
 +         continue;
 +      }
  
        /* TODO: Is there any benefit to combining ranges */
-@@ -3660,7 +3664,7 @@
+-      memcpy(push_cpu + i, (uint8_t *)mapped_ubo + src.offset, 4);
++      if (likely(ubo_avail == 4)) {
++         memcpy(push_cpu + i, (const uint8_t *)mapped_ubo + src.offset, 4);
++      } else {
++         uint32_t tail = 0;
++         memcpy(&tail, (const uint8_t *)mapped_ubo + src.offset, ubo_avail);
++         push_cpu[i] = tail;
++      }
+    }
+ 
+    /* Promoted immediates are copied directly */
+@@ -3660,7 +3674,7 @@
  
     struct panfrost_context *ctx = pan_context(pipe);
  
@@ -48,19 +74,19 @@
        return;
  
     ctx->draw_calls++;
-@@ -3774,6 +3778,9 @@
+@@ -3773,6 +3787,9 @@
+                      const struct pipe_grid_info *info)
  {
     struct panfrost_context *ctx = pan_context(pipe);
- 
++
 +   if (ctx->is_noop)
 +      return;
-+
+ 
     /* XXX - shouldn't be necessary with working memory barriers. Affected
      * test: KHR-GLES31.core.compute_shader.pipeline-post-xfb */
-    panfrost_flush_all_batches(ctx, "Launch grid pre-barrier");
 --- mesa/src/gallium/drivers/panfrost/pan_job.c
 +++ mesa-rodin/src/gallium/drivers/panfrost/pan_job.c
-@@ -426,9 +426,9 @@
+@@ -426,8 +426,8 @@
     unsigned size = pan_get_total_stack_size(size_per_thread, thread_tls_alloc,
                                              core_id_range);
  
@@ -71,8 +97,30 @@
     } else {
        batch->scratchpad =
           panfrost_batch_create_bo(batch, size, PAN_BO_INVISIBLE,
-                                   MESA_SHADER_VERTEX, "Thread local storage");
-@@ -759,15 +759,16 @@
+@@ -444,8 +444,8 @@
+ panfrost_batch_get_shared_memory(struct panfrost_batch *batch, unsigned size,
+                                  unsigned workgroup_count)
+ {
+-   if (batch->shared_memory) {
+-      assert(panfrost_bo_size(batch->shared_memory) >= size);
++   if (batch->shared_memory && panfrost_bo_size(batch->shared_memory) >= size) {
++      return batch->shared_memory;
+    } else {
+       batch->shared_memory = panfrost_batch_create_bo(
+          batch, size, PAN_BO_INVISIBLE, MESA_SHADER_VERTEX,
+@@ -688,8 +688,8 @@
+    bool has_frag = panfrost_has_fragment_job(batch);
+    int ret;
+ 
+-   /* Nothing to do! */
+-   if (!has_frag && batch->compute_count == 0 && !batch->has_time_query)
++   /* Nothing to do! (rodin: never enter csf_submit_batch if ctx->is_noop, or vm->sync.point advances unsignalled) */
++   if (ctx->is_noop || (!has_frag && batch->compute_count == 0 && !batch->has_time_query))
+       goto out;
+ 
+    if (batch->key.zsbuf.texture && has_frag) {
+@@ -758,18 +758,22 @@
+    PAN_TRACE_SCOPE(PAN_TRACE_GL_JOB, "%s reason=\"%s\"", __func__, reason);
     perf_debug(ctx, "Flushing everything due to: %s", reason);
  
 -   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
@@ -84,9 +132,14 @@
 -   for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
 -      if (ctx->batches.slots[i].seqnum)
 -         panfrost_batch_submit(ctx, &ctx->batches.slots[i]);
+-   }
+-
+-   if (pan_device(ctx->base.screen)->arch >= 10)
++   bool flushed = false;
 +   for (;;) {
 +      struct panfrost_batch *oldest = NULL;
-+      for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
++      unsigned i;
++      foreach_batch(ctx, i) {
 +         if (ctx->batches.slots[i].seqnum &&
 +             (!oldest || ctx->batches.slots[i].seqnum < oldest->seqnum))
 +            oldest = &ctx->batches.slots[i];
@@ -94,26 +147,29 @@
 +      if (!oldest)
 +         break;
 +      panfrost_batch_submit(ctx, oldest);
-    }
- 
-    if (pan_device(ctx->base.screen)->arch >= 10)
++      flushed = true;
++   }
++
++   if (flushed && pan_device(ctx->base.screen)->arch >= 10)
        u_trace_context_process(&ctx->trace_context, false);
+ }
+ 
 --- mesa/src/gallium/drivers/panfrost/pan_context.c
 +++ mesa-rodin/src/gallium/drivers/panfrost/pan_context.c
-@@ -1252,7 +1252,8 @@
- void
+@@ -1276,6 +1276,7 @@
  panfrost_context_reinit(struct panfrost_context *ctx)
  {
     pan_screen(ctx->base.screen)->vtbl.context_cleanup(ctx);
 -   ASSERTED int ret = pan_screen(ctx->base.screen)->vtbl.context_init(ctx);
 -   assert(!ret);
+-}
 +   int ret = pan_screen(ctx->base.screen)->vtbl.context_init(ctx);
 +   if (ret)
 +      ctx->is_noop = true;
- }
++}
 --- mesa/src/gallium/drivers/panfrost/pan_csf.c
 +++ mesa-rodin/src/gallium/drivers/panfrost/pan_csf.c
-@@ -987,6 +987,12 @@
+@@ -1044,6 +1044,12 @@
     if (!batch->csf.pending_tiler_desc)
        return;
  
@@ -126,19 +182,38 @@
     /* The tiler chunk start with a header of 64 bytes */
     pan_pack(batch->csf.pending_tiler_desc, TILER_CONTEXT, tiler) {
        tiler.hierarchy_mask = GENX(pan_select_tiler_hierarchy_mask)(
-@@ -1432,7 +1438,9 @@
+@@ -1227,6 +1233,11 @@
+    struct pan_csf_tiler_oom_ctx *oom_ctx = batch->csf.tiler_oom_ctx.cpu;
+ 
+    if (batch->draw_count > 0) {
++      /* rodin: update OOM context bbox to the full batch extent (emit_tiler_oom_context only saw draw 0) */
++      if (oom_ctx && batch->maxx > 0 && batch->maxy > 0) {
++         oom_ctx->bbox_min = (batch->miny << 16) | batch->minx;
++         oom_ctx->bbox_max = ((batch->maxy - 1) << 16) | (batch->maxx - 1);
++      }
+       /* Finish tiling and wait for IDVS and tiling */
+       cs_finish_tiling(b);
+       cs_wait_slot(b, PANFROST_SB_RENDER);
+@@ -1487,9 +1498,15 @@
+ 
+    ctx->tiler_desc = csf_get_tiler_desc(batch);
     ctx->counter = 0;
-    ctx->bbox_min = (batch->miny << 16) | batch->minx;
-    ctx->bbox_max = ((batch->maxy - 1) << 16) | (batch->maxx - 1);
+-   ctx->bbox_min = (batch->miny << 16) | batch->minx;
+-   ctx->bbox_max = ((batch->maxy - 1) << 16) | (batch->maxx - 1);
 -   ctx->dump_addr = batch->ctx->csf.tiler_oom_handler.save_bo->ptr.gpu;
++   ctx->bbox_min = (batch->maxx > 0 && batch->maxy > 0)
++                      ? ((batch->miny << 16) | batch->minx)
++                      : 0;
++   ctx->bbox_max = (batch->maxx > 0 && batch->maxy > 0)
++                      ? (((batch->maxy - 1) << 16) | (batch->maxx - 1))
++                      : 0;
 +   ctx->dump_addr = batch->ctx->csf.tiler_oom_handler.save_bo
 +                       ? batch->ctx->csf.tiler_oom_handler.save_bo->ptr.gpu
 +                       : 0;
  
     for (unsigned i = 0; i < PAN_INCREMENTAL_RENDERING_PASS_COUNT; ++i)
        ctx->fbds[i] = alloc_fbd(batch);
-@@ -1980,9 +1988,11 @@
- err_g_submit:
+@@ -2038,8 +2055,10 @@
     panfrost_bo_unreference(cs_bo);
  err_tiler_heap_cs_bo:
     panfrost_bo_unreference(ctx->csf.tmp_geom_bo);
@@ -149,8 +224,7 @@
  err_tiler_heap_desc_bo:
     pan_kmod_ioctl(panfrost_device_fd(dev),
                    DRM_IOCTL_PANTHOR_TILER_HEAP_DESTROY, &thd);
-@@ -2026,6 +2036,12 @@
-    panfrost_bo_unreference(ctx->csf.tmp_geom_bo);
+@@ -2086,6 +2105,12 @@
     panfrost_bo_unreference(ctx->csf.heap.desc_bo);
     panfrost_bo_unreference(ctx->csf.tiler_oom_handler.cs_bo);
     panfrost_bo_unreference(ctx->csf.tiler_oom_handler.save_bo);
@@ -162,3 +236,4 @@
 +   ctx->csf.heap.handle = 0;
     ctx->csf.is_init = false;
  }
+ 

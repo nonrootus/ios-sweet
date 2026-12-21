@@ -1,34 +1,74 @@
 diff --git a/userland/gpu/eagl.c b/userland/gpu/eagl.c
-index 5b557ff..1e7f732 100644
+index 5b557ff..bb7f3d4 100644
 --- a/userland/gpu/eagl.c
 +++ b/userland/gpu/eagl.c
-@@ -803,9 +803,27 @@ surface_changed(struct eagl *e, struct image *image)
- 		return false;
- 	}
- 	image->looked = e->frames + 1;
--	for (size_t at = 0; at + 8 <= size; at += 8) {
+@@ -786,26 +786,58 @@ surface_shared(struct eagl *e, struct image *image)
+ static bool
+ surface_changed(struct eagl *e, struct image *image)
+ {
 +	/*
-+	 * rodin: four sums side by side. One chain of multiplications waits for itself at every word: xnu89's sampler found
-+	 * this loop at 18 % of the render thread. Every byte still counts; a change in any word changes its lane's sum.
++	 * Fast early-out before IOSurface framework calls when this texture was already
++	 * checked in the current frame or is in its quiet alternating-frame window.
 +	 */
-+	uint64_t lane[4] = { sum, sum ^ 0x6a09e667f3bcc908ull, sum ^ 0xbb67ae8584caa73bull, sum ^ 0x3c6ef372fe94f82bull };
-+	size_t at = 0;
-+	for (; at + 32 <= size; at += 32) {
-+		uint64_t w[4];
-+		memcpy(w, base + at, 32);
-+		for (int k = 0; k < 4; k++) {
-+			lane[k] = (lane[k] ^ w[k]) * 0x9e3779b97f4a7c15ull;
-+			lane[k] ^= lane[k] >> 29;
-+		}
++	if (image->looked == e->frames + 1 ||
++	    (image->quiet >= 30 && image->looked != 0 && e->frames + 1 - image->looked < 2)) {
++		return false;
 +	}
++	if (image->width <= 0 || image->height <= 0) {
++		return false;
++	}
+ 	IOSurfaceRef surface = image->surface;
++	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
++	if (base == NULL || IOSurfaceGetPlaneCount(surface) > 0) {
++		return false;
++	}
+ 	size_t size = IOSurfaceGetBytesPerRow(surface) * (size_t)(image->height - 1) +
+ 	    (size_t)image->width * bytes_a_pixel(image->format, image->type);
+-	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+ 	uint64_t sum = size, word;
+ 
+-	if (image->looked == e->frames + 1 || base == NULL || IOSurfaceGetPlaneCount(surface) > 0) {
+-		return false;
+-	}
++	image->looked = e->frames + 1;
+ 	/*
+-	 * Adding up 11 MB was 3-4 ms a frame (glBindTexture). A memory whose sum has stayed the
+-	 * same for 30 looks in a row is added up every 2nd frame only, until it changes again (8 made app launches lag).
++	 * rodin: eight independent 64-bit lanes (one 64-byte cache line per iteration) without
++	 * serializing shifts inside the inner loop; final avalanche fold preserves sensitivity
++	 * to every word while cutting the per-cacheline critical path.
+ 	 */
+-	if (image->quiet >= 30 && image->looked != 0 && e->frames + 1 - image->looked < 2) {
+-		return false;
++	const uint64_t mul = 0x9e3779b97f4a7c15ull;
++	uint64_t lane[8] = {
++		sum,
++		sum ^ 0x6a09e667f3bcc908ull,
++		sum ^ 0xbb67ae8584caa73bull,
++		sum ^ 0x3c6ef372fe94f82bull,
++		sum ^ 0xa54ff53a5f1d36f1ull,
++		sum ^ 0x510e527fade682d1ull,
++		sum ^ 0x9b05688c2b3e6c1full,
++		sum ^ 0x1f83d9abfb41bd6bull,
++	};
++	size_t at = 0;
++	for (; at + 64 <= size; at += 64) {
++		uint64_t w[8];
++		memcpy(w, base + at, 64);
++		for (int k = 0; k < 8; k++) {
++			lane[k] = (lane[k] ^ w[k]) * mul;
++		}
+ 	}
+-	image->looked = e->frames + 1;
+-	for (size_t at = 0; at + 8 <= size; at += 8) {
 +	for (; at + 8 <= size; at += 8) {
  		memcpy(&word, base + at, 8);
 -		sum = (sum ^ word) * 0x9e3779b97f4a7c15ull;
-+		lane[0] = (lane[0] ^ word) * 0x9e3779b97f4a7c15ull;
-+		lane[0] ^= lane[0] >> 29;
++		lane[0] = (lane[0] ^ word) * mul;
 +	}
-+	for (int k = 0; k < 4; k++) {
-+		sum = (sum ^ lane[k]) * 0x9e3779b97f4a7c15ull;
++	for (int k = 0; k < 8; k++) {
++		uint64_t v = lane[k] ^ (lane[k] >> 29);
++		sum = (sum ^ v) * mul;
  		sum ^= sum >> 29;
  	}
  	if (sum == image->sum) {

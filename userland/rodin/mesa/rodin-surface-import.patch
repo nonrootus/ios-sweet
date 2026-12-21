@@ -1,6 +1,6 @@
 --- mesa/src/panfrost/lib/kmod/pan_kmod.c
 +++ mesa-rodin/src/panfrost/lib/kmod/pan_kmod.c
-@@ -169,7 +169,12 @@
+@@ -173,7 +173,12 @@
  
        p_atomic_inc(&bo->refcnt);
     } else {
@@ -34,7 +34,7 @@
  
  
  
-@@ -147,6 +159,61 @@
+@@ -147,6 +159,62 @@
     }
  }
  
@@ -49,7 +49,8 @@
 +   struct rodin_drm_surface s = { .surface = (uint32_t)(uintptr_t)image };
 +
 +   if (!fscreen->screen || !fscreen->screen->resource_from_handle || rodin_drm_surface(&s) ||
-+       s.pixel_format != 0x42475241u /* 'BGRA' */ || s.planes > 1)
++       (s.pixel_format != 0x42475241u /* 'BGRA' */ && s.pixel_format != 0x26424741u /* '&BGA' */) ||
++       s.planes > 1)
 +      return false;
 +
 +   struct pipe_resource templ;
@@ -96,7 +97,7 @@
  static void
  create_st_manager(void)
  {
-@@ -157,7 +224,12 @@
+@@ -157,7 +225,12 @@
     if (global_fscreen) {
        global_fscreen->screen = osmesa_create_screen();
        global_fscreen->get_param = osmesa_st_get_param;
@@ -111,7 +112,7 @@
  
 --- mesa/src/panfrost/lib/kmod/panthor_kmod.c
 +++ mesa-rodin/src/panfrost/lib/kmod/panthor_kmod.c
-@@ -502,7 +502,13 @@
+@@ -511,7 +511,13 @@
     /* Create a unsignalled syncobj on import. Will serve as a
      * temporary container for the exported dmabuf sync file.
      */
@@ -125,19 +126,21 @@
     if (ret) {
        mesa_loge("drmSyncobjCreate() failed (err=%d)", errno);
        goto err_free_bo;
-@@ -581,6 +587,57 @@
+@@ -590,6 +596,67 @@
     return req.offset;
  }
  
 +#ifdef __APPLE__
 +/*
-+ * rodin (as hakios-klimt): a shared BO (an IOSurface) has no dma-buf fence on Darwin; its GPU work is the device's. Every
-+ * submission signals a point of the tracking VM's timeline: a wait for a shared BO waits for the last point submitted.
++ * rodin: a shared BO (an IOSurface) has no dma-buf fence on Darwin; track per-BO read_point and write_point on this
++ * device's activity-tracking VM timeline so batches sampling untouched surfaces emit zero wait sync_ops and CPU waits
++ * on idle shared BOs return immediately without stalling on unrelated GPU passes.
 + */
 +static struct {
 +   struct pan_kmod_dev *dev;
 +   struct panthor_kmod_vm *vm;
 +} rodin_track[16];
++static simple_mtx_t rodin_track_lock = SIMPLE_MTX_INITIALIZER;
 +
 +/* rodin: the tracking VM of THIS device. A process may have several devices (Metal's driver and CoreAnimation's make
 + * more than one): klimt's one-per-process pointer made a shared BO wait for another device's timeline, whose last point
@@ -145,26 +148,34 @@
 +static struct panthor_kmod_vm *
 +rodin_track_vm_of(struct pan_kmod_dev *dev)
 +{
++   struct panthor_kmod_vm *vm = NULL;
++   simple_mtx_lock(&rodin_track_lock);
 +   for (unsigned i = 0; i < 16; i++) {
-+      if (rodin_track[i].dev == dev)
-+         return rodin_track[i].vm;
++      if (rodin_track[i].dev == dev) {
++         vm = rodin_track[i].vm;
++         break;
++      }
 +   }
-+   return NULL;
++   simple_mtx_unlock(&rodin_track_lock);
++   return vm;
 +}
 +
 +static bool
-+rodin_vm_wait(struct pan_kmod_dev *dev, int64_t timeout_ns)
++rodin_vm_wait(struct pan_kmod_dev *dev, uint64_t point, int64_t timeout_ns)
 +{
++   if (!point)
++      return true;
++
 +   struct panthor_kmod_vm *vm = rodin_track_vm_of(dev);
 +   uint32_t handle;
-+   uint64_t point;
 +
 +   if (vm == NULL)
 +      return true;
 +
 +   simple_mtx_lock(&vm->sync.lock);
 +   handle = vm->sync.handle;
-+   point = vm->sync.point;
++   if (point > vm->sync.point)
++      point = vm->sync.point;
 +   simple_mtx_unlock(&vm->sync.lock);
 +   if (!point)
 +      return true;
@@ -174,8 +185,8 @@
 +                                    NULL);
 +   if (ret >= 0)
 +      return true;
-+   if (errno != ETIME)
-+      mesa_loge("rodin_vm_wait: timeline wait failed (err=%d)", errno);
++   if (ret != -ETIME)
++      mesa_loge("rodin_vm_wait: timeline wait failed (err=%d)", ret);
 +   return false;
 +}
 +#endif
@@ -183,42 +194,55 @@
  static bool
  panthor_kmod_bo_wait(struct pan_kmod_bo *bo, int64_t timeout_ns,
                       bool for_read_only_access)
-@@ -591,6 +648,10 @@
+@@ -600,6 +667,13 @@
        bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED);
  
     if (shared) {
 +#ifdef __APPLE__
-+      (void)panthor_bo;
-+      return rodin_vm_wait(bo->dev, timeout_ns);
++      uint64_t pt = for_read_only_access
++                       ? panthor_bo->sync.write_point
++                       : MAX2(panthor_bo->sync.read_point,
++                              panthor_bo->sync.write_point);
++      return rodin_vm_wait(bo->dev, pt, timeout_ns);
 +#endif
        /* If the object is shared, we have to do this export sync-file dance
         * to reconcile with the implicit sync model. This implies exporting
         * our GEM object as a dma-buf and closing it right after the
-@@ -696,6 +757,12 @@
+@@ -705,6 +779,20 @@
        bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED);
  
     if (shared) {
 +#ifdef __APPLE__
-+      /* rodin: no dma-buf implicit sync on Darwin; the queue orders the work on shared surfaces */
-+      (void)panthor_bo;
++      /* rodin: record per-BO read/write timeline points on this device's tracking VM */
++      struct panthor_kmod_vm *tvm = rodin_track_vm_of(bo->dev);
++      if (tvm != NULL && sync_handle == tvm->sync.handle) {
++         panthor_bo->sync.read_point =
++            MAX2(sync_point, panthor_bo->sync.read_point);
++         if (written) {
++            panthor_bo->sync.write_point =
++               MAX2(sync_point, panthor_bo->sync.write_point);
++         }
++      }
 +      (void)panthor_vm;
 +      return 0;
 +#endif
        /* Reconciling explicit/implicit sync again: we need to import the
         * new sync point in the dma-buf, so other parties can rely on
         * implicit deps.
-@@ -768,6 +835,20 @@
+@@ -777,6 +865,22 @@
        bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED);
  
     if (shared) {
 +#ifdef __APPLE__
-+      /* rodin: a shared BO's work is the device's: the tracking VM's last submitted point */
++      /* rodin: return only the exact timeline point on this device that touched this shared BO */
 +      struct panthor_kmod_vm *tvm = rodin_track_vm_of(bo->dev);
++      uint64_t pt = for_read_only_access
++                       ? panthor_bo->sync.write_point
++                       : MAX2(panthor_bo->sync.read_point,
++                              panthor_bo->sync.write_point);
 +      if (tvm != NULL) {
-+         simple_mtx_lock(&tvm->sync.lock);
 +         *sync_handle = tvm->sync.handle;
-+         *sync_point = tvm->sync.point;
-+         simple_mtx_unlock(&tvm->sync.lock);
++         *sync_point = pt;
 +         return 0;
 +      }
 +      *sync_handle = panthor_bo->sync.handle;
@@ -228,31 +252,37 @@
        /* Explicit/implicit sync reconciliation point. We need to export
         * a sync-file from the dmabuf and make it a syncobj.
         */
-@@ -863,6 +944,15 @@
+@@ -872,6 +976,17 @@
     }
  
     pan_kmod_vm_init(&panthor_vm->base, dev, req.id, flags);
 +#ifdef __APPLE__
 +   if (flags & PAN_KMOD_VM_FLAG_TRACK_ACTIVITY) {
++      simple_mtx_lock(&rodin_track_lock);
 +      unsigned i = 0;
 +      while (i < 15 && rodin_track[i].dev != NULL && rodin_track[i].dev != dev)
 +         i++;
 +      rodin_track[i].dev = dev;
 +      rodin_track[i].vm = panthor_vm;
++      simple_mtx_unlock(&rodin_track_lock);
 +   }
 +#endif
     return &panthor_vm->base;
  
  err_destroy_sync:
-@@ -933,6 +1023,12 @@
+@@ -942,6 +1057,16 @@
     assert(!ret);
  
     if (panthor_vm->base.flags & PAN_KMOD_VM_FLAG_TRACK_ACTIVITY) {
 +#ifdef __APPLE__
++      simple_mtx_lock(&rodin_track_lock);
 +      for (unsigned i = 0; i < 16; i++) {
-+         if (rodin_track[i].vm == panthor_vm)
++         if (rodin_track[i].vm == panthor_vm) {
 +            rodin_track[i].vm = NULL;
++            rodin_track[i].dev = NULL;
++         }
 +      }
++      simple_mtx_unlock(&rodin_track_lock);
 +#endif
        drmSyncobjDestroy(vm->dev->fd, panthor_vm->sync.handle);
        simple_mtx_destroy(&panthor_vm->sync.lock);

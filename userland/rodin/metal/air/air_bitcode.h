@@ -80,12 +80,14 @@ struct air_bitstream {
    const uint8_t *data;
    uint64_t size_bits;
    uint64_t pos;
+   uint64_t bitbuf;
+   unsigned buf_bits;
 
    unsigned depth, scope_cap;
    struct air_bs_scope *scopes;
 
    /* BLOCKINFO: the abbreviations that every block of an id starts with */
-   unsigned num_blockinfo;
+   unsigned num_blockinfo, blockinfo_cap;
    struct {
       unsigned block_id;
       struct air_abbrev_list abbrevs;
@@ -115,6 +117,7 @@ bool air_bs_init(struct air_bitstream *bs, void *mem_ctx,
 struct air_bs_entry air_bs_next(struct air_bitstream *bs);
 bool air_bs_enter(struct air_bitstream *bs, unsigned block_id);
 bool air_bs_skip_block(struct air_bitstream *bs);
+uint64_t air_bs_read_vbr(struct air_bitstream *bs, unsigned width);
 
 /* What is left of the current block, in bits. Every count a record gives
  * (operands, types, blocks, values ahead) is checked against it: each thing

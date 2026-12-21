@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0414-rodin-imu-keep-iomap.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0413-rodin-cam-imu-oled-dt2w-24bit-pan-fps-opt.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0412-rodin-fps-dvfsrc-chg3a-vib-photos.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0411-rodin-audio-s24le-etdm-fs1958.patch"
@@ -659,3 +660,6 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'SWEET FB: OLED panel entered deep sleep' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'hakios-cam' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'rodin_orient_force' > /dev/null
+# 0414 keeps io_map MMIO pages permanently mapped in rodin_imu.c (16 KB pmap_remove_options panic fix) and avoids 0x8f560000 Wi-Fi DMA pool.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0414-rodin-imu-keep-iomap.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0414-rodin-imu-keep-iomap.patch"

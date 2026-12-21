@@ -1,0 +1,344 @@
+From 9c08919d47c9e918493520a645d4d2f36572ce8a Mon Sep 17 00:00:00 2001
+From: z90179002 <z90179002@gmail.com>
+Date: Mon, 21 Dec 2026 15:37:37 +0500
+Subject: [PATCH] 0414 rodin: keep io_map MMIO pages mapped in rodin_imu (fix
+ 16KB pmap_remove_options panic) and skip Wi-Fi DMA pool
+
+
+diff --git a/bsd/dev/rodin_cam.c b/bsd/dev/rodin_cam.c
+index 7ebe893..0d2f8de 100644
+--- a/bsd/dev/rodin_cam.c
++++ b/bsd/dev/rodin_cam.c
+@@ -2743,7 +2743,7 @@ cam_alloc_dma_buffers(void)
+ 		for (unsigned b = 0u; b < 2u; b++) {
+ 			vm_offset_t va = 0;
+ 			if (kmem_alloc_contig(kernel_map, &va, sz, PAGE_MASK, max_pnum_4g, 0,
+-			    KMA_LOMEM | KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS && va != 0) {
++			    KMA_LOMEM | KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS && va != 0) {
+ 				uint64_t pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va));
+ 				if (pa != 0 && (pa + (uint64_t)sz) <= 0x100000000ULL) {
+ 					raw_dma_va[raw_dma_count] = va;
+diff --git a/bsd/dev/rodin_imu.c b/bsd/dev/rodin_imu.c
+index 1b01608..874cd0e 100644
+--- a/bsd/dev/rodin_imu.c
++++ b/bsd/dev/rodin_imu.c
+@@ -42,7 +42,6 @@
+ #include <pexpert/pexpert.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+-extern void ml_io_unmap(vm_offset_t virt_addr, vm_size_t size);
+ extern volatile bool rodin_display_off;
+ extern void rodin_gpio_pin_mode(unsigned pin, unsigned mode) __attribute__((weak));
+ 
+@@ -341,13 +340,15 @@ imu_perao_ungate(uint32_t bit)
+ 	wr32(imu_perao, PERAO0_CG_CLR, bit);
+ 	delay(20);
+ 	if (rd32(imu_perao, PERAO0_CG_STA) & bit) {
+-		vm_offset_t hwv = ml_io_map(HWCCF_PA, 0x2000);
++		static vm_offset_t hwv;
++		if (!hwv) {
++			hwv = ml_io_map(HWCCF_PA, 0x2000);
++		}
+ 		if (hwv) {
+ 			wr32(hwv, HWCCF_PERAO0_SET, bit);
+ 			for (unsigned i = 0; i < 200 && (rd32(imu_perao, PERAO0_CG_STA) & bit); i++) {
+ 				delay(10);
+ 			}
+-			ml_io_unmap(hwv, 0x2000);
+ 		}
+ 	}
+ }
+@@ -671,7 +672,7 @@ imu_probe_spi_bus(enum rodin_imu_bus which, uint32_t pa, uint32_t ctrl_id,
+ 	}
+ 
+ 	printf("RODIN IMU: no IMU on %s, restoring GPIO %u..%u\n", bname, pins[0], pins[3]);
+-	ml_io_unmap(base, 0x1000);
++	/* XNU io_map entries are permanent (16 KB pmap); never call ml_io_unmap. */
+ 	(void)imu_smc(SIP_SPI_CONTROL, 1 /* OP_REL_INFRA */, ctrl_id);
+ 	for (int i = 0; i < 4; i++) {
+ 		imu_gpio_set_mode(pins[i], orig_modes[i]);
+@@ -692,12 +693,6 @@ imu_probe_i2c12(void)
+ 	vm_offset_t i2c = ml_io_map(I2C12_PA, 0x1000);
+ 	vm_offset_t impc = ml_io_map(IMPC_PA, 0x1000);
+ 	if (!i2c || !impc) {
+-		if (i2c) {
+-			ml_io_unmap(i2c, 0x1000);
+-		}
+-		if (impc) {
+-			ml_io_unmap(impc, 0x1000);
+-		}
+ 		return false;
+ 	}
+ 
+@@ -752,190 +747,18 @@ imu_probe_i2c12(void)
+ 		imu_gpio_set_mode(pin_pairs[g][1], orig1);
+ 	}
+ 
+-	ml_io_unmap(i2c, 0x1000);
+-	ml_io_unmap(impc, 0x1000);
+ 	return false;
+ }
+ 
+-/* ---- SCP 0x8f562700 DRAM SENS_MEM_ID fallback --------------------------- */
+-
+-struct rodin_scp_ring_hdr {
+-	uint32_t rp;
+-	uint32_t wp;
+-	uint32_t buffer_size;
+-	uint32_t item_size;
+-};
+-
+-struct rodin_scp_item {
+-	uint8_t  sensor_type;
+-	uint8_t  action;
+-	uint8_t  accuracy;
+-	uint8_t  pad;
+-	int64_t  timestamp;
+-	int32_t  value[6];
+-} __attribute__((packed));
+-
+-static uint8_t
+-imu_scp_crc8(const uint8_t *buf, uint32_t len)
+-{
+-	uint8_t crc = 0;
+-	for (uint32_t i = 0; i < len; i++) {
+-		crc ^= buf[i];
+-		for (int b = 0; b < 8; b++) {
+-			crc = (crc & 1u) ? (uint8_t)((crc >> 1) ^ 0x8Cu) : (uint8_t)(crc >> 1);
+-		}
+-	}
+-	return crc;
+-}
+-
+-static void
+-imu_scp_mbox_send(vm_offset_t scpsys, vm_offset_t mbox, uint32_t slot_off,
+-    uint32_t pin_idx, uint16_t ipi_id, const void *payload, uint16_t plen)
+-{
+-	if (scpsys) {
+-		wr32(scpsys, SCP_INFRA_IRQ_SET, 0xA1u);
+-		delay(20);
+-	}
+-	uint32_t hd0 = (uint32_t)ipi_id | ((uint32_t)plen << 16);
+-	wr32(mbox, slot_off + 0u, hd0);
+-	wr32(mbox, slot_off + 4u, 0u);
+-	const uint8_t *src = (const uint8_t *)payload;
+-	for (uint32_t i = 0; i < plen; i += 4u) {
+-		uint32_t w = 0;
+-		uint32_t chunk = (plen - i < 4u) ? (plen - i) : 4u;
+-		memcpy(&w, src + i, chunk);
+-		wr32(mbox, slot_off + 8u + i, w);
+-	}
+-	wr32(mbox, 0x100u, 1u << pin_idx);
+-	for (unsigned t = 0; t < 5000 && (rd32(mbox, 0x100u) & (1u << pin_idx)); t++) {
+-		delay(10);
+-	}
+-	if (scpsys) {
+-		wr32(scpsys, SCP_INFRA_IRQ_CLR, 0xA1u);
+-	}
+-}
+-
++/*
++ * Note: HyperOS's SCP reserved DRAM (0x8eb00000..0x8ff00000) is repurposed on
++ * rodin XNU as the live MT6639 Wi-Fi DMA pool, so never map or touch 0x8f562700.
++ */
+ static bool
+ imu_probe_scp_ring(bool scp_was_running)
+ {
+-	vm_offset_t sens_page = ml_io_map(SCP_SENS_PAGE_PA, SCP_SENS_PAGE_LEN);
+-	if (!sens_page) {
+-		return false;
+-	}
+-	vm_offset_t ring_va = sens_page + SCP_SENS_PAGE_OFF;
+-	uint32_t rp = rd32(ring_va, 0x00u);
+-	uint32_t wp = rd32(ring_va, 0x04u);
+-	uint32_t bsz = rd32(ring_va, 0x08u);
+-	uint32_t isz = rd32(ring_va, 0x0Cu);
+-	printf("RODIN IMU: SCP SENS_MEM_ID(0x8f562700) rp=%u wp=%u buf=%u item=%u\n",
+-	    rp, wp, bsz, isz);
+-
+-	if (isz == 36u && bsz >= 36u && bsz <= SCP_SENS_RING_BYTES &&
+-	    rp < bsz && wp < bsz && scp_was_running) {
+-		imu_scp_sens = ring_va;
+-		imu_bus = IMU_BUS_SCP;
+-		imu_chip = IMU_CHIP_SCP_HUB;
+-		imu_whoami = 0x5Au;
+-		return true;
+-	}
+-
+-	int try_boot_scp = 0;
+-	PE_parse_boot_argn("rodinimuscp", &try_boot_scp, sizeof(try_boot_scp));
+-	if (!try_boot_scp) {
+-		ml_io_unmap(sens_page, SCP_SENS_PAGE_LEN);
+-		return false;
+-	}
+-
+-	vm_offset_t aux_page = ml_io_map(SCP_AUX_PAGE_PA, SCP_AUX_PAGE_LEN);
+-	vm_offset_t mbox_page = ml_io_map(SCP_MBOX_PAGE_PA, 0x8000u);
+-	vm_offset_t scpsys = ml_io_map(SCP_SCPSYS_PA, 0x4000u);
+-	if (!aux_page || !mbox_page || !scpsys) {
+-		if (aux_page) {
+-			ml_io_unmap(aux_page, SCP_AUX_PAGE_LEN);
+-		}
+-		if (mbox_page) {
+-			ml_io_unmap(mbox_page, 0x8000u);
+-		}
+-		if (scpsys) {
+-			ml_io_unmap(scpsys, 0x4000u);
+-		}
+-		ml_io_unmap(sens_page, SCP_SENS_PAGE_LEN);
+-		return false;
+-	}
+-
+-	/* Initialize bounded Sensor 2.0 ring headers inside reserved SCP DRAM. */
+-	bzero((void *)ring_va, 16 + SCP_SENS_RING_BYTES);
+-	wr32(ring_va, 0x08u, SCP_SENS_RING_BYTES);
+-	wr32(ring_va, 0x0Cu, 36u);
+-
+-	vm_offset_t super_va = aux_page + (0x8F81F700u - SCP_AUX_PAGE_PA);
+-	vm_offset_t dbg_va   = aux_page + (0x8F830700u - SCP_AUX_PAGE_PA);
+-	vm_offset_t cw_va    = aux_page + (0x8F832700u - SCP_AUX_PAGE_PA);
+-	vm_offset_t cr_va    = aux_page + (0x8F832800u - SCP_AUX_PAGE_PA);
+-	wr32(super_va, 0x00u, 0u); wr32(super_va, 0x04u, 0u); wr32(super_va, 0x08u, 84u * 64u); wr32(super_va, 0x0Cu, 84u);
+-	wr32(dbg_va,   0x00u, 0u); wr32(dbg_va,   0x04u, 0u); wr32(dbg_va,   0x08u, 4080u);     wr32(dbg_va,   0x0Cu, 1u);
+-	wr32(cw_va,    0x00u, 0u); wr32(cw_va,    0x04u, 0u); wr32(cw_va,    0x08u, 240u);      wr32(cw_va,    0x0Cu, 1u);
+-	wr32(cr_va,    0x00u, 0u); wr32(cr_va,    0x04u, 0u); wr32(cr_va,    0x08u, 240u);      wr32(cr_va,    0x0Cu, 1u);
+-
+-	vm_offset_t mbox0 = mbox_page + SCP_MBOX0_OFF;
+-	vm_offset_t mbox1 = mbox_page + SCP_MBOX1_OFF;
+-	uint64_t r = imu_smc(SIP_SCP_CONTROL, 3 /* RESET_RELEASE */, 0);
+-	printf("RODIN IMU: SCP reset release SMC -> %lld\n", (long long)r);
+-
+-	bool ready = false;
+-	for (unsigned w = 0; w < 80; w++) {
+-		if (rd32(mbox0, 0x10Cu) & 0x800u) {
+-			wr32(mbox0, 0x10Cu, 0x800u);
+-			ready = true;
+-			break;
+-		}
+-		imu_sleep_ms(10);
+-	}
+-
+-	if (ready) {
+-		uint8_t notify_pkt[28];
+-		bzero(notify_pkt, sizeof(notify_pkt));
+-		notify_pkt[0] = 1u;     /* seq */
+-		notify_pkt[1] = 0u;     /* sensor_type */
+-		notify_pkt[2] = 4u;     /* SENS_COMM_NOTIFY_READY_CMD */
+-		notify_pkt[3] = 0u;
+-		notify_pkt[4] = imu_scp_crc8(notify_pkt, 4);
+-		imu_scp_mbox_send(scpsys, mbox1, 0x58u, 11u, 31u, notify_pkt, sizeof(notify_pkt));
+-		imu_sleep_ms(30);
+-
+-		/* Enable accelerometer (1) and gyroscope (4) at 20 ms (50 Hz). */
+-		const uint8_t sensors[2] = { 1u, 4u };
+-		for (int s = 0; s < 2; s++) {
+-			uint8_t ctrl_pkt[24];
+-			int64_t delay_ns = 20000000LL;
+-			int64_t latency_ns = 0LL;
+-			bzero(ctrl_pkt, sizeof(ctrl_pkt));
+-			ctrl_pkt[0] = (uint8_t)(2 + s);
+-			ctrl_pkt[1] = sensors[s];
+-			ctrl_pkt[2] = 1u;       /* SENS_COMM_CTRL_ENABLE_CMD */
+-			ctrl_pkt[3] = 16u;
+-			ctrl_pkt[4] = imu_scp_crc8(ctrl_pkt, 4);
+-			memcpy(ctrl_pkt + 8, &delay_ns, sizeof(delay_ns));
+-			memcpy(ctrl_pkt + 16, &latency_ns, sizeof(latency_ns));
+-			imu_scp_mbox_send(scpsys, mbox1, 0x18u, 3u, 29u, ctrl_pkt, sizeof(ctrl_pkt));
+-			imu_sleep_ms(10);
+-		}
+-
+-		ml_io_unmap(scpsys, 0x4000u);
+-		ml_io_unmap(mbox_page, 0x8000u);
+-		ml_io_unmap(aux_page, SCP_AUX_PAGE_LEN);
+-		imu_scp_sens = ring_va;
+-		imu_bus = IMU_BUS_SCP;
+-		imu_chip = IMU_CHIP_SCP_HUB;
+-		imu_whoami = 0x5Au;
+-		printf("RODIN IMU: SCP Sensor 2.0 ring active at 0x8f562700\n");
+-		return true;
+-	}
+-
+-	ml_io_unmap(scpsys, 0x4000u);
+-	ml_io_unmap(mbox_page, 0x8000u);
+-	ml_io_unmap(aux_page, SCP_AUX_PAGE_LEN);
+-	ml_io_unmap(sens_page, SCP_SENS_PAGE_LEN);
++	(void)scp_was_running;
++	(void)imu_scp_sens;
+ 	return false;
+ }
+ 
+@@ -1072,63 +895,6 @@ imu_read_sample(int32_t acc_fixed[3], int32_t acc_mg[3],
+ 		return 0;
+ 	}
+ 
+-	if (imu_chip == IMU_CHIP_SCP_HUB && imu_scp_sens) {
+-		static int32_t scp_af[3], scp_amg[3], scp_gf[3], scp_gmdps[3];
+-		static bool have_acc;
+-		uint32_t rp  = rd32(imu_scp_sens, 0x00u);
+-		uint32_t wp  = rd32(imu_scp_sens, 0x04u);
+-		uint32_t bsz = rd32(imu_scp_sens, 0x08u);
+-		uint32_t isz = rd32(imu_scp_sens, 0x0Cu);
+-		if (isz != 36u || bsz < 36u || bsz > SCP_SENS_RING_BYTES || rp >= bsz || wp >= bsz) {
+-			return EIO;
+-		}
+-		unsigned drained = 0;
+-		while (rp != wp && drained < 64u) {
+-			const volatile struct rodin_scp_item *it =
+-			    (const volatile struct rodin_scp_item *)(imu_scp_sens + 0x10u + rp);
+-			uint8_t stype = it->sensor_type;
+-			uint8_t act   = it->action;
+-			int32_t v0 = it->value[0], v1 = it->value[1], v2 = it->value[2];
+-			rp += 36u;
+-			if (rp >= bsz) {
+-				rp = 0;
+-			}
+-			drained++;
+-			if (act != 0u) {
+-				continue;
+-			}
+-			if (stype == 1u) {
+-				/* mm/s^2 -> g (1g = 9806.65 mm/s^2). */
+-				int32_t raw[3] = { v0, v1, v2 };
+-				for (int k = 0; k < 3; k++) {
+-					scp_af[k]  = (int32_t)(((int64_t)raw[k] * 6553600LL) / 980665LL);
+-					scp_amg[k] = (int32_t)(((int64_t)raw[k] * 100000LL) / 980665LL);
+-				}
+-				have_acc = true;
+-			} else if (stype == 4u) {
+-				/* urad/s -> deg/s (1 rad = 57.2957795 deg). */
+-				int32_t raw[3] = { v0, v1, v2 };
+-				for (int k = 0; k < 3; k++) {
+-					scp_gf[k]    = (int32_t)(((int64_t)raw[k] * 3754936LL) / 1000000LL);
+-					scp_gmdps[k] = (int32_t)(((int64_t)raw[k] * 57296LL) / 1000LL);
+-				}
+-			}
+-		}
+-		if (drained > 0) {
+-			wr32(imu_scp_sens, 0x00u, rp);
+-		}
+-		if (!have_acc || drained == 0) {
+-			return EAGAIN;
+-		}
+-		for (int k = 0; k < 3; k++) {
+-			acc_fixed[k] = scp_af[k];
+-			acc_mg[k]    = scp_amg[k];
+-			gyr_fixed[k] = scp_gf[k];
+-			gyr_mdps[k]  = scp_gmdps[k];
+-		}
+-		return 0;
+-	}
+-
+ 	return ENODEV;
+ }
+ 
+@@ -1237,7 +1003,6 @@ rodin_imu_thread(void *arg, wait_result_t wres)
+ 		scp_running = (rstn == 0u && pc0 != pc1);
+ 		printf("RODIN IMU: SCP core0 rstn=0x%x status=0x%x pc=0x%x->0x%x (%s)\n",
+ 		    rstn, st, pc0, pc1, scp_running ? "running" : "halted in reset");
+-		ml_io_unmap(scp_c0, 0x1000);
+ 	}
+ 
+ 	static const unsigned spi7_pins[4] = { 54u, 55u, 56u, 57u };
+-- 
+2.51.0.windows.2
+

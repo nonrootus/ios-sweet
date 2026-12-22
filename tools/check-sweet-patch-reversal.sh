@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0416-rodin-touch-spi-safemode-surface-rows.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0415-rodin-cam-i2c-vufs18-dma36.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0414-rodin-imu-keep-iomap.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0413-rodin-cam-imu-oled-dt2w-24bit-pan-fps-opt.patch"
@@ -668,3 +669,8 @@ git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0414-rodin
 git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0415-rodin-cam-i2c-vufs18-dma36.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0415-rodin-cam-i2c-vufs18-dma36.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN CAM: MT6363 VUFS18 vosel=' > /dev/null
+# 0416 brings back 0412's touch SPI loop at 12 MHz with IC info retries, removes ElleKit's safe mode mark at boot, and keeps the row bytes a surface's creator gave.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0416-rodin-touch-spi-safemode-surface-rows.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0416-rodin-touch-spi-safemode-surface-rows.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN TOUCH: IC info try %d at %u MHz' > /dev/null
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN: ElleKit safe mode mark' > /dev/null

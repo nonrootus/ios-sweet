@@ -1,0 +1,267 @@
+diff --git a/bsd/dev/rodin_input.c b/bsd/dev/rodin_input.c
+index 2212780..efb0ea2 100644
+--- a/bsd/dev/rodin_input.c
++++ b/bsd/dev/rodin_input.c
+@@ -687,59 +687,44 @@ rodin_audio_smc(uint64_t op)
+ 	return rodin_smc3(0xC2000517ULL, op, 0);
+ }
+ 
+-/* One full-duplex transfer with chip select held: FIFO chunks of 32 bytes, minimal MMIO barrier poll. */
++/* One full-duplex transfer with chip select held: FIFO chunks of 32 bytes, polled.
++ * 0416: back to 0412's loop. 0413 polled STATUS1 without barriers right after ACT and touch was dead in every boot since:
++ * the one-chunk version read passed, the eight-chunk IC info read came back with a bad checksum. */
+ static int
+ spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
+ {
+ 	int error = 0;
+-	uint32_t cmd_base = rd32(spi, SPI_CMD) & ~(SPI_CMD_CS_POL | SPI_CMD_ACT);
+-	uint32_t cmd_on = cmd_base | spi_cs_on;
+-	uint32_t cfg1_low = rd32(spi, SPI_CFG1) & 0x000000ffu;
+-	uint32_t last_n = 0;
+-	volatile uint32_t *tx_reg = (volatile uint32_t *)(spi + SPI_TX_DATA);
+-	volatile uint32_t *rx_reg = (volatile uint32_t *)(spi + SPI_RX_DATA);
+-	volatile uint32_t *st1_reg = (volatile uint32_t *)(spi + SPI_STATUS1);
+-
+-	wr32(spi, SPI_CFG5, 0);
+-	wr32(spi, SPI_CMD, cmd_on);
++
++	wr32(spi, SPI_CMD, (rd32(spi, SPI_CMD) & ~SPI_CMD_CS_POL) | spi_cs_on);
+ 	for (uint32_t done = 0; done < len && !error;) {
+ 		uint32_t n = MIN(len - done, SPI_FIFO), w;
+-		if (n != last_n) {
+-			*(volatile uint32_t *)(spi + SPI_CFG1) = cfg1_low | ((n - 1u) << 16);
+-			last_n = n;
+-		}
++		wr32(spi, SPI_CFG1, (rd32(spi, SPI_CFG1) & 0x000000ffu) | ((n - 1u) << 16));
++		wr32(spi, SPI_CFG5, 0);
+ 		for (uint32_t i = 0; i < n; i += 4) {
+ 			w = 0;
+ 			if (tx) {
+ 				memcpy(&w, tx + done + i, MIN(4u, n - i));
+ 			}
+-			*tx_reg = w;
+-		}
+-		wr32(spi, SPI_CMD, cmd_on | SPI_CMD_ACT);
+-		unsigned spin = 0;
+-		while (*st1_reg == 0) {
+-			if (spin < 96u) {
+-				__builtin_arm_yield();
+-				spin++;
+-			} else if (spin < 20096u) {
+-				delay(1);
+-				spin++;
+-			} else {
+-				error = ETIMEDOUT;
+-				break;
+-			}
++			wr32(spi, SPI_TX_DATA, w);
++		}
++		wr32(spi, SPI_CMD, rd32(spi, SPI_CMD) | SPI_CMD_ACT);
++		unsigned t;
++		for (t = 0; t < 20000 && rd32(spi, SPI_STATUS1) == 0; t++) {
++			delay(1);
+ 		}
+-		__asm__ volatile ("dmb oshld" ::: "memory");
+-		(void)*(volatile uint32_t *)(spi + SPI_STATUS0);
++		if (t == 20000) {
++			error = ETIMEDOUT;
++		}
++		(void)rd32(spi, SPI_STATUS0);
+ 		for (uint32_t i = 0; i < n; i += 4) {
+-			w = *rx_reg;
++			w = rd32(spi, SPI_RX_DATA);
+ 			if (rx) {
+ 				memcpy(rx + done + i, &w, MIN(4u, n - i));
+ 			}
+ 		}
+ 		done += n;
+ 	}
+-	wr32(spi, SPI_CMD, cmd_base | (spi_cs_on ^ SPI_CMD_CS_POL));
++	wr32(spi, SPI_CMD, (rd32(spi, SPI_CMD) & ~SPI_CMD_CS_POL) | (spi_cs_on ^ SPI_CMD_CS_POL));
+ 	return error;
+ }
+ 
+@@ -1845,9 +1830,9 @@ rodin_touch_thread(void *arg, wait_result_t result)
+ 	uint8_t buf[GDX_HEAD + GDX_POINT * GDX_FINGERS + 2];
+ 	bool down[GDX_FINGERS] = { false }, edge[GDX_FINGERS] = { false };
+ 	int32_t lx[GDX_FINGERS] = { 0 }, ly[GDX_FINGERS] = { 0 };
+-	/* HyperOS DT spi-max-frequency is 15 MHz (tickdly=0x14 matches: 7+7 ticks of 208 MHz = 14.86 MHz).
+-	 * Falls back automatically to 12 MHz then 5 MHz if BERLIN version probe fails. */
+-	uint32_t mhz = 15, scale_x = 1220, scale_y = 2712, logged = 0, errors = 0;
++	/* 12 MHz (11.56 real) is what worked up to 0412; 15 MHz (the HyperOS DT maximum) only through rodintouchmhz=15.
++	 * 5 MHz if the version or the IC info does not read. */
++	uint32_t mhz = 12, scale_x = 1220, scale_y = 2712, logged = 0, errors = 0;
+ 	int scale = 0;
+ 
+ 	(void)arg;
+@@ -1931,7 +1916,22 @@ rodin_touch_thread(void *arg, wait_result_t result)
+ 	rodin_wait_ms(2);
+ 	pin_out(TP_PIN_RESET, true);
+ 	rodin_wait_ms(100);
+-	if (gdx_read_info()) {
++	/* 0416: a bad IC info read is not the end of touch: three tries, then three more at 5 MHz. */
++	int info_err = EIO;
++	for (int attempt = 0; attempt < 6 && info_err; attempt++) {
++		if (attempt == 3 && mhz > 5) {
++			mhz = 5;
++			rodin_touch_spi_init(mhz * 1000000u);
++		}
++		if (attempt) {
++			rodin_wait_ms(20);
++		}
++		info_err = gdx_read_info();
++		if (attempt || info_err) {
++			printf("RODIN TOUCH: IC info try %d at %u MHz -> %d\n", attempt + 1, mhz, info_err);
++		}
++	}
++	if (info_err) {
+ 		printf("RODIN TOUCH: no usable IC info; touch off\n");
+ 		return;
+ 	}
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 9c18888..32bc97e 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -665,6 +665,26 @@ sweet_promote_staged_apps(void)
+ 		printf("RODIN: sRGB display: MobileGestalt caches set aside=%d\n", gestalt);
+ 	}
+ }
++
++/*
++ * rodin 0416: ElleKit writes this file when SpringBoard crashes and then starts it in Safe Mode, boot after boot, until
++ * somebody dismisses it by touch. A crash of an earlier boot is no reason for this one: remove it. A crash in this boot
++ * still leads to Safe Mode. rodinsafemode=1 keeps the file.
++ */
++static void
++rodin_clear_safe_mode(void)
++{
++	extern int sweet_kernel_unlink(const char *path);
++	int keep = 0;
++
++	PE_parse_boot_argn("rodinsafemode", &keep, sizeof(keep));
++	if (keep) {
++		return;
++	}
++	int error = sweet_kernel_unlink("/private/var/mobile/.eksafemode");
++	printf("RODIN: ElleKit safe mode mark %s (rc=%d)\n",
++	    error == 0 ? "of an earlier boot removed" : (error == ENOENT ? "absent" : "not removed"), error);
++}
+ #endif
+ 
+ void
+@@ -1201,6 +1221,7 @@ bsd_init(void)
+ #endif
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	sweet_promote_staged_apps();
++	rodin_clear_safe_mode();
+ 	{
+ 		extern void rodin_audio_init(void);
+ 		rodin_audio_init();
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index e26d47f..b4ba706 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -8944,6 +8944,15 @@ sweet_kernel_rename(const char *from, const char *to)
+ 	           AT_FDCWD, CAST_USER_ADDR_T(to), UIO_SYSSPACE, VFS_RENAME_EXCL);
+ }
+ 
++int sweet_kernel_unlink(const char *path);
++
++/* bsd_init: remove one file by its kernel path. */
++int
++sweet_kernel_unlink(const char *path)
++{
++	return unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++
+ int sweet_kernel_rename_below(const char *dir, const char *rest, const char *suffix);
+ 
+ /*
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 4e6e69d..6771725 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -346,7 +346,12 @@ sweet_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
+ 	return (uint32_t)sweet_align_64(row);
+ }
+ 
+-/* Geometry from the creation properties (IOSurface.h keys). */
++/*
++ * Geometry from the creation properties (IOSurface.h keys).
++ * 0416: row bytes and offsets the creator gave are kept as given. 0413 rounded them up to 64 without telling anybody,
++ * and a creator that writes with its own stride (SpringBoard's LA08 pictures: 480 -> 512) drew them skewed. The GPU
++ * refuses an unaligned surface (RodinMali surfaceImport) and Metal copies it. Only our own defaults are aligned.
++ */
+ static IOReturn
+ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ {
+@@ -384,12 +389,6 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 	if (off64 > SWEET_SURFACE_SANITY_CAP) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	if (!hasClientAddr) {
+-		off64 = sweet_align_64(off64);
+-		if (off64 > SWEET_SURFACE_SANITY_CAP) {
+-			return kIOReturnBadArgument;
+-		}
+-	}
+ 	s->offset = (uint32_t)off64;
+ 
+ 	uint64_t minRow = (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement;
+@@ -400,11 +399,6 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 		bpr64 = sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement);
+ 	} else if ((!hasPlanes && bpr64 < minRow) || bpr64 > SWEET_SURFACE_SANITY_CAP) {
+ 		return kIOReturnBadArgument;
+-	} else if (!hasClientAddr) {
+-		bpr64 = sweet_align_64(bpr64);
+-		if (bpr64 > SWEET_SURFACE_SANITY_CAP) {
+-			return kIOReturnBadArgument;
+-		}
+ 	}
+ 	s->bytesPerRow = (uint32_t)bpr64;
+ 
+@@ -418,7 +412,6 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 	s->planeCount = 0;
+ 	if (hasPlanes) {
+ 		uint64_t next = off64;
+-		uint64_t prevEnd = off64;
+ 		if (planes->getCount() > SWEET_SURFACE_MAX_PLANES) {
+ 			return kIOReturnBadArgument;
+ 		}
+@@ -452,11 +445,6 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 				pbpr = sweet_row_bytes(p->width, p->elementWidth, p->bytesPerElement);
+ 			} else if (pbpr < pMinRow || pbpr > SWEET_SURFACE_SANITY_CAP) {
+ 				return kIOReturnBadArgument;
+-			} else if (!hasClientAddr) {
+-				pbpr = sweet_align_64(pbpr);
+-				if (pbpr > SWEET_SURFACE_SANITY_CAP) {
+-					return kIOReturnBadArgument;
+-				}
+ 			}
+ 			p->bytesPerRow = (uint32_t)pbpr;
+ 
+@@ -470,16 +458,6 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 			if (poff > SWEET_SURFACE_SANITY_CAP) {
+ 				return kIOReturnBadArgument;
+ 			}
+-			if (!hasClientAddr) {
+-				if (poff < prevEnd) {
+-					poff = prevEnd;
+-				}
+-				poff = sweet_align_64(poff);
+-				if (poff > SWEET_SURFACE_SANITY_CAP) {
+-					return kIOReturnBadArgument;
+-				}
+-			}
+-
+ 			uint64_t psize = sweet_dict_u64(pd, "IOSurfacePlaneSize", 0);
+ 			if (psize > SWEET_SURFACE_SANITY_CAP) {
+ 				return kIOReturnBadArgument;
+@@ -498,7 +476,6 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 			}
+ 			p->offset = (uint32_t)poff;
+ 			p->size = (uint32_t)psize;
+-			prevEnd = planeEnd;
+ 			next = round_page_64(planeEnd);
+ 			if (planeEnd > end) {
+ 				end = planeEnd;

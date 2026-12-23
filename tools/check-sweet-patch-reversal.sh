@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0418-rodin-cam-frames-in-memory.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0417-rodin-cam-power.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0416-rodin-touch-spi-safemode-surface-rows.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0415-rodin-cam-i2c-vufs18-dma36.patch"
@@ -679,3 +680,7 @@ strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F '
 git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0417-rodin-cam-power.patch"
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0417-rodin-cam-power.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN CAM: receiver %s: camsv' > /dev/null
+# 0418 counts a camera frame only when it is in memory, tries three places for it, and logs where it got stuck.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0418-rodin-cam-frames-in-memory.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0418-rodin-cam-frames-in-memory.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN CAM: next place: %s' > /dev/null

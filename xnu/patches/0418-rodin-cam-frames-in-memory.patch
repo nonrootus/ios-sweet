@@ -1,0 +1,553 @@
+diff --git a/bsd/dev/rodin_cam.c b/bsd/dev/rodin_cam.c
+index bffbbd3..f78e914 100644
+--- a/bsd/dev/rodin_cam.c
++++ b/bsd/dev/rodin_cam.c
+@@ -60,6 +60,7 @@
+ #include <vm/vm_kern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern void clean_dcache64(addr64_t addr, unsigned count, int phys);
+@@ -104,6 +105,17 @@ extern int rodin_pmic_cam_vufs18_enable(void);
+ #define SMI_SUBCOMM0_PA         0x1a005000u
+ #define SMI_SUBCOMM2_PA         0x1a006000u
+ #define SMI_VCORE_SUBCOMM_PA    0x1b804000u
++#define LARB0_PA                0x1440c000u     /* the display's port: read only, to compare */
++#define DISP_IOMMU_PA           0x1e816000u     /* read only */
++#define MDP_IOMMU_PA            0x1e81b000u     /* read only */
++
++/*
++ * The last 30 MiB of the bootloader's framebuffer (0xfcc20000 + 0x33d0000, reserved in the device tree). The panel shows
++ * only the first 13 MiB, and the boot stub's CPU mailbox in here is dead once XNU runs. Below 4 GiB, and the display
++ * already reads its neighbourhood by the same addresses, with or without address translation.
++ */
++#define PANEL_TAIL_PA           0xfe1f0000ull
++#define PANEL_TAIL_BUF          0x00f00000u     /* two of them, each exactly one 4096x3072 RAW10 frame */
+ 
+ /* Atomic GPIO SET/CLR offsets within 0x10005000 */
+ #define GPIO_DIR_SET(idx)       (0x004u + ((idx) * 0x10u))
+@@ -270,6 +282,28 @@ static vm_size_t raw_dma_bytes;
+ static unsigned raw_dma_count;
+ static unsigned cur_dma_idx;
+ 
++/* Where the frames may go. The first place that the receiver really writes to is kept */
++struct cam_place {
++	const char *name;
++	vm_offset_t va[2];
++	uint64_t pa[2];
++	vm_size_t bytes;
++	unsigned count;
++	bool cached;            /* a cacheable mapping: needs flushes */
++	bool translate;         /* leave the bus port's address translation on */
++};
++#define CAM_PLACES              3u
++static struct cam_place cam_places[CAM_PLACES];
++static unsigned cam_place_cur;
++static bool cam_place_good;             /* a frame was seen in memory there */
++static bool raw_dma_cached = true;
++static unsigned cam_done_empty;         /* frame ends without a write to memory, in a row */
++static unsigned cam_written_polls;
++static bool cam_fbc_wanted;
++static unsigned cam_raw_logs;
++static uint64_t cam_last_live_ns;
++static vm_offset_t mm_larb0, mm_iommu_disp, mm_iommu_mdp;
++
+ /* MMIO mappings */
+ static vm_offset_t mm_topck, mm_cksys2, mm_gpio, mm_perao, mm_vlpck, mm_pmif, mm_hfrpsys;
+ static vm_offset_t mm_iocfg_tr, mm_i2c2, mm_imp_en, mm_i2c7, mm_imp_s, mm_i2c8, mm_imp_e;
+@@ -1473,8 +1507,17 @@ cam_smi_common_setup(vm_offset_t comm)
+ 	cam_wr32(comm, 0x000u, 0u);
+ }
+ 
++/* MMU_EN is bit 0 of each port's register; the hardware comes up with it set (Android's trace reads 1 there) */
+ static void
+-cam_larb_bypass_iommu(vm_offset_t larb, unsigned nports)
++cam_larb_set_translation(vm_offset_t larb, unsigned nports, bool on)
++{
++	for (unsigned p = 0; p < nports; p++) {
++		cam_wr32(larb, 0x380u + p * 4u, on ? 1u : 0u);
++	}
++}
++
++static void
++cam_larb_setup(vm_offset_t larb, unsigned nports)
+ {
+ 	cam_wr32(larb, 0x024u, 0x00370223u);
+ 	cam_wr32(larb, 0x524u, 0x00370223u);
+@@ -1487,10 +1530,7 @@ cam_larb_bypass_iommu(vm_offset_t larb, unsigned nports)
+ 	for (unsigned p = 0; p < 3u; p++) {
+ 		cam_wr32(larb, 0x700u + p * 4u, 0x2u);
+ 	}
+-	/* Clear MMU_EN (bit 0) on every port -> physical DRAM < 4 GiB direct DMA */
+-	for (unsigned p = 0; p < nports; p++) {
+-		cam_wr32(larb, 0x380u + p * 4u, 0x00000000u);
+-	}
++	cam_larb_set_translation(larb, nports, cam_places[cam_place_cur].translate);
+ }
+ 
+ static bool
+@@ -1537,9 +1577,9 @@ cam_camsys_power_and_clks_on(void)
+ 	cam_smi_common_setup(mm_subcomm2);
+ 	cam_smi_common_setup(mm_vcore_subcomm);
+ 
+-	/* 4. Configure SMI_LARB13 & SMI_LARB14 for physical DRAM bypass (MMU_EN=0) */
+-	cam_larb_bypass_iommu(mm_larb13, 32u);
+-	cam_larb_bypass_iommu(mm_larb14, 32u);
++	/* 4. Bus ports of the receivers: 7 on LARB13, 6 on LARB14 */
++	cam_larb_setup(mm_larb13, 7u);
++	cam_larb_setup(mm_larb14, 6u);
+ 
+ 	/* 5. SENINF_TOP common clock & mux enable */
+ 	cam_wr32(mm_seninf, 0x0018u, 0x01000000u);
+@@ -1723,44 +1763,63 @@ cam_config_outmux0(uint32_t src_sel, uint32_t width, uint32_t height)
+ 
+ /* ---- ISP8 CAMSV1 Direct MMIO DMA Arming ---- */
+ 
++static size_t
++cam_sentinel_off(unsigned i, uint32_t frame_bytes)
++{
++	return i == 0u ? 256u : ((size_t)(frame_bytes / 4u) * i) & ~(size_t)63u;
++}
++
+ static void
+ cam_plant_dma_sentinels(unsigned buf_idx, uint32_t frame_bytes)
+ {
+ 	if (buf_idx >= raw_dma_count || frame_bytes < 4096u) {
+ 		return;
+ 	}
+-	volatile uint32_t *p0 = (volatile uint32_t *)(raw_dma_va[buf_idx] + 256u);
+-	volatile uint32_t *p1 = (volatile uint32_t *)(raw_dma_va[buf_idx] + (frame_bytes / 4u));
+-	volatile uint32_t *p2 = (volatile uint32_t *)(raw_dma_va[buf_idx] + (frame_bytes / 2u));
+-	volatile uint32_t *p3 = (volatile uint32_t *)(raw_dma_va[buf_idx] + ((frame_bytes * 3u) / 4u));
+-	*p0 = DMA_SENTINEL;
+-	*p1 = DMA_SENTINEL;
+-	*p2 = DMA_SENTINEL;
+-	*p3 = DMA_SENTINEL;
+-	clean_dcache64((addr64_t)(raw_dma_pa[buf_idx] + 256u), 64u, TRUE);
+-	clean_dcache64((addr64_t)(raw_dma_pa[buf_idx] + (frame_bytes / 4u)), 64u, TRUE);
+-	clean_dcache64((addr64_t)(raw_dma_pa[buf_idx] + (frame_bytes / 2u)), 64u, TRUE);
+-	clean_dcache64((addr64_t)(raw_dma_pa[buf_idx] + ((frame_bytes * 3u) / 4u)), 64u, TRUE);
++	for (unsigned i = 0u; i < 4u; i++) {
++		size_t off = cam_sentinel_off(i, frame_bytes);
++		*(volatile uint32_t *)(raw_dma_va[buf_idx] + off) = DMA_SENTINEL;
++		if (raw_dma_cached) {
++			clean_dcache64((addr64_t)(raw_dma_pa[buf_idx] + off), 64u, TRUE);
++		}
++	}
++	__builtin_arm_dsb(0xf);
+ }
+ 
+-static bool
+-cam_check_dma_sentinels_overwritten(unsigned buf_idx, uint32_t frame_bytes)
++/* How many of the four marks the receiver has overwritten */
++static unsigned
++cam_sentinels_overwritten(unsigned buf_idx, uint32_t frame_bytes)
+ {
++	unsigned changed = 0u;
+ 	if (buf_idx >= raw_dma_count || frame_bytes < 4096u) {
+-		return false;
++		return 0u;
+ 	}
+-	flush_dcache64((addr64_t)(raw_dma_pa[buf_idx] + 256u), 64u, TRUE);
+-	flush_dcache64((addr64_t)(raw_dma_pa[buf_idx] + (frame_bytes / 4u)), 64u, TRUE);
+-	flush_dcache64((addr64_t)(raw_dma_pa[buf_idx] + (frame_bytes / 2u)), 64u, TRUE);
+-	flush_dcache64((addr64_t)(raw_dma_pa[buf_idx] + ((frame_bytes * 3u) / 4u)), 64u, TRUE);
++	for (unsigned i = 0u; i < 4u; i++) {
++		size_t off = cam_sentinel_off(i, frame_bytes);
++		if (raw_dma_cached) {
++			flush_dcache64((addr64_t)(raw_dma_pa[buf_idx] + off), 64u, TRUE);
++		}
++		changed += *(const volatile uint32_t *)(raw_dma_va[buf_idx] + off) != DMA_SENTINEL;
++	}
++	return changed;
++}
+ 
+-	uint32_t v0 = *(const volatile uint32_t *)(raw_dma_va[buf_idx] + 256u);
+-	uint32_t v1 = *(const volatile uint32_t *)(raw_dma_va[buf_idx] + (frame_bytes / 4u));
+-	uint32_t v2 = *(const volatile uint32_t *)(raw_dma_va[buf_idx] + (frame_bytes / 2u));
+-	uint32_t v3 = *(const volatile uint32_t *)(raw_dma_va[buf_idx] + ((frame_bytes * 3u) / 4u));
+-	unsigned changed = (v0 != DMA_SENTINEL) + (v1 != DMA_SENTINEL) +
+-	    (v2 != DMA_SENTINEL) + (v3 != DMA_SENTINEL);
+-	return changed >= 3u;
++/* Take the raw buffers of place n; false when it has none that fit */
++static bool
++cam_use_place(unsigned n, uint32_t frame_bytes)
++{
++	if (n >= CAM_PLACES || cam_places[n].count == 0u || cam_places[n].bytes < frame_bytes) {
++		return false;
++	}
++	const struct cam_place *pl = &cam_places[n];
++	for (unsigned b = 0u; b < 2u; b++) {
++		raw_dma_va[b] = pl->va[b];
++		raw_dma_pa[b] = pl->pa[b];
++	}
++	raw_dma_bytes = pl->bytes;
++	raw_dma_count = pl->count;
++	raw_dma_cached = pl->cached;
++	cam_place_cur = n;
++	return true;
+ }
+ 
+ static void
+@@ -1827,6 +1886,10 @@ cam_camsv1_arm_and_start(uint32_t width, uint32_t height, uint32_t stride, uint3
+ 	cam_camsv1_stop_and_reset();
+ 
+ 	cur_dma_idx = 0u;
++	cam_done_empty = 0u;
++	cam_written_polls = 0u;
++	cam_raw_logs = 0u;
++	cam_fbc_wanted = use_fbc;
+ 	cam_plant_dma_sentinels(0u, frame_bytes);
+ 	if (raw_dma_count > 1u) {
+ 		cam_plant_dma_sentinels(1u, frame_bytes);
+@@ -1930,12 +1993,28 @@ cam_camsv1_arm_and_start(uint32_t width, uint32_t height, uint32_t stride, uint3
+ 	cam_wr32(mm_camsv1, SV_VF_CON, 0x01u);          /* VFDATA_EN */
+ }
+ 
++/* The place in use if it fits, else the first one that does */
++static bool
++cam_pick_place(uint32_t frame_bytes)
++{
++	cam_last_live_ns = 0u;
++	if (cam_use_place(cam_place_cur, frame_bytes)) {
++		return true;
++	}
++	for (unsigned n = 0u; n < CAM_PLACES; n++) {
++		if (cam_use_place(n, frame_bytes)) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ /* ---- Complete Pipeline Bring-Up per Source Mode ---- */
+ 
+ static bool
+ cam_start_sc820cs_pipeline(void)
+ {
+-	if (raw_dma_count == 0 || raw_dma_bytes < SC820CS_RAW_BYTES) {
++	if (!cam_pick_place(SC820CS_RAW_BYTES)) {
+ 		return false;
+ 	}
+ 	cam_imx882_power_off();
+@@ -1985,7 +2064,7 @@ cam_start_sc820cs_pipeline(void)
+ static bool
+ cam_start_imx882_pipeline(void)
+ {
+-	if (raw_dma_count == 0 || raw_dma_bytes < IMX882_RAW_BYTES) {
++	if (!cam_pick_place(IMX882_RAW_BYTES)) {
+ 		return false;
+ 	}
+ 	cam_sc820cs_power_off();
+@@ -2037,7 +2116,7 @@ cam_start_imx882_pipeline(void)
+ static bool
+ cam_start_tpg_pipeline(void)
+ {
+-	if (raw_dma_count == 0 || raw_dma_bytes < TPG_RAW_BYTES) {
++	if (!cam_pick_place(TPG_RAW_BYTES)) {
+ 		return false;
+ 	}
+ 	cam_sc820cs_power_off();
+@@ -2082,12 +2161,12 @@ cam_snapshot_hw_regs(void)
+ 	if (!mm_ready || !cam_hw_powered) {
+ 		return;
+ 	}
+-	cam_wr32(mm_camsv1, SV_TAG_R_SEL, 1u);
++	cam_wr32(mm_camsv1, SV_INNER_OFF + SV_TAG_R_SEL, (1u << 22) | (1u << 27));     /* tag 1, as the vendor's dump does */
+ 	last_camsv_done  = cam_rd32(mm_camsv1, SV_DONE_STATUS);
+ 	last_camsv_err   = cam_rd32(mm_camsv1, SV_INNER_OFF + SV_ERR_STATUS);
+ 	last_camsv_sof   = cam_rd32(mm_camsv1, SV_SOF_STATUS);
+ 	last_camsv_fbc   = cam_rd32(mm_camsv1, SV_FBC1_TAG(1u));
+-	last_camsv_frmsz = cam_rd32(mm_camsv1, SV_FRMSIZE_ST);
++	last_camsv_frmsz = cam_rd32(mm_camsv1, SV_INNER_OFF + SV_FRMSIZE_ST);
+ 	last_outmux_st   = cam_rd32(mm_outmux0, 0x044u);
+ 	if (cam_hw_active_src == RODIN_CAM_SOURCE_SC820CS) {
+ 		last_csi_st = cam_rd32(mm_csi4, 0x50c8u);
+@@ -2136,11 +2215,27 @@ cam_poll_dma_frame(unsigned *out_buf_idx)
+ 		cam_fbc_enabled = false;
+ 	}
+ 
++	/*
++	 * The receiver reports the end of a frame even when nothing reached memory (xnu179c: a black picture), so only
++	 * overwritten marks make a frame, and all four of them: a frame joined midway lacks its top. The last mark lies
++	 * at 3/4, so wait for the end of the frame, or for three more polls.
++	 */
+ 	unsigned ready_idx = cur_dma_idx;
+-	bool sentinel_hit = cam_check_dma_sentinels_overwritten(ready_idx, cam_raw_frame_bytes);
+-	if (done == 0u && !sentinel_hit) {
++	unsigned written = cam_sentinels_overwritten(ready_idx, cam_raw_frame_bytes);
++	if (written < 4u) {
++		if (done != 0u) {
++			cam_done_empty++;
++		}
+ 		return false;
+ 	}
++	if (done == 0u && cam_written_polls < 3u) {
++		cam_written_polls++;
++		return false;
++	}
++	cam_done_empty = 0u;
++	cam_written_polls = 0u;
++	cam_place_good = true;
++	cam_last_live_ns = cam_now_ns();
+ 
+ 	/* Rearm next ping-pong buffer & replenish FBC credit */
+ 	unsigned next_idx = (raw_dma_count > 1u) ? (ready_idx ^ 1u) : ready_idx;
+@@ -2173,8 +2268,13 @@ cam_sub_blc10(uint32_t raw10)
+ static void
+ cam_isp_process_raw10(unsigned dma_idx, uint8_t *dst_bgra)
+ {
++	/* Two sensor rows at a time go through here: the panel memory is mapped uncached, slow to read byte by byte */
++	static uint8_t line[2][IMX882_RAW_STRIDE] __attribute__((aligned(64)));
++
+ 	/* Invalidate CPU D-cache over non-coherent CAMSV1 DRAM buffer before reading */
+-	flush_dcache64((addr64_t)raw_dma_pa[dma_idx], cam_raw_frame_bytes, TRUE);
++	if (raw_dma_cached) {
++		flush_dcache64((addr64_t)raw_dma_pa[dma_idx], cam_raw_frame_bytes, TRUE);
++	}
+ 
+ 	const uint8_t *src_base = (const uint8_t *)raw_dma_va[dma_idx];
+ 	uint32_t *dst32 = (uint32_t *)dst_bgra;
+@@ -2188,8 +2288,10 @@ cam_isp_process_raw10(unsigned dma_idx, uint8_t *dst_bgra)
+ 
+ 	for (uint32_t oy = 0u; oy < RODIN_CAM_HEIGHT; oy++) {
+ 		uint32_t by = ((oy * half_h) / RODIN_CAM_HEIGHT) << 1;
+-		const uint8_t *row0 = src_base + (size_t)by * cam_raw_stride;
+-		const uint8_t *row1 = row0 + cam_raw_stride;
++		const uint8_t *row0 = line[0];
++		const uint8_t *row1 = line[1];
++		bcopy(src_base + (size_t)by * cam_raw_stride, line[0], cam_raw_stride);
++		bcopy(src_base + (size_t)(by + 1u) * cam_raw_stride, line[1], cam_raw_stride);
+ 		uint32_t *out_row = dst32 + (size_t)oy * RODIN_CAM_WIDTH;
+ 
+ 		for (uint32_t ox = 0u; ox < RODIN_CAM_WIDTH; ox++) {
+@@ -2497,20 +2599,6 @@ cam_publish_slot(uint32_t next_slot, uint32_t src_mode, uint32_t sensor_id, bool
+ 
+ /* ---- Background Capture & Hardware Bring-Up Worker Thread ---- */
+ 
+-static bool
+-cam_wait_initial_dma(uint32_t timeout_ms, unsigned *out_dma_idx)
+-{
+-	uint32_t waited = 0u;
+-	while (waited < timeout_ms) {
+-		if (cam_poll_dma_frame(out_dma_idx)) {
+-			return true;
+-		}
+-		cam_sleep_ms(5u);
+-		waited += 5u;
+-	}
+-	return cam_poll_dma_frame(out_dma_idx);
+-}
+-
+ static void
+ cam_log_hw_diagnostics(const char *reason)
+ {
+@@ -2525,6 +2613,120 @@ cam_log_hw_diagnostics(const char *reason)
+ 	    last_outmux_st, last_csi_st);
+ }
+ 
++/* What lies in a raw buffer: 16 x 12 groups of four pixels spread over the frame */
++static void
++cam_log_raw(unsigned idx, const char *why)
++{
++	uint32_t lo = 1023u, hi = 0u, sum = 0u, n = 0u, zero = 0u;
++	if (idx >= raw_dma_count || cam_raw_h < 12u || cam_raw_w < 64u) {
++		return;
++	}
++	for (uint32_t y = 0u; y < 12u; y++) {
++		const size_t row = ((size_t)(y * 2u + 1u) * cam_raw_h / 24u) * cam_raw_stride;
++		for (uint32_t x = 0u; x < 16u; x++) {
++			const size_t off = row + ((size_t)(x * 2u + 1u) * (cam_raw_w / 4u) / 32u) * 5u;
++			const volatile uint8_t *g = (const volatile uint8_t *)(raw_dma_va[idx] + off);
++			const uint32_t low = g[4];
++			for (uint32_t k = 0u; k < 4u; k++) {
++				const uint32_t v = ((uint32_t)g[k] << 2) | ((low >> (k * 2u)) & 3u);
++				lo = v < lo ? v : lo;
++				hi = v > hi ? v : hi;
++				sum += v;
++				zero += v == 0u;
++				n++;
++			}
++		}
++	}
++	const volatile uint8_t *m = (const volatile uint8_t *)(raw_dma_va[idx] + (size_t)(cam_raw_h / 2u) * cam_raw_stride);
++	printf("RODIN CAM: raw (%s, %s, buffer %u): min %u max %u mean %u, %u of %u zero, middle row %02x %02x %02x %02x %02x "
++	    "%02x %02x %02x; shutter %u gain %u luma %u\n", why, cam_places[cam_place_cur].name, idx, lo, hi, sum / n, zero, n,
++	    m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], ae_shutter, ae_gain, last_avg_luma);
++}
++
++static void
++cam_log_iommu(const char *name, vm_offset_t *mm, uint32_t pa)
++{
++	if (*mm == 0) {
++		*mm = ml_io_map(pa, 0x1000u);
++	}
++	if (*mm == 0) {
++		return;
++	}
++	printf("RODIN CAM: %s iommu: table 0x%08x ctrl 0x%08x int 0x%08x 0x%08x faults 0x%08x 0x%08x walk 0x%08x, "
++	    "va/pa 0x%08x 0x%08x / 0x%08x 0x%08x, id 0x%08x 0x%08x\n", name, cam_rd32(*mm, 0x000u), cam_rd32(*mm, 0x110u),
++	    cam_rd32(*mm, 0x120u), cam_rd32(*mm, 0x124u), cam_rd32(*mm, 0x130u), cam_rd32(*mm, 0x134u),
++	    cam_rd32(*mm, 0x138u), cam_rd32(*mm, 0x13cu), cam_rd32(*mm, 0x140u), cam_rd32(*mm, 0x144u),
++	    cam_rd32(*mm, 0x148u), cam_rd32(*mm, 0x150u), cam_rd32(*mm, 0x154u));
++}
++
++/* The way from the receiver to memory, printed when frames end but do not arrive */
++static void
++cam_log_path(void)
++{
++	static const uint32_t sel[] = { 0x00010001u, 0x00010003u, 0x00010005u, 0x00010009u, 0x0001000fu,
++		                        0x0001010bu, 0x0001010cu, 0x0001010eu, 0x0001090eu };
++	uint32_t dbg[sizeof(sel) / sizeof(sel[0])];
++	for (unsigned i = 0u; i < sizeof(sel) / sizeof(sel[0]); i++) {
++		cam_wr32(mm_camsv1, SV_DMA_OFF + 0x090u, sel[i]);
++		dbg[i] = cam_rd32(mm_camsv1, SV_DMA_OFF + 0x094u);
++	}
++	printf("RODIN CAM: writer: enable 0x%x tag1 addr 0x%x_%08x basic 0x%08x format 0x%x grab 0x%08x 0x%08x, "
++	    "debug %x %x %x %x %x %x %x %x %x\n",
++	    cam_rd32(mm_camsv1, SV_INNER_OFF + SV_DMA_EN_IMG),
++	    cam_rd32(mm_camsv1, SV_INNER_OFF + SV_DMA_OFF + SVDMA_BASE_MSB(1u)),
++	    cam_rd32(mm_camsv1, SV_INNER_OFF + SV_DMA_OFF + SVDMA_BASE_ADDR(1u)),
++	    cam_rd32(mm_camsv1, SV_INNER_OFF + SV_DMA_OFF + SVDMA_BASIC(1u)),
++	    cam_rd32(mm_camsv1, SV_INNER_OFF + SV_FORMAT_TAG(1u)),
++	    cam_rd32(mm_camsv1, SV_INNER_OFF + SV_GRAB_PXL_TAG(1u)),
++	    cam_rd32(mm_camsv1, SV_INNER_OFF + SV_GRAB_LIN_TAG(1u)),
++	    dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], dbg[6], dbg[7], dbg[8]);
++	if (mm_larb0 == 0) {
++		mm_larb0 = ml_io_map(LARB0_PA, 0x1000u);
++	}
++	printf("RODIN CAM: ports: larb14 %x %x %x %x %x %x (secure %x %x), larb13 %x %x, display larb0 %x %x\n",
++	    cam_rd32(mm_larb14, 0x380u), cam_rd32(mm_larb14, 0x384u), cam_rd32(mm_larb14, 0x388u),
++	    cam_rd32(mm_larb14, 0x38cu), cam_rd32(mm_larb14, 0x390u), cam_rd32(mm_larb14, 0x394u),
++	    cam_rd32(mm_larb14, 0xf80u), cam_rd32(mm_larb14, 0xf84u),
++	    cam_rd32(mm_larb13, 0x380u), cam_rd32(mm_larb13, 0x384u),
++	    mm_larb0 ? cam_rd32(mm_larb0, 0x380u) : 0xffffffffu, mm_larb0 ? cam_rd32(mm_larb0, 0x384u) : 0xffffffffu);
++	cam_log_iommu("display", &mm_iommu_disp, DISP_IOMMU_PA);
++	cam_log_iommu("mdp", &mm_iommu_mdp, MDP_IOMMU_PA);
++}
++
++/*
++ * Wait for the first frame that is really in memory. When frames end and nothing arrives, try the next place:
++ * the running sensor only needs the receiver armed again.
++ */
++static bool
++cam_wait_initial_dma(uint32_t timeout_ms, unsigned *out_dma_idx)
++{
++	for (unsigned tried = 0u; tried < CAM_PLACES; tried++) {
++		for (uint32_t waited = 0u; waited <= timeout_ms && cam_done_empty < 3u; waited += 5u) {
++			if (cam_poll_dma_frame(out_dma_idx)) {
++				return true;
++			}
++			cam_sleep_ms(5u);
++		}
++		if (cam_done_empty == 0u) {
++			return false;   /* no frame ends at all: the sensor or the link, not the memory */
++		}
++		cam_log_hw_diagnostics("frames end but none is in memory");
++		cam_log_raw(cur_dma_idx, "not written");
++		cam_log_path();
++		unsigned next = cam_place_cur;
++		do {
++			next = (next + 1u) % CAM_PLACES;
++		} while (next != cam_place_cur && !cam_use_place(next, cam_raw_frame_bytes));
++		cam_place_good = false;
++		cam_larb_set_translation(mm_larb14, 6u, cam_places[cam_place_cur].translate);
++		printf("RODIN CAM: next place: %s at 0x%llx, translation %s, port reads 0x%x\n", cam_places[cam_place_cur].name,
++		    (unsigned long long)raw_dma_pa[0], cam_places[cam_place_cur].translate ? "on" : "off",
++		    cam_rd32(mm_larb14, 0x384u));
++		cam_camsv1_arm_and_start(cam_raw_w, cam_raw_h, cam_raw_stride, cam_raw_frame_bytes, cam_fbc_wanted);
++	}
++	return false;
++}
++
+ static void
+ rodin_cam_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -2592,7 +2794,7 @@ rodin_cam_thread(__unused void *arg, __unused wait_result_t wr)
+ 				/* Try Primary #1: SC820CS (4-lane D-PHY), then Primary #2: IMX882 (3-trio C-PHY) */
+ 				if (cam_start_sc820cs_pipeline() && cam_wait_initial_dma(120u, &first_dma)) {
+ 					dma_live = true;
+-				} else if (cam_start_imx882_pipeline() && cam_wait_initial_dma(125u, &first_dma)) {
++				} else if (cam_start_imx882_pipeline() && cam_wait_initial_dma(400u, &first_dma)) {
+ 					dma_live = true;
+ 				}
+ 			} else if (mm_ready && mode_want == (int)RODIN_CAM_MODE_IMX882) {
+@@ -2619,10 +2821,12 @@ rodin_cam_thread(__unused void *arg, __unused wait_result_t wr)
+ 				uint32_t next_slot = (__atomic_load_n(&cam_shm->hdr.active_slot, __ATOMIC_RELAXED) ^ 1u) & 1u;
+ 				uint32_t sid = (cam_hw_active_src == RODIN_CAM_SOURCE_IMX882) ? RODIN_CAM_ID_IMX882 :
+ 				    ((cam_hw_active_src == RODIN_CAM_SOURCE_SC820CS) ? RODIN_CAM_ID_SC820CS : 0u);
++				cam_log_raw(first_dma, "first frame");
+ 				cam_isp_process_raw10(first_dma, cam_shm->slots[next_slot]);
+ 				cam_publish_slot(next_slot, cam_hw_active_src, sid, true, measured_fps_x10);
+-				printf("RODIN CAM: live CAMSV1 DMA streaming active (src=%u sensor=0x%04x %ux%u)\n",
+-				    cam_hw_active_src, sid, cam_raw_w, cam_raw_h);
++				printf("RODIN CAM: live CAMSV1 DMA streaming active (src=%u sensor=0x%04x %ux%u) into %s at 0x%llx, "
++				    "port 0x%x\n", cam_hw_active_src, sid, cam_raw_w, cam_raw_h, cam_places[cam_place_cur].name,
++				    (unsigned long long)raw_dma_pa[0], cam_rd32(mm_larb14, 0x384u));
+ 			} else if (mode_want != (int)RODIN_CAM_MODE_SW_SYNTH && !cam_fallback_logged) {
+ 				cam_fallback_logged = true;
+ 				cam_log_hw_diagnostics("0 CAMSV1 DMA frames in 250 ms -> engaging 30 fps live viewfinder fallback");
+@@ -2652,10 +2856,25 @@ rodin_cam_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (got_hw) {
+ 			uint32_t sid = (cam_hw_active_src == RODIN_CAM_SOURCE_IMX882) ? RODIN_CAM_ID_IMX882 :
+ 			    ((cam_hw_active_src == RODIN_CAM_SOURCE_SC820CS) ? RODIN_CAM_ID_SC820CS : 0u);
++			if (++cam_raw_logs == 8u || (cam_raw_logs % 300u) == 0u) {
++				cam_snapshot_hw_regs();
++				cam_log_raw(dma_idx, cam_raw_logs == 8u ? "frame 8" : "running");
++				printf("RODIN CAM: receiver: done 0x%x err 0x%x fbc 0x%x size 0x%x, sensor frame %u\n", last_camsv_done,
++				    last_camsv_err, last_camsv_fbc, last_camsv_frmsz, last_imx_frm_cnt);
++			}
+ 			cam_isp_process_raw10(dma_idx, cam_shm->slots[next_slot]);
+ 			cam_publish_slot(next_slot, cam_hw_active_src, sid, true, measured_fps_x10);
+ 			cam_update_sensor_ae(cam_shm->hdr.frames_ok);
++		} else if (mode_want != (int)RODIN_CAM_MODE_SW_SYNTH && cam_place_good && cam_hw_active_src != 0u &&
++		    cam_now_ns() - cam_last_live_ns < 1000000000ULL) {
++			/* Between two frames of a live sensor: keep the last picture instead of the test card */
++			continue;
+ 		} else {
++			if (cam_hw_active_src != 0u && cam_place_good && cam_last_live_ns != 0u && !cam_fallback_logged) {
++				cam_fallback_logged = true;
++				cam_log_hw_diagnostics("the live sensor stopped sending frames");
++				cam_log_path();
++			}
+ 			if ((cam_shm->hdr.seq & 15u) == 0u) {
+ 				cam_snapshot_hw_regs();
+ 			}
+@@ -2957,6 +3176,35 @@ cam_alloc_dma_buffers(void)
+ 		}
+ 	}
+ 
++	struct cam_place *heap = &cam_places[2];
++	heap->name = "kernel memory";
++	heap->cached = true;
++	heap->bytes = raw_dma_bytes;
++	heap->count = raw_dma_count;
++	for (unsigned b = 0u; b < 2u; b++) {
++		heap->va[b] = raw_dma_va[b];
++		heap->pa[b] = raw_dma_pa[b];
++	}
++	const vm_offset_t tail = ml_io_map_wcomb((vm_offset_t)PANEL_TAIL_PA, 2u * PANEL_TAIL_BUF);
++	if (tail != 0) {
++		for (volatile uint64_t *q = (volatile uint64_t *)tail; q < (volatile uint64_t *)(tail + 2u * PANEL_TAIL_BUF); q++) {
++			*q = 0u;
++		}
++		for (unsigned n = 0u; n < 2u; n++) {
++			cam_places[n].name = n == 0u ? "panel memory" : "panel memory, translated";
++			cam_places[n].translate = n == 1u;
++			cam_places[n].bytes = PANEL_TAIL_BUF;
++			cam_places[n].count = 2u;
++			for (unsigned b = 0u; b < 2u; b++) {
++				cam_places[n].va[b] = tail + b * PANEL_TAIL_BUF;
++				cam_places[n].pa[b] = PANEL_TAIL_PA + b * PANEL_TAIL_BUF;
++			}
++		}
++		(void)cam_use_place(0u, 0u);
++	} else {
++		(void)cam_use_place(2u, 0u);
++	}
++
+ 	/* Populate initial shared header & initial valid 640x480 BGRA8888 frame in slot 0 */
+ 	cam_shm->hdr.magic           = RODIN_CAM_MAGIC;
+ 	cam_shm->hdr.version         = RODIN_CAM_VERSION;

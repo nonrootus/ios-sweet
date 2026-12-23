@@ -3624,6 +3624,49 @@ hook_photo_capture(id self, SEL _cmd, id settings, id delegate)
 	dispatch_async_f(dispatch_get_main_queue(), ctx, rodin_deliver_photo_on_main);
 }
 
+/*
+ * ---- AVCaptureMovieFileOutput ----
+ * There is no recorder behind the stand-in session yet. Apple's own start method looks for its real connections and
+ * raises an exception without them, which closes the app. Tell the delegate that the recording failed instead.
+ */
+struct rodin_movie_cb_ctx {
+	id output;
+	id delegate;
+	id url;
+};
+
+static void
+rodin_deliver_movie_failure(void *p)
+{
+	struct rodin_movie_cb_ctx *ctx = (struct rodin_movie_cb_ctx *)p;
+	SEL s_fin = sel_registerName("captureOutput:didFinishRecordingToOutputFileAtURL:fromConnections:error:");
+	Class errCls = objc_getClass("NSError");
+
+	if (errCls && msg_responds(ctx->delegate, s_fin)) {
+		id err = ((id (*)(id, SEL, id, long, id))objc_msgSend)((id)errCls,
+		    sel_registerName("errorWithDomain:code:userInfo:"), (id)CFSTR("AVFoundationErrorDomain"), -11800L, nil);
+		((void (*)(id, SEL, id, id, id, id))objc_msgSend)(ctx->delegate, s_fin, ctx->output, ctx->url,
+		    hook_output_connections(ctx->output, sel_registerName("connections")), err);
+	}
+	msg_void_0(ctx->url, "release");
+	msg_void_0(ctx->delegate, "release");
+	msg_void_0(ctx->output, "release");
+	free(ctx);
+}
+
+static void
+hook_movie_start(id self, SEL _cmd, id url, id delegate)
+{
+	(void)_cmd;
+	rodin_cam_log("RODIN CAM [%s]: recording is not supported yet: reported as failed", getprogname());
+	struct rodin_movie_cb_ctx *ctx = delegate ? (struct rodin_movie_cb_ctx *)calloc(1, sizeof(*ctx)) : NULL;
+	if (!ctx) return;
+	ctx->output = msg_id_0(self, "retain");
+	ctx->delegate = msg_id_0(delegate, "retain");
+	ctx->url = msg_id_0(url, "retain");
+	dispatch_async_f(dispatch_get_main_queue(), ctx, rodin_deliver_movie_failure);
+}
+
 static id
 hook_photo_flash_modes(id self, SEL _cmd)
 {
@@ -4430,6 +4473,13 @@ rodin_cam_reassert_hooks(void)
 		rodin_swizzle_inst(poutCls, "setLivePhotoCaptureEnabled:", (IMP)rodin_ret_noop_bool, "v@:B", NULL);
 		rodin_swizzle_inst(poutCls, "isDepthDataDeliverySupported", (IMP)rodin_ret_no, "B@:", NULL);
 		rodin_swizzle_inst(poutCls, "isPortraitEffectsMatteDeliverySupported", (IMP)rodin_ret_no, "B@:", NULL);
+	}
+
+	Class moutCls = objc_lookUpClass("AVCaptureMovieFileOutput");
+	if (moutCls) {
+		rodin_swizzle_inst(moutCls, "startRecordingToOutputFileURL:recordingDelegate:", (IMP)hook_movie_start, "v@:@@", NULL);
+		rodin_swizzle_inst(moutCls, "stopRecording", (IMP)rodin_ret_noop, "v@:", NULL);
+		rodin_swizzle_inst(moutCls, "isRecording", (IMP)rodin_ret_no, "B@:", NULL);
 	}
 
 	Class soutCls = objc_lookUpClass("AVCaptureStillImageOutput");

@@ -4544,6 +4544,38 @@ rodin_on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
 	}
 }
 
+/*
+ * An uncaught exception ends the app without a trace in the log. Hand its name, reason and where it was thrown to the
+ * kernel as the exit reason: the kernel's CRASH line prints it.
+ */
+extern void abort_with_reason(uint32_t reason_namespace, uint64_t reason_code, const char *reason_string,
+    uint64_t reason_flags) __attribute__((noreturn));
+
+static const char *
+rodin_utf8(id str)
+{
+	SEL s = sel_registerName("UTF8String");
+	const char *c = msg_responds(str, s) ? ((const char *(*)(id, SEL))objc_msgSend)(str, s) : NULL;
+	return c ? c : "?";
+}
+
+static void
+rodin_uncaught_exception(id e)
+{
+	char buf[960];
+	int n = snprintf(buf, sizeof(buf), "%.80s: %.480s | thrown at", rodin_utf8(msg_id_0(e, "name")),
+	    rodin_utf8(msg_id_0(e, "reason")));
+	id at = msg_id_0(e, "callStackReturnAddresses");
+	unsigned long count = at ? ((unsigned long (*)(id, SEL))objc_msgSend)(at, sel_registerName("count")) : 0;
+	for (unsigned long i = 0; i < count && i < 18 && n > 0 && n < (int)sizeof(buf) - 24; i++) {
+		id num = ((id (*)(id, SEL, unsigned long))objc_msgSend)(at, sel_registerName("objectAtIndex:"), i);
+		n += snprintf(buf + n, sizeof(buf) - (size_t)n, " 0x%llx",
+		    ((unsigned long long (*)(id, SEL))objc_msgSend)(num, sel_registerName("unsignedLongLongValue")));
+	}
+	rodin_cam_log("RODIN CAM [%s]: %s", getprogname(), buf);
+	abort_with_reason(18 /* OS_REASON_LIBSYSTEM */, 0x524f44u, buf, 0);
+}
+
 __attribute__((constructor)) static void
 rodin_cam_ios_ctor(void)
 {
@@ -4557,5 +4589,11 @@ rodin_cam_ios_ctor(void)
 
 	rodin_cam_reassert_hooks();
 	dispatch_async_f(dispatch_get_main_queue(), NULL, rodin_reassert_async);
+	if (strcmp(getprogname(), "Camera") == 0) {
+		void (*set)(void (*)(id)) = (void (*)(void (*)(id)))dlsym(RTLD_DEFAULT, "NSSetUncaughtExceptionHandler");
+		if (set) {
+			set(rodin_uncaught_exception);
+		}
+	}
 	rodin_cam_log("RODIN CAM [%s]: in-process iOS 16 camera stack active", getprogname());
 }

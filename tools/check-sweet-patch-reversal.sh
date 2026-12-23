@@ -5,6 +5,7 @@ set -e
 : "${GITHUB_WORKSPACE:?}"
 # 0384 touches lines of many earlier patches (rodin_input.c, the file lists): every older patch is checked with
 # 0384 taken back; it is put again and checked at the end.
+git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0417-rodin-cam-power.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0416-rodin-touch-spi-safemode-surface-rows.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0415-rodin-cam-i2c-vufs18-dma36.patch"
 git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/xnu/patches/0414-rodin-imu-keep-iomap.patch"
@@ -674,3 +675,7 @@ git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0416-rodin-touch-spi-safemod
 git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0416-rodin-touch-spi-safemode-surface-rows.patch"
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN TOUCH: IC info try %d at %u MHz' > /dev/null
 strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN: ElleKit safe mode mark' > /dev/null
+# 0417 powers the camera's receiver through the right controller (0x1163e000), releases its bus protection and gives its clocks a parent.
+git -C dxb/xnu apply "$GITHUB_WORKSPACE/xnu/patches/0417-rodin-cam-power.patch"
+git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/xnu/patches/0417-rodin-cam-power.patch"
+strings dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -F 'RODIN CAM: receiver %s: camsv' > /dev/null

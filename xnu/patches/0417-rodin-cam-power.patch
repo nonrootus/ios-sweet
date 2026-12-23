@@ -1,0 +1,462 @@
+diff --git a/bsd/dev/rodin_cam.c b/bsd/dev/rodin_cam.c
+index 4927276..bffbbd3 100644
+--- a/bsd/dev/rodin_cam.c
++++ b/bsd/dev/rodin_cam.c
+@@ -9,7 +9,7 @@
+  *     WL2866D camera LDO PMIC (I2C7 @ 0x11f01000, slave 0x28),
+  *     GPIO LDO enables (121, 116, 124) & sensor resets (115, 117),
+  *     VLP_CKSYS 24 MHz MCLKs (vlp_camtg2_sel GPIO 125, vlp_camtg6_sel GPIO 129),
+- *     HFRPSYS (0x1ec3b000) CAM_VCORE/CAM_MAIN/CAM_SUBA/CAM_SUBB/CAM_CCU/CSI_RX,
++ *     HFRPSYS (0x1163e000) CAM_VCORE/CAM_MAIN/CSI_RX and their bus protection (0x1002c000),
+  *     CKSYS2 (0x10000800), CAMVCORE (0x1b805000), CAMSYS_MAIN (0x1a000000),
+  *     SMI_LARB13 (0x1a001000) & SMI_LARB14 (0x1a002000) with MMU_EN=0 physical DRAM bypass.
+  *   - Sensors:
+@@ -95,7 +95,15 @@ extern int rodin_pmic_cam_vufs18_enable(void);
+ #define CAMVCORE_PA             0x1b805000u
+ #define VLP_CK_PA               0x1c013000u
+ #define PMIF_PA                 0x1cc04000u
+-#define HFRPSYS_PA              0x1ec3b000u
++#define HFRPSYS_PA              0x1163e000u
++#define MM_HWV_PA               0x1163a000u     /* voter served by the VCP coprocessor */
++#define IFRBUS_PA               0x1002c000u
++#define APMIXED_PA              0x1000c000u
++#define VLP_AO_PA               0x1c000000u
++#define SPM_PA                  0x1c001000u
++#define SMI_SUBCOMM0_PA         0x1a005000u
++#define SMI_SUBCOMM2_PA         0x1a006000u
++#define SMI_VCORE_SUBCOMM_PA    0x1b804000u
+ 
+ /* Atomic GPIO SET/CLR offsets within 0x10005000 */
+ #define GPIO_DIR_SET(idx)       (0x004u + ((idx) * 0x10u))
+@@ -267,6 +275,8 @@ static vm_offset_t mm_topck, mm_cksys2, mm_gpio, mm_perao, mm_vlpck, mm_pmif, mm
+ static vm_offset_t mm_iocfg_tr, mm_i2c2, mm_imp_en, mm_i2c7, mm_imp_s, mm_i2c8, mm_imp_e;
+ static vm_offset_t mm_csi2, mm_csi4, mm_camvcore, mm_cammain, mm_larb13, mm_larb14;
+ static vm_offset_t mm_outmux0, mm_seninf, mm_camsv1;
++static vm_offset_t mm_mmhwv, mm_ifrbus, mm_apmixed, mm_vlpao, mm_spm;
++static vm_offset_t mm_subcomm0, mm_subcomm2, mm_vcore_subcomm;
+ static bool mm_ready;
+ 
+ /* Runtime state */
+@@ -277,6 +287,8 @@ static bool cam_client_open;
+ static bool cam_stream_enabled;
+ static uint64_t cam_last_close_ns;
+ static bool cam_hw_powered;
++static bool cam_power_logged;
++static bool cam_alive_logged;
+ static uint32_t cam_hw_active_src;      /* 1=imx882, 2=sc820cs, 3=tpg, 0=none */
+ static uint32_t cam_raw_w, cam_raw_h, cam_raw_stride, cam_raw_frame_bytes;
+ static bool cam_fbc_enabled;
+@@ -854,11 +866,21 @@ cam_map_mmio(void)
+ 	mm_outmux0  = ml_io_map(OUTMUX0_PA,  OUTMUX0_SIZE);
+ 	mm_seninf   = ml_io_map(SENINF_PA,   SENINF_SIZE);
+ 	mm_camsv1   = ml_io_map(CAMSV1_PA,   CAMSV1_SIZE);
++	mm_mmhwv    = ml_io_map(MM_HWV_PA,   0x2000u);
++	mm_ifrbus   = ml_io_map(IFRBUS_PA,   0x1000u);
++	mm_apmixed  = ml_io_map(APMIXED_PA,  0x1000u);
++	mm_vlpao    = ml_io_map(VLP_AO_PA,   0x1000u);
++	mm_spm      = ml_io_map(SPM_PA,      0x1000u);
++	mm_subcomm0 = ml_io_map(SMI_SUBCOMM0_PA, 0x1000u);
++	mm_subcomm2 = ml_io_map(SMI_SUBCOMM2_PA, 0x1000u);
++	mm_vcore_subcomm = ml_io_map(SMI_VCORE_SUBCOMM_PA, 0x1000u);
+ 
+ 	if (!mm_topck || !mm_cksys2 || !mm_gpio || !mm_perao || !mm_vlpck || !mm_pmif ||
+ 	    !mm_hfrpsys || !mm_iocfg_tr || !mm_i2c2 || !mm_imp_en || !mm_i2c7 || !mm_imp_s ||
+ 	    !mm_i2c8 || !mm_imp_e || !mm_csi2 || !mm_csi4 || !mm_camvcore || !mm_cammain ||
+-	    !mm_larb13 || !mm_larb14 || !mm_outmux0 || !mm_seninf || !mm_camsv1) {
++	    !mm_larb13 || !mm_larb14 || !mm_outmux0 || !mm_seninf || !mm_camsv1 ||
++	    !mm_mmhwv || !mm_ifrbus || !mm_apmixed || !mm_vlpao || !mm_spm ||
++	    !mm_subcomm0 || !mm_subcomm2 || !mm_vcore_subcomm) {
+ 		printf("RODIN CAM: ml_io_map failed for one or more MMIO blocks\n");
+ 		return false;
+ 	}
+@@ -1231,61 +1253,224 @@ cam_imx882_power_off(void)
+ 	(void)cam_wl2866d_power(false);
+ }
+ 
+-/* ---- HFRPSYS Power Domains + CAMSYS_MAIN + SMI_LARB13/14 Physical Bypass ---- */
++/*
++ * ---- Camera power: MM_INFRA -> CAM_VCORE -> CAM_MAIN, CSI_RX ----
++ * After mtk-scpsys (scpsys_power_on) and mtk-scpsys-mt6899.c; the CPU sees the controller at 0x1163e000
++ * (the device tree node is named after the coprocessor's own address, 0x1ec3e000). CAMSV and OUTMUX need only these domains.
++ * Android asks the VCP coprocessor for CAM_VCORE through the voter at 0x1163a000. We do the same when VCP reports
++ * ready, otherwise the domain is switched by its own register. Every wait is bounded, and no camera register is
++ * touched unless all domains acknowledged.
++ */
++#define PD_RST_B                (1u << 0)
++#define PD_ISO                  (1u << 1)
++#define PD_ON                   (1u << 2)
++#define PD_ON_2ND               (1u << 3)
++#define PD_CLK_DIS              (1u << 4)
++#define PD_SRAM_PDN             (1u << 8)
++#define PD_SRAM_PDN_ACK         (1u << 12)
++#define PD_ACK                  (1u << 30)
++#define PD_ACK_2ND              (1u << 31)
++
++#define PD_CAM_MAIN             0xe7cu
++#define PD_CAM_VCORE            0xe80u
++#define PD_MM_INFRA             0xea8u
++#define PD_CSI_RX               0xeb4u
++
++#define HWV_CAM_VCORE           (1u << 1)
++#define HWV_MTCMOS_SET          0x0198u
++#define HWV_MTCMOS_CLR          0x019cu
++#define HWV_MTCMOS_EN           0x1410u
++#define HWV_MTCMOS_DONE         0x141cu
++#define HWV_MTCMOS_SET_STA      0x146cu
+ 
+-static void
+-cam_hfrpsys_domain_on(uint32_t off, bool csi_variant, bool ccu_variant)
++static bool
++cam_wait_bits(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, unsigned timeout_us)
+ {
+-	uint32_t cur = cam_rd32(mm_hfrpsys, off);
+-	if ((cur & 0xc0000000u) == 0xc0000000u && (cur & 0x0000100du) == 0x0000000du) {
+-		return;
+-	}
+-	if (csi_variant) {
+-		cam_wr32(mm_hfrpsys, off, 0x02f10016u);
+-		delay(25);
+-		cam_wr32(mm_hfrpsys, off, 0x02f1001eu);
+-		delay(25);
+-		cam_wr32(mm_hfrpsys, off, 0x02f1000eu);
+-		delay(5);
+-		cam_wr32(mm_hfrpsys, off, 0x02f1000cu);
+-		delay(5);
+-		cam_wr32(mm_hfrpsys, off, 0x02f1000du);
+-		delay(20);
+-		cam_wr32(mm_hfrpsys, off, 0xc2f1000du);
+-	} else if (ccu_variant) {
+-		cam_wr32(mm_hfrpsys, off, 0x0af11116u);
+-		delay(25);
+-		cam_wr32(mm_hfrpsys, off, 0x0af1111eu);
+-		delay(25);
+-		cam_wr32(mm_hfrpsys, off, 0x0af1110eu);
+-		delay(5);
+-		cam_wr32(mm_hfrpsys, off, 0x0af1110cu);
+-		delay(5);
+-		cam_wr32(mm_hfrpsys, off, 0x0af1110du);
+-		delay(15);
+-		cam_wr32(mm_hfrpsys, off, 0xc2f1110du);
++	for (unsigned t = 0; t <= timeout_us; t += 10u) {
++		if ((cam_rd32(base, off) & mask) == want) {
++			return true;
++		}
+ 		delay(10);
+-		cam_wr32(mm_hfrpsys, off, 0xc2f1100du);
+-	} else {
+-		cam_wr32(mm_hfrpsys, off, 0x02f11116u);
+-		delay(25);
+-		cam_wr32(mm_hfrpsys, off, 0x02f1111eu);
+-		delay(25);
+-		cam_wr32(mm_hfrpsys, off, 0x02f1110eu);
+-		delay(5);
+-		cam_wr32(mm_hfrpsys, off, 0x02f1110cu);
+-		delay(5);
+-		cam_wr32(mm_hfrpsys, off, 0x02f1110du);
+-		delay(20);
+-		cam_wr32(mm_hfrpsys, off, 0xc2f1100du);
+ 	}
+-	/* Bounded settle poll (never infinite spin) */
+-	for (unsigned i = 0; i < 60u; i++) {
+-		if ((cam_rd32(mm_hfrpsys, off) & 0xc0000000u) == 0xc0000000u) {
+-			break;
++	return false;
++}
++
++static bool
++cam_pd_is_on(uint32_t v, bool sram)
++{
++	const uint32_t on = PD_ACK | PD_ACK_2ND | PD_ON | PD_ON_2ND | PD_RST_B;
++	const uint32_t off = PD_ISO | PD_CLK_DIS | (sram ? (PD_SRAM_PDN | PD_SRAM_PDN_ACK) : 0u);
++	return (v & on) == on && (v & off) == 0u;
++}
++
++static bool
++cam_pd_on(const char *name, uint32_t off, bool sram)
++{
++	const uint32_t orig = cam_rd32(mm_hfrpsys, off);
++	const char *step = "ack";
++	if (cam_pd_is_on(orig, sram)) {
++		return true;
++	}
++	uint32_t v = orig | PD_ON;
++	cam_wr32(mm_hfrpsys, off, v);
++	if (!cam_wait_bits(mm_hfrpsys, off, PD_ACK, PD_ACK, 5000u)) {
++		goto fail;
++	}
++	delay(50);
++	v |= PD_ON_2ND;
++	cam_wr32(mm_hfrpsys, off, v);
++	if (!cam_wait_bits(mm_hfrpsys, off, PD_ACK_2ND, PD_ACK_2ND, 5000u)) {
++		step = "second ack";
++		goto fail;
++	}
++	v &= ~PD_CLK_DIS;
++	cam_wr32(mm_hfrpsys, off, v);
++	v &= ~PD_ISO;
++	cam_wr32(mm_hfrpsys, off, v);
++	v |= PD_RST_B;
++	cam_wr32(mm_hfrpsys, off, v);
++	delay(5);
++	if (sram) {
++		cam_wr32(mm_hfrpsys, off, cam_rd32(mm_hfrpsys, off) & ~PD_SRAM_PDN);
++		if (!cam_wait_bits(mm_hfrpsys, off, PD_SRAM_PDN_ACK, 0u, 5000u)) {
++			step = "sram ack";
++			goto fail;
+ 		}
+-		delay(5);
+ 	}
++	printf("RODIN CAM: power %s 0x%08x -> 0x%08x\n", name, orig, cam_rd32(mm_hfrpsys, off));
++	return true;
++fail:
++	printf("RODIN CAM: power %s: no %s, 0x%08x -> 0x%08x, put back\n", name, step, orig, cam_rd32(mm_hfrpsys, off));
++	/* Off in the vendor's order: memory, isolation, reset, clock, supplies */
++	v = cam_rd32(mm_hfrpsys, off);
++	if (sram) {
++		v |= PD_SRAM_PDN;
++		cam_wr32(mm_hfrpsys, off, v);
++	}
++	v |= PD_ISO;
++	cam_wr32(mm_hfrpsys, off, v);
++	v &= ~PD_RST_B;
++	cam_wr32(mm_hfrpsys, off, v);
++	v |= PD_CLK_DIS;
++	cam_wr32(mm_hfrpsys, off, v);
++	v &= ~(PD_ON | PD_ON_2ND);
++	cam_wr32(mm_hfrpsys, off, v);
++	return false;
++}
++
++/* Release bus protection: groups of enable +0, set +4, clear +8, status +0xc in INFRA_IFRBUS_AO */
++static bool
++cam_prot_release(const char *name, uint32_t group, uint32_t mask)
++{
++	const uint32_t en = cam_rd32(mm_ifrbus, group), sta = cam_rd32(mm_ifrbus, group + 0xcu);
++	if (((en | sta) & mask) == 0u) {
++		return true;
++	}
++	cam_wr32(mm_ifrbus, group + 8u, mask);
++	const bool ok = cam_wait_bits(mm_ifrbus, group, mask, 0u, 1000u) &&
++	    cam_wait_bits(mm_ifrbus, group + 0xcu, mask, 0u, 5000u);
++	printf("RODIN CAM: bus %s +0x%x mask 0x%08x: en 0x%08x -> 0x%08x sta 0x%08x -> 0x%08x%s\n", name, group, mask,
++	    en, cam_rd32(mm_ifrbus, group), sta, cam_rd32(mm_ifrbus, group + 0xcu), ok ? "" : " STILL PROTECTED");
++	return ok;
++}
++
++static bool
++cam_vcore_vote(void)
++{
++	if (!cam_wait_bits(mm_mmhwv, HWV_MTCMOS_DONE, HWV_CAM_VCORE, HWV_CAM_VCORE, 5000u)) {
++		return false;
++	}
++	cam_wr32(mm_mmhwv, HWV_MTCMOS_SET, HWV_CAM_VCORE);
++	delay(5);
++	const bool ok = cam_wait_bits(mm_mmhwv, HWV_MTCMOS_EN, HWV_CAM_VCORE, HWV_CAM_VCORE, 20000u) &&
++	    cam_wait_bits(mm_mmhwv, HWV_MTCMOS_DONE, HWV_CAM_VCORE, HWV_CAM_VCORE, 20000u) &&
++	    cam_wait_bits(mm_mmhwv, HWV_MTCMOS_SET_STA, HWV_CAM_VCORE, 0u, 20000u) &&
++	    cam_wait_bits(mm_hfrpsys, PD_CAM_VCORE, PD_ACK | PD_ACK_2ND, PD_ACK | PD_ACK_2ND, 20000u);
++	if (!ok) {
++		cam_wr32(mm_mmhwv, HWV_MTCMOS_CLR, HWV_CAM_VCORE);
++		delay(100);
++	}
++	return ok;
++}
++
++static bool
++cam_power_domains_on(void)
++{
++	/* These three blocks are always on; the ones behind them are not */
++	const uint32_t prot = cam_rd32(mm_ifrbus, 0x02cu), vlp = cam_rd32(mm_vlpao, 0x91cu);
++	const bool vcp = (vlp & 2u) != 0u;
++	if (!cam_power_logged) {
++		printf("RODIN CAM: power state: hfrp protect 0x%08x, vlp vote 0x%08x done 0x%08x, hfrp ctl 0x%08x, "
++		    "SPM MM_PROC 0x%08x MM_INFRA 0x%08x, pll en 0x%08x rst 0x%08x\n", prot, cam_rd32(mm_vlpao, 0x400u), vlp,
++		    cam_rd32(mm_vlpao, 0x420u), cam_rd32(mm_spm, 0xe94u), cam_rd32(mm_spm, 0xe90u),
++		    cam_rd32(mm_apmixed, 0x914u), cam_rd32(mm_apmixed, 0x920u));
++	}
++	if (prot & (1u << 28)) {
++		if (!cam_power_logged) {
++			printf("RODIN CAM: the power controller is cut off from the bus (VCP side is off), camera stays off\n");
++		}
++		cam_power_logged = true;
++		return false;
++	}
++	const uint32_t infra = cam_rd32(mm_hfrpsys, PD_MM_INFRA);
++	if (!cam_power_logged) {
++		printf("RODIN CAM: domains: MM_INFRA 0x%08x CAM_VCORE 0x%08x CAM_MAIN 0x%08x CSI_RX 0x%08x, voter en 0x%08x "
++		    "done 0x%08x\n", infra, cam_rd32(mm_hfrpsys, PD_CAM_VCORE), cam_rd32(mm_hfrpsys, PD_CAM_MAIN),
++		    cam_rd32(mm_hfrpsys, PD_CSI_RX), cam_rd32(mm_mmhwv, HWV_MTCMOS_EN), cam_rd32(mm_mmhwv, HWV_MTCMOS_DONE));
++	}
++	cam_power_logged = true;
++	if ((infra & (PD_ACK | PD_ACK_2ND)) != (PD_ACK | PD_ACK_2ND)) {
++		printf("RODIN CAM: MM_INFRA is off (0x%08x), camera stays off\n", infra);
++		return false;
++	}
++
++	const bool voted = vcp && cam_vcore_vote();
++	if (vcp && !voted) {
++		printf("RODIN CAM: VCP is ready but did not serve the CAM_VCORE vote\n");
++	}
++	if (!voted && !cam_pd_on("CAM_VCORE", PD_CAM_VCORE, true)) {
++		return false;
++	}
++	if (!cam_prot_release("CAM_VCORE infra", 0x000u, 1u << 27) ||
++	    !cam_prot_release("CAM_VCORE mm0", 0x1e0u, (1u << 17) | (1u << 27) | (1u << 31)) ||
++	    !cam_prot_release("CAM_VCORE mm1", 0x200u, 1u << 19) ||
++	    !cam_prot_release("CAM_VCORE mm2", 0x220u, 1u << 5) ||
++	    !cam_prot_release("CAM_VCORE ccu", 0x260u, 1u << 12)) {
++		return false;
++	}
++	/* The two DCM bits are set to enable, the clock gates are cleared to open */
++	cam_wr32(mm_camvcore, 0x0a8u, 0x3u);
++	cam_wr32(mm_camvcore, 0x02cu, cam_rd32(mm_camvcore, 0x02cu) | 0x3u);
++
++	if (!cam_pd_on("CAM_MAIN", PD_CAM_MAIN, true) ||
++	    !cam_prot_release("CAM_MAIN mm2", 0x220u, 1u << 4) ||
++	    !cam_prot_release("CAM_MAIN mm0", 0x1e0u, 1u << 16)) {
++		return false;
++	}
++	return cam_pd_on("CSI_RX", PD_CSI_RX, false);
++}
++
++/* One clock mux of CKSYS2: choose the parent, open the gate, latch */
++static void
++cam_mux_set(uint32_t cfg, unsigned shift, uint32_t field, uint32_t sel, unsigned update)
++{
++	cam_wr32(mm_cksys2, cfg + 8u, field << shift);
++	cam_wr32(mm_cksys2, cfg + 4u, sel << shift);
++	cam_wr32(mm_cksys2, cfg + 8u, 1u << (shift + 7u));
++	cam_wr32(mm_cksys2, 0x004u, 1u << update);
++	delay(2);
++}
++
++static void
++cam_smi_common_setup(vm_offset_t comm)
++{
++	for (uint32_t o = 0x104u; o <= 0x120u; o += 4u) {
++		cam_wr32(comm, o, 0u);
++	}
++	cam_wr32(comm, 0x100u, 0xau);
++	cam_wr32(comm, 0x244u, 0x2105u);
++	cam_wr32(comm, 0x444u, 0x1u);
++	cam_wr32(comm, 0x000u, 0u);
+ }
+ 
+ static void
+@@ -1308,30 +1493,27 @@ cam_larb_bypass_iommu(vm_offset_t larb, unsigned nports)
+ 	}
+ }
+ 
+-static void
++static bool
+ cam_camsys_power_and_clks_on(void)
+ {
+-	/* 1. Ungate top-level camera & SENINF mux clocks in CKSYS2 */
+-	cam_wr32(mm_cksys2, 0x018u, (1u << 7) | (1u << 15) | (1u << 23) | (1u << 31));
+-	cam_wr32(mm_cksys2, 0x028u, (1u << 7) | (1u << 15) | (1u << 23) | (1u << 31));
+-	cam_wr32(mm_cksys2, 0x038u, (1u << 7) | (1u << 15));
+-	cam_wr32(mm_cksys2, 0x004u, 0xffffffffu);
++	/*
++	 * 1. Clocks first, as Android does: 312 MHz (univpll_d4_d2, the lowest level of the camera's voltage table) for
++	 * CAMSYS and SENINF, 208 MHz for CAMTM, 26 MHz for the CAM_VCORE reference.
++	 */
++	cam_mux_set(0x030u, 8u, 0xfu, 7u, 9u);          /* cam_sel */
++	cam_mux_set(0x030u, 16u, 0x7u, 4u, 10u);        /* camtm_sel */
++	cam_mux_set(0x070u, 8u, 0x1u, 0u, 25u);         /* cam_26m_sel */
++	for (unsigned i = 0u; i < 6u; i++) {
++		cam_mux_set(0x010u + (i / 4u) * 0x10u, (i % 4u) * 8u, 0xfu, 9u, i);     /* seninf0..5_sel */
++	}
+ 	delay(20);
+ 
+-	/* 2. Power on HFRPSYS camera & CSI domains */
+-	cam_hfrpsys_domain_on(0xe78u, false, false);    /* CAM_VCORE */
+-	cam_hfrpsys_domain_on(0xe7cu, false, false);    /* CAM_MAIN  */
+-	cam_hfrpsys_domain_on(0xe6cu, false, false);    /* CAM_SUBA  */
+-	cam_hfrpsys_domain_on(0xe70u, false, false);    /* CAM_SUBB  */
+-	cam_hfrpsys_domain_on(0xe84u, false, true);     /* CAM_CCU   */
+-	cam_hfrpsys_domain_on(0xeb4u, true,  false);    /* CSI_RX    */
+-	delay(50);
+-
+-	/* 3. Ungate CAMVCORE & CAMSYS_MAIN clock gates */
+-	cam_wr32(mm_camvcore, 0x008u, 0xffffffffu);
+-	cam_wr32(mm_camvcore, 0x02cu, 0xffffffffu);
+-	cam_wr32(mm_camvcore, 0x0a8u, 0xffffffffu);
++	/* 2. Power domains; without them every camera register reads 0 */
++	if (!cam_power_domains_on()) {
++		return false;
++	}
+ 
++	/* 3. Open the CAMSYS_MAIN clock gates */
+ 	cam_wr32(mm_cammain, 0x008u, 0xffffffffu);      /* CAMSYS_CG_CLR0 */
+ 	cam_wr32(mm_cammain, 0x054u, 0xffffffffu);      /* CAMSYS_CG_CLR1 */
+ 	delay(10);
+@@ -1351,6 +1533,10 @@ cam_camsys_power_and_clks_on(void)
+ 	cam_wr32(mm_cammain, 0x0d4u, 0xbc00u);
+ 	cam_wr32(mm_cammain, 0x0d8u, 0x3u);
+ 
++	cam_smi_common_setup(mm_subcomm0);
++	cam_smi_common_setup(mm_subcomm2);
++	cam_smi_common_setup(mm_vcore_subcomm);
++
+ 	/* 4. Configure SMI_LARB13 & SMI_LARB14 for physical DRAM bypass (MMU_EN=0) */
+ 	cam_larb_bypass_iommu(mm_larb13, 32u);
+ 	cam_larb_bypass_iommu(mm_larb14, 32u);
+@@ -1360,7 +1546,23 @@ cam_camsys_power_and_clks_on(void)
+ 	cam_wr32(mm_seninf, 0x0008u, 0x0000003fu);
+ 	cam_wr32(mm_seninf, 0x000cu, 0x007fffffu);
+ 	cam_wr32(mm_seninf, 0x0020u, 0xffffffffu);
++
++	/* A written value that reads back proves that the receiver and the DMA block are alive */
++	cam_wr32(mm_camsv1, SV_GRAB_PXL_TAG(7u), 0x01230000u);
++	cam_wr32(mm_outmux0, 0x0a0u, 0x01230045u);
++	const uint32_t sv = cam_rd32(mm_camsv1, SV_GRAB_PXL_TAG(7u)), om = cam_rd32(mm_outmux0, 0x0a0u);
++	cam_wr32(mm_camsv1, SV_GRAB_PXL_TAG(7u), 0u);
++	cam_wr32(mm_outmux0, 0x0a0u, 0u);
++	const bool alive = sv == 0x01230000u && om == 0x01230045u;
++	if (!alive || !cam_alive_logged) {
++		printf("RODIN CAM: receiver %s: camsv 0x%08x outmux 0x%08x, gates vcore 0x%08x main 0x%08x 0x%08x, "
++		    "clocks 0x%08x 0x%08x 0x%08x 0x%08x\n", alive ? "alive" : "DEAD", sv, om, cam_rd32(mm_camvcore, 0x0a0u),
++		    cam_rd32(mm_cammain, 0x000u), cam_rd32(mm_cammain, 0x04cu), cam_rd32(mm_cksys2, 0x010u),
++		    cam_rd32(mm_cksys2, 0x020u), cam_rd32(mm_cksys2, 0x030u), cam_rd32(mm_cksys2, 0x070u));
++	}
++	cam_alive_logged = alive;
+ 	cam_hw_powered = true;
++	return true;
+ }
+ 
+ /* ---- SENINF CSI2 (C-PHY), CSI4 (D-PHY), TPG & OUTMUX0 Setup ---- */
+@@ -1740,7 +1942,10 @@ cam_start_sc820cs_pipeline(void)
+ 	if (!cam_sc820cs_power_and_probe()) {
+ 		return false;
+ 	}
+-	cam_camsys_power_and_clks_on();
++	if (!cam_camsys_power_and_clks_on()) {
++		cam_sc820cs_power_off();
++		return false;
++	}
+ 
+ 	/* Write all 159 traced SC820CS 3264x2448 RAW10 registers */
+ 	if (cam_i2c_wr16_8(CAM_BUS_I2C2, 0x36u, sc820cs_init_regs[0].reg, sc820cs_init_regs[0].val) != 0) {
+@@ -1787,7 +1992,10 @@ cam_start_imx882_pipeline(void)
+ 	if (!cam_imx882_power_and_probe()) {
+ 		return false;
+ 	}
+-	cam_camsys_power_and_clks_on();
++	if (!cam_camsys_power_and_clks_on()) {
++		cam_imx882_power_off();
++		return false;
++	}
+ 
+ 	/* Optional VCM park to infinity/hyperfocal on I2C8 @ 0x0c */
+ 	(void)cam_i2c_wr8(CAM_BUS_I2C8, 0x0cu, 0x02u, 0x00u);
+@@ -1834,7 +2042,9 @@ cam_start_tpg_pipeline(void)
+ 	}
+ 	cam_sc820cs_power_off();
+ 	cam_imx882_power_off();
+-	cam_camsys_power_and_clks_on();
++	if (!cam_camsys_power_and_clks_on()) {
++		return false;
++	}
+ 	cam_config_seninf_tpg();
+ 	cam_config_outmux0(0x00u, TPG_RAW_W, TPG_RAW_H);
+ 	cam_camsv1_arm_and_start(TPG_RAW_W, TPG_RAW_H, TPG_RAW_STRIDE, TPG_RAW_BYTES, false);

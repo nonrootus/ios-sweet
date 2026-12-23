@@ -4713,6 +4713,41 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 }
 
 /*
+ * rodin: a compressed format's rows are rows of BLOCKS: an ASTC 4x4 picture of 2436 pixels has 609 of them, 16 bytes a
+ * block. An app's launch snapshot is such a surface, and hashed as 2436 rows it was read far past its end: the window
+ * server crashed and SpringBoard with it whenever an app was opened (xnu175g, mesa170).
+ */
+static size_t
+rw_format_rows(NSUInteger format, size_t height)
+{
+	unsigned bh = 1;
+
+	if (height == 0) {
+		height = 1;
+	}
+	return rw_compressed_block_dims(format, NULL, &bh, NULL) ? (height + bh - 1) / bh : height;
+}
+
+/* the bytes of one row's texels (or blocks), without the padding after them */
+static size_t
+rw_format_row_bytes(NSUInteger format, size_t width, size_t bpe)
+{
+	unsigned bw = 1, bs = 0;
+
+	return rw_compressed_block_dims(format, &bw, NULL, &bs) ? (width + bw - 1) / bw * bs : width * bpe;
+}
+
+/* how many of ROWS rows lie whole within the AVAIL bytes at the first of them; the last needs no padding after it */
+static size_t
+rw_rows_within(size_t avail, size_t row, size_t bytes, size_t rows)
+{
+	if (row == 0 || bytes == 0 || avail < bytes) {
+		return 0;
+	}
+	return MIN(rows, (avail - bytes) / row + 1);
+}
+
+/*
  * Full-coverage 4-lane hash of a copied surface's pixels: the earlier sparse sampler
  * (every 3rd row, every 5th 8-byte word) skipped over newly typed letters and narrow textures (< 8 B).
  */
@@ -4733,6 +4768,43 @@ rw_surface_hash_full(const uint8_t *base, size_t row, size_t rows, size_t bytes)
 		h = (h ^ rh) * k;
 	}
 	return h;
+}
+
+/* rodin: the hash of the surface's rows this texture is a copy of, and how many there are (*ROWS): rows of blocks for a
+ * compressed format, and never one past the surface's memory whatever size the descriptor asked for */
+- (uint64_t)rodinHashSurface:(IOSurfaceRef)surface base:(const uint8_t *)base row:(size_t)row rows:(size_t *)rows
+{
+	BOOL planar = IOSurfaceGetPlaneCount(surface) > 0;
+	size_t bpe = planar ? IOSurfaceGetBytesPerElementOfPlane(surface, _copiedPlane) : IOSurfaceGetBytesPerElement(surface);
+	size_t bytes = MIN(row, rw_format_row_bytes(_shape.pixel_format, _shape.width, bpe != 0 ? bpe : 4));
+	const uint8_t *start = IOSurfaceGetBaseAddress(surface);
+	size_t alloc = IOSurfaceGetAllocSize(surface);
+
+	*rows = rw_format_rows(_shape.pixel_format, _shape.height);
+	if (alloc != 0 && start != NULL && base >= start) {
+		size_t at = (size_t)(base - start);
+		size_t fit = rw_rows_within(at < alloc ? alloc - at : 0, row, bytes, *rows);
+
+		if (fit < *rows) {
+			RW_AGAIN("rodin: surface %u holds %zu of the %zu rows of %zu bytes a %ux%u texture (MTLPixelFormat %u) "
+				 "asks for\n", (unsigned)IOSurfaceGetID(surface), fit, *rows, row, _shape.width, _shape.height,
+				 _shape.pixel_format);
+			*rows = fit;
+		}
+	}
+	return rw_surface_hash_full(base, row, *rows, bytes);
+}
+
+/* rodin: those rows, uploaded */
+- (void)rodinUploadRows:(size_t)rows from:(const void *)base row:(size_t)row
+{
+	unsigned bh = 1;
+
+	(void)rw_compressed_block_dims(_shape.pixel_format, NULL, &bh, NULL);
+	size_t height = MIN(rows * bh, (size_t)_shape.height);
+	if (height != 0) {
+		[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, height) mipmapLevel:0 withBytes:base bytesPerRow:row];
+	}
 }
 
 - (void)setCopiedPlane:(NSUInteger)plane
@@ -4798,7 +4870,8 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
 		const uint8_t *chroma = IOSurfaceGetBaseAddressOfPlane(surface, 1);
 		size_t crow = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
 		size_t ch = IOSurfaceGetHeightOfPlane(surface, 1);
-		uint64_t h = luma != NULL ? rw_bytes_hash_all(luma, lrow * (_shape.height ? _shape.height : 1)) : 0;
+		uint64_t h = luma != NULL ? rw_bytes_hash_all(luma, lrow * MIN((size_t)(_shape.height ? _shape.height : 1),
+									  IOSurfaceGetHeightOfPlane(surface, 0))) : 0;
 		if (chroma != NULL && crow != 0 && ch != 0) {
 			h = (h ^ rw_bytes_hash_all(chroma, crow * ch)) * 1099511628211ull;
 		}
@@ -4826,34 +4899,18 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
 		base = IOSurfaceGetBaseAddressOfPlane(surface, _copiedPlane);
 		row = IOSurfaceGetBytesPerRowOfPlane(surface, _copiedPlane);
 	}
-	if (_copiedPlane != 0 && base != NULL && row != 0) {
-		uint64_t h = rw_bytes_hash_all((const uint8_t *)base, row * (_shape.height ? _shape.height : 1));
+	if (base != NULL && row != 0) {
+		size_t rows = 0;
+		uint64_t h = [self rodinHashSurface:surface base:base row:row rows:&rows];
 
 		if (!seedChanged && _copiedFrom != NULL && h == _copiedHash) {
 			_copiedStable++;
 		} else {
-			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0
-				  withBytes:base bytesPerRow:row];
+			[self rodinUploadRows:rows from:base row:row];
 			uploaded = YES;
-			_copiedStable = 0;
-			_copiedHash = h;
-		}
-	} else if (base != NULL && row != 0) {
-		size_t bpe = IOSurfaceGetPlaneCount(surface) > 0
-		    ? IOSurfaceGetBytesPerElementOfPlane(surface, _copiedPlane) : IOSurfaceGetBytesPerElement(surface);
-		if (bpe == 0) {
-			bpe = 4;
-		}
-		uint64_t h = rw_surface_hash_full((const uint8_t *)base, row, _shape.height,
-						  MIN(row, (size_t)_shape.width * bpe));
-
-		if (!seedChanged && _copiedFrom != NULL && h == _copiedHash) {
-			_copiedStable++;
-		} else {
-			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0
-				  withBytes:base bytesPerRow:row];
-			uploaded = YES;
-			rw_say_surface_colour(surface, base, row, _shape.width, _shape.height, true);
+			if (_copiedPlane == 0 && rows == _shape.height && row >= (size_t)_shape.width * 4) {
+				rw_say_surface_colour(surface, base, row, _shape.width, _shape.height, true);
+			}
 			_copiedStable = 0;
 			_copiedHash = h;
 		}
@@ -4941,17 +4998,9 @@ rw_ycbcr420_to_bgra(IOSurfaceRef surface, uint8_t *out, size_t out_row, size_t w
 		IOSurfaceUnlock(_copiedFrom, 0, NULL);
 	}
 	if (base != NULL && row != 0) {
-		size_t bpe = planes > 0 ? IOSurfaceGetBytesPerElementOfPlane(_copiedFrom, _copiedPlane)
-					: IOSurfaceGetBytesPerElement(_copiedFrom);
-		if (bpe == 0) {
-			bpe = 4;
-		}
-		if (_copiedPlane != 0) {
-			_copiedHash = rw_bytes_hash_all((const uint8_t *)base, row * (_shape.height ? _shape.height : 1));
-		} else {
-			_copiedHash = rw_surface_hash_full((const uint8_t *)base, row, _shape.height,
-							   MIN(row, (size_t)_shape.width * bpe));
-		}
+		size_t rows = 0;
+
+		_copiedHash = [self rodinHashSurface:_copiedFrom base:base row:row rows:&rows];
 	}
 	_copiedSeed = IOSurfaceGetSeed(_copiedFrom);
 	_copiedAt = mach_absolute_time();
@@ -5058,7 +5107,7 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 		size_t row = IOSurfaceGetPlaneCount(_copiedFrom) > 0
 		    ? IOSurfaceGetBytesPerRowOfPlane(_copiedFrom, _copiedPlane)
 		    : IOSurfaceGetBytesPerRow(_copiedFrom);
-		size_t bytes = row * (_shape.height ? _shape.height : 1);
+		size_t bytes = row * rw_format_rows(_shape.pixel_format, _shape.height);
 		if (IOSurfaceGetSeed(_copiedFrom) != _copiedSeed ||
 		    bytes <= 524288 ||
 		    (mach_absolute_time() - _copiedAt) * tb.numer / tb.denom > 33000000ull) {

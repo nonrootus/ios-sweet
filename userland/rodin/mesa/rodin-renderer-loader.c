@@ -559,6 +559,49 @@ run_test(char *const argv[])
 	    WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
 }
 
+/*
+ * backboardd: a screen turned sideways. -[CAWindowServerDisplay setOrientation:] keeps the interface's orientation in the
+ * display (one byte), and CoreAnimation's Metal renderer reads it in one place that draws: with 90 or 270 degrees and no
+ * framebuffer compression, MetalContext::get_surface asks for the 1125x2436 framebuffer as a 2436x1125 texture with the
+ * descriptor's private "rotation" 3. Apple's GPU turns the tiles as it stores them; the Mali has no such thing, so the
+ * picture came out unturned and cut to 1125x1125. The layers' geometry does not depend on that byte: with the display
+ * kept upright the same turned picture is drawn straight into the framebuffer.
+ */
+static IMP display_set_orientation;
+
+static void
+display_orientation_upright(id self, SEL cmd, CFStringRef orientation)
+{
+	static CFStringRef const *upright, *upside_down;
+	static bool told;
+	if (!upright) {
+		upside_down = (CFStringRef const *)dlsym(RTLD_DEFAULT, "kCAWindowServerOrientation_PortraitUpsideDown");
+		upright = (CFStringRef const *)dlsym(RTLD_DEFAULT, "kCAWindowServerOrientation_Portrait");
+	}
+	if (upright && upside_down && orientation && !CFEqual(orientation, *upright) && !CFEqual(orientation, *upside_down)) {
+		if (!told) {
+			told = true;
+			fputs("RODIN CA: sideways display: the framebuffer stays upright, CoreAnimation turns the layers\n", stderr);
+		}
+		orientation = *upright;
+	}
+	((void (*)(id, SEL, CFStringRef))display_set_orientation)(self, cmd, orientation);
+}
+
+static void
+display_keep_upright(void)
+{
+	Class cls = objc_getClass("CAWindowServerDisplay");
+	Method method = cls ? class_getInstanceMethod(cls, sel_registerName("setOrientation:")) : NULL;
+	if (!method || display_set_orientation) {
+		fputs("RODIN CA: no -[CAWindowServerDisplay setOrientation:]; a sideways screen will be drawn wrong\n", stderr);
+		return;
+	}
+	display_set_orientation = method_getImplementation(method);
+	(void)method_setImplementation(method, (IMP)display_orientation_upright);
+	fputs("RODIN CA: the display's framebuffer is kept upright\n", stderr);
+}
+
 static void *
 metal_tests(void *arg)
 {
@@ -645,6 +688,7 @@ load_rodin_renderer(void)
 		return;
 	}
 	bootarg_env();
+	display_keep_upright();
 	if (bootarg("rodingltest", value, sizeof(value)) && strcmp(value, "1") == 0) {
 		void *test = dlopen("/sweet/lib/libRodinGLTest.dylib", RTLD_NOW | RTLD_LOCAL);
 		fprintf(stderr, "RODIN CA: GL test %s%s\n", test ? "loaded" : "load failed: ", test ? "" : dlerror());

@@ -1103,6 +1103,7 @@ static Class g_cls_device_format;
 static Class g_cls_pressure_state;
 static Class g_cls_device;
 static Class g_cls_input_port;
+static Class g_cls_input;
 static Class g_cls_connection;
 static Class g_cls_resolved_photo;
 static Class g_cls_photo;
@@ -1170,6 +1171,7 @@ static void rodin_ret_noop_cmtime(id self, SEL _cmd, rodin_cmtime t) { (void)sel
 static long rodin_ret_zero_long(id self, SEL _cmd) { (void)self; (void)_cmd; return 0; }
 static long rodin_ret_one_long(id self, SEL _cmd) { (void)self; (void)_cmd; return 1; }
 static long rodin_ret_two_long(id self, SEL _cmd) { (void)self; (void)_cmd; return 2; }
+static double rodin_ret_0_0(id self, SEL _cmd) { (void)self; (void)_cmd; return 0.0; }
 static double rodin_ret_1_0(id self, SEL _cmd) { (void)self; (void)_cmd; return 1.0; }
 static double rodin_ret_2_0(id self, SEL _cmd) { (void)self; (void)_cmd; return 2.0; }
 static double rodin_ret_4_0(id self, SEL _cmd) { (void)self; (void)_cmd; return 4.0; }
@@ -1185,6 +1187,17 @@ static rodin_cmtime rodin_ret_cmtime_30fps(id self, SEL _cmd) { (void)self; (voi
 static rodin_cmtime rodin_ret_cmtime_60fps(id self, SEL _cmd) { (void)self; (void)_cmd; return (rodin_cmtime){ 1, 60, 1, 0 }; }
 static rodin_cmtime rodin_ret_cmtime_1fps(id self, SEL _cmd) { (void)self; (void)_cmd; return (rodin_cmtime){ 1, 1, 1, 0 }; }
 static rodin_cmtime rodin_ret_cmtime_invalid(id self, SEL _cmd) { (void)self; (void)_cmd; return (rodin_cmtime){ 0, 0, 0, 0 }; }
+static float rodin_ret_1600f(id self, SEL _cmd) { (void)self; (void)_cmd; return 1600.0f; }
+static rodin_cmtime rodin_ret_cmtime_8000th(id self, SEL _cmd) { (void)self; (void)_cmd; return (rodin_cmtime){ 1, 8000, 1, 0 }; }
+typedef struct { float red, green, blue; } rodin_gains;
+static rodin_gains rodin_ret_unit_gains(id self, SEL _cmd) { (void)self; (void)_cmd; return (rodin_gains){ 1.0f, 1.0f, 1.0f }; }
+static void *
+rodin_host_clock(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	void *(*host)(void) = (void *(*)(void))dlsym(RTLD_DEFAULT, "CMClockGetHostTimeClock");
+	return host ? host() : NULL;
+}
 static rodin_vdim rodin_ret_vdim_640x480(id self, SEL _cmd) { (void)self; (void)_cmd; return (rodin_vdim){ 640, 480 }; }
 static id rodin_ret_vide_str(id self, SEL _cmd) { (void)self; (void)_cmd; return (id)CFSTR("vide"); }
 static id rodin_ret_wide_type(id self, SEL _cmd) { (void)self; (void)_cmd; return (id)CFSTR("AVCaptureDeviceTypeBuiltInWideAngleCamera"); }
@@ -1676,6 +1689,128 @@ rodin_add_method(Class cls, const char *sel, IMP imp, const char *types)
 	}
 }
 
+/*
+ * The stand-in objects are subclasses of Apple's capture classes, made without Apple's initialisers: their _internal is
+ * NULL, and nearly every method of the base class reads it. Camera.app died that way in +[AVCapturePhotoSettings
+ * photoSettings] -> -[AVCaptureDeviceFormat figCaptureSourceVideoFormat]. So each instance method the framework itself
+ * gives the base class, and which is not replaced, gets an answer of nothing: 0, nil, an empty struct. What NSObject has
+ * too (isEqual:, description, addObserver:...) goes back to NSObject. Methods from other images (categories of CameraUI,
+ * our own replacements) stay: they go through the public methods.
+ */
+static rodin_rect rodin_ret_zero_rect(id self, SEL _cmd) { (void)self; (void)_cmd; return (rodin_rect){ { 0, 0 }, { 0, 0 } }; }
+
+static id
+rodin_conn_source_input(id self, SEL _cmd)
+{
+	(void)_cmd;
+	id port = msg_id_0(objc_getAssociatedObject(self, &kKeyConnPorts), "firstObject");
+	return port ? msg_id_0(port, "input") : nil;
+}
+
+static id
+rodin_conn_source_device(id self, SEL _cmd)
+{
+	id input = rodin_conn_source_input(self, _cmd);
+	return input ? msg_id_0(input, "device") : nil;
+}
+
+static IMP
+rodin_empty_answer(const char *name, const char *types)
+{
+	while (*types && strchr("rnNoORVA", *types)) {
+		types++;
+	}
+	switch (*types) {
+	case 'v': case '@': case '#': case ':': case '*': case '^': case 'B':
+	case 'c': case 'C': case 's': case 'S': case 'i': case 'I':
+	case 'l': case 'L': case 'q': case 'Q':
+		return (IMP)rodin_ret_zero_long;
+	case 'd':
+		/* a zoom of 0 would be divided by */
+		return strstr(name, "ZoomFactor") ? (IMP)rodin_ret_1_0 : (IMP)rodin_ret_0_0;
+	case 'f':
+		return (IMP)rodin_ret_0f;
+	case '{':
+		if (strncmp(types, "{?=qiIq}", 8) == 0) {
+			return (IMP)rodin_ret_cmtime_invalid;
+		}
+		if (strncmp(types, "{?=ii}", 6) == 0) {
+			return (IMP)rodin_ret_zero_long;
+		}
+		/* up to four floats or doubles come back in v0-v3 */
+		if (strncmp(types, "{?=ff}", 6) == 0 || strncmp(types, "{?=fff}", 7) == 0 ||
+		    strncmp(types, "{CGRect=", 8) == 0 || strncmp(types, "{CGPoint=", 9) == 0 || strncmp(types, "{CGSize=", 8) == 0) {
+			return (IMP)rodin_ret_zero_rect;
+		}
+		return NULL;
+	default:
+		return NULL;
+	}
+}
+
+static const void *
+rodin_image_of(const void *address)
+{
+	static const void *(*containing)(const void *);
+	static bool looked;
+	if (!looked) {
+		containing = (const void *(*)(const void *))dlsym(RTLD_DEFAULT, "dyld_image_header_containing_address");
+		looked = true;
+	}
+	if (containing) {
+		return containing(address);
+	}
+	Dl_info info;
+	return dladdr(address, &info) ? info.dli_fbase : NULL;
+}
+
+static void
+rodin_fill_from_base(Class cls, Class base)
+{
+	Class nsObj = objc_getClass("NSObject");
+	const void *framework = base ? rodin_image_of((const void *)base) : NULL;
+	if (!cls || !framework || base == nsObj) {
+		return;
+	}
+	unsigned int empty = 0, object = 0, left = 0;
+	for (Class k = base; k && k != nsObj; k = class_getSuperclass(k)) {
+		unsigned int count = 0;
+		Method *list = class_copyMethodList(k, &count);
+		for (unsigned int i = 0; i < count; i++) {
+			SEL sel = method_getName(list[i]);
+			const char *name = sel_getName(sel);
+			const char *types = method_getTypeEncoding(list[i]);
+			if (name[0] == '.' || strncmp(name, "init", 4) == 0 || strncmp(name, "_init", 5) == 0 || !types) {
+				continue;
+			}
+			/* what the object answers with now: ours already, or the framework's? */
+			Method now = class_getInstanceMethod(cls, sel);
+			if (!now || rodin_image_of((const void *)method_getImplementation(now)) != framework) {
+				continue;
+			}
+			Method plain = class_getInstanceMethod(nsObj, sel);
+			IMP imp;
+			if (strcmp(name, "valueForUndefinedKey:") == 0) {
+				imp = (IMP)rodin_value_undef_key;
+			} else if (strcmp(name, "setValue:forUndefinedKey:") == 0) {
+				imp = (IMP)rodin_set_value_undef_key;
+			} else if (plain && strcmp(name, "observeValueForKeyPath:ofObject:change:context:") != 0) {
+				imp = method_getImplementation(plain);
+				object++;
+			} else {
+				imp = rodin_empty_answer(name, types);
+				empty += imp != NULL;
+			}
+			if (!imp || !class_addMethod(cls, sel, imp, types)) {
+				left++;
+			}
+		}
+		free(list);
+	}
+	rodin_cam_log("RODIN CAM [%s]: %s: %u methods answer with nothing, %u are NSObject's, %u left as they were",
+	    getprogname(), class_getName(cls), empty, object, left);
+}
+
 static void
 rodin_ensure_av_subclasses(void)
 {
@@ -1699,6 +1834,7 @@ rodin_ensure_av_subclasses(void)
 		rodin_add_method(g_cls_rate_range, "minFrameDuration", (IMP)rodin_ret_cmtime_30fps, "{?=qiIq}@:");
 		rodin_add_method(g_cls_rate_range, "maxFrameDuration", (IMP)rodin_ret_cmtime_1fps, "{?=qiIq}@:");
 		objc_registerClassPair(g_cls_rate_range);
+		rodin_fill_from_base(g_cls_rate_range, baseRate);
 		g_shared_rate_range = rodin_super_nsobject_init(msg_id_0((id)g_cls_rate_range, "alloc"), sel_registerName("init"));
 	}
 
@@ -1730,7 +1866,21 @@ rodin_ensure_av_subclasses(void)
 		rodin_add_method(g_cls_device_format, "supportedMaxPhotoDimensions", (IMP)rodin_ret_empty_array, "@@:");
 		rodin_add_method(g_cls_device_format, "highResolutionStillImageDimensions", (IMP)rodin_ret_vdim_640x480, "{?=ii}@:");
 		rodin_add_method(g_cls_device_format, "autoFocusSystem", (IMP)rodin_ret_one_long, "q@:");
+		rodin_add_method(g_cls_device_format, "isDefaultActiveFormat", (IMP)rodin_ret_yes, "B@:");
+		rodin_add_method(g_cls_device_format, "isPhotoFormat", (IMP)rodin_ret_yes, "B@:");
+		rodin_add_method(g_cls_device_format, "minISO", (IMP)rodin_ret_100f, "f@:");
+		rodin_add_method(g_cls_device_format, "maxISO", (IMP)rodin_ret_1600f, "f@:");
+		rodin_add_method(g_cls_device_format, "minExposureDuration", (IMP)rodin_ret_cmtime_8000th, "{?=qiIq}@:");
+		rodin_add_method(g_cls_device_format, "maxExposureDuration", (IMP)rodin_ret_cmtime_30fps, "{?=qiIq}@:");
+		rodin_add_method(g_cls_device_format, "lowestSupportedVideoFrameDuration", (IMP)rodin_ret_cmtime_30fps, "{?=qiIq}@:");
+		rodin_add_method(g_cls_device_format, "highestSupportedVideoFrameDuration", (IMP)rodin_ret_cmtime_1fps, "{?=qiIq}@:");
+		rodin_add_method(g_cls_device_format, "defaultActiveMinFrameDurationForSessionPreset:", (IMP)rodin_ret_cmtime_30fps, "{?=qiIq}@:@");
+		rodin_add_method(g_cls_device_format, "defaultActiveMaxFrameDurationForSessionPreset:", (IMP)rodin_ret_cmtime_30fps, "{?=qiIq}@:@");
+		rodin_add_method(g_cls_device_format, "previewDimensions", (IMP)rodin_ret_vdim_640x480, "{?=ii}@:");
+		rodin_add_method(g_cls_device_format, "sensorDimensions", (IMP)rodin_ret_vdim_640x480, "{?=ii}@:");
+		rodin_add_method(g_cls_device_format, "defaultPhotoDimensionsWithHighResolutionCaptureEnabled:", (IMP)rodin_ret_vdim_640x480, "{?=ii}@:B");
 		objc_registerClassPair(g_cls_device_format);
+		rodin_fill_from_base(g_cls_device_format, baseFmt);
 		g_shared_device_format = rodin_super_nsobject_init(msg_id_0((id)g_cls_device_format, "alloc"), sel_registerName("init"));
 	}
 
@@ -1745,6 +1895,7 @@ rodin_ensure_av_subclasses(void)
 		rodin_add_method(g_cls_pressure_state, "level", (IMP)rodin_pressure_level, "@@:");
 		rodin_add_method(g_cls_pressure_state, "factors", (IMP)rodin_ret_zero_long, "Q@:");
 		objc_registerClassPair(g_cls_pressure_state);
+		rodin_fill_from_base(g_cls_pressure_state, basePress);
 		g_shared_pressure_state = rodin_super_nsobject_init(msg_id_0((id)g_cls_pressure_state, "alloc"), sel_registerName("init"));
 	}
 
@@ -1850,7 +2001,17 @@ rodin_ensure_av_subclasses(void)
 		rodin_add_method(g_cls_device, "setActiveColorSpace:", (IMP)rodin_ret_noop_1, "v@:q");
 		rodin_add_method(g_cls_device, "systemPressureState", (IMP)rodin_dev_pressure_state, "@@:");
 
+		rodin_add_method(g_cls_device, "isOpen", (IMP)rodin_ret_yes, "B@:");
+		rodin_add_method(g_cls_device, "open:", (IMP)rodin_ret_yes, "B@:^@");
+		rodin_add_method(g_cls_device, "startUsingDevice:", (IMP)rodin_ret_yes, "B@:^@");
+		rodin_add_method(g_cls_device, "isLockedForConfiguration", (IMP)rodin_ret_yes, "B@:");
+		rodin_add_method(g_cls_device, "deviceClock", (IMP)rodin_host_clock, "^v@:");
+		rodin_add_method(g_cls_device, "deviceWhiteBalanceGains", (IMP)rodin_ret_unit_gains, "{?=fff}@:");
+		rodin_add_method(g_cls_device, "grayWorldDeviceWhiteBalanceGains", (IMP)rodin_ret_unit_gains, "{?=fff}@:");
+		rodin_add_method(g_cls_device, "maxWhiteBalanceGain", (IMP)rodin_ret_pos2f, "f@:");
+		rodin_add_method(g_cls_device, "lensAperture", (IMP)rodin_ret_pos2f, "f@:");
 		objc_registerClassPair(g_cls_device);
+		rodin_fill_from_base(g_cls_device, avDev);
 
 		g_shared_back_device = rodin_super_nsobject_init(msg_id_0((id)g_cls_device, "alloc"), sel_registerName("init"));
 		g_shared_front_device = rodin_super_nsobject_init(msg_id_0((id)g_cls_device, "alloc"), sel_registerName("init"));
@@ -1870,7 +2031,9 @@ rodin_ensure_av_subclasses(void)
 		rodin_add_method(g_cls_input_port, "setEnabled:", (IMP)rodin_ret_noop_bool, "v@:B");
 		rodin_add_method(g_cls_input_port, "sourceDeviceType", (IMP)rodin_ret_wide_type, "@@:");
 		rodin_add_method(g_cls_input_port, "sourceDevicePosition", (IMP)rodin_port_source_pos, "q@:");
+		rodin_add_method(g_cls_input_port, "clock", (IMP)rodin_host_clock, "^v@:");
 		objc_registerClassPair(g_cls_input_port);
+		rodin_fill_from_base(g_cls_input_port, basePort);
 	}
 
 	/* 6. RodinAVCaptureConnection */
@@ -1899,7 +2062,12 @@ rodin_ensure_av_subclasses(void)
 		rodin_add_method(g_cls_connection, "activeVideoStabilizationMode", (IMP)rodin_ret_zero_long, "q@:");
 		rodin_add_method(g_cls_connection, "videoMaxScaleAndCropFactor", (IMP)rodin_ret_1_0, "d@:");
 		rodin_add_method(g_cls_connection, "videoScaleAndCropFactor", (IMP)rodin_ret_1_0, "d@:");
+		rodin_add_method(g_cls_connection, "mediaType", (IMP)rodin_ret_vide_str, "@@:");
+		rodin_add_method(g_cls_connection, "isLive", (IMP)rodin_ret_yes, "B@:");
+		rodin_add_method(g_cls_connection, "sourceDeviceInput", (IMP)rodin_conn_source_input, "@@:");
+		rodin_add_method(g_cls_connection, "sourceDevice", (IMP)rodin_conn_source_device, "@@:");
 		objc_registerClassPair(g_cls_connection);
+		rodin_fill_from_base(g_cls_connection, baseConn);
 	}
 
 	/* 7. RodinAVCaptureResolvedPhotoSettings */
@@ -1920,6 +2088,7 @@ rodin_ensure_av_subclasses(void)
 		rodin_add_method(g_cls_resolved_photo, "expectedPhotoCount", (IMP)rodin_ret_one_long, "Q@:");
 		rodin_add_method(g_cls_resolved_photo, "photoProcessingTimeRange", (IMP)rodin_resolved_time_range, "{?={?=qiIq}{?=qiIq}}@:");
 		objc_registerClassPair(g_cls_resolved_photo);
+		rodin_fill_from_base(g_cls_resolved_photo, baseRes);
 	}
 
 	/* 8. RodinAVCapturePhoto */
@@ -1942,6 +2111,7 @@ rodin_ensure_av_subclasses(void)
 		rodin_add_method(g_cls_photo, "photoCount", (IMP)rodin_ret_one_long, "q@:");
 		rodin_add_method(g_cls_photo, "sourceDeviceType", (IMP)rodin_ret_wide_type, "@@:");
 		objc_registerClassPair(g_cls_photo);
+		rodin_fill_from_base(g_cls_photo, basePhoto);
 	}
 }
 
@@ -2148,7 +2318,13 @@ hook_disc_devices(id self, SEL _cmd)
 static bool
 rodin_is_our_device(id dev)
 {
-	return dev && g_cls_device && object_getClass(dev) == g_cls_device;
+	/* key-value observing gives the device a subclass of ours at run time */
+	for (Class c = dev ? object_getClass(dev) : Nil; c && g_cls_device; c = class_getSuperclass(c)) {
+		if (c == g_cls_device) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static bool
@@ -2186,6 +2362,9 @@ hook_input_init(id self, SEL _cmd, id device, id *outError)
 	self = rodin_super_nsobject_init(self, sel_registerName("init"));
 	if (!self) {
 		return nil;
+	}
+	if (g_cls_input) {
+		(void)object_setClass(self, g_cls_input);
 	}
 	objc_setAssociatedObject(self, &kKeyInputIsRodin, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
 	objc_setAssociatedObject(self, &kKeyInputDevice, device, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2232,6 +2411,16 @@ hook_input_ports(id self, SEL _cmd)
 		return p ? p : rodin_ret_empty_array(self, _cmd);
 	}
 	return orig_input_ports ? ((id (*)(id, SEL))orig_input_ports)(self, _cmd) : rodin_ret_empty_array(self, _cmd);
+}
+
+static id
+rodin_input_ports_with(id self, SEL _cmd, id mediaType, id deviceType, long position)
+{
+	(void)deviceType; (void)position;
+	if (mediaType && !CFEqual((CFTypeRef)mediaType, CFSTR("vide"))) {
+		return rodin_ret_empty_array(self, _cmd);
+	}
+	return hook_input_ports(self, _cmd);
 }
 
 /* ---- AVCaptureSession State & Swizzles (Fixes -[AVCaptureSession _buildAndRunGraph:] Crash) ---- */
@@ -4154,6 +4343,15 @@ rodin_cam_reassert_hooks(void)
 		rodin_swizzle_inst(inpCls, "ports", (IMP)hook_input_ports, "@@:", &orig_input_ports);
 		rodin_swizzle_inst(inpCls, "videoMinFrameDurationOverride", (IMP)rodin_ret_cmtime_invalid, "{?=qiIq}@:", NULL);
 		rodin_swizzle_inst(inpCls, "unifiedAutoExposureDefaultsEnabled", (IMP)rodin_ret_no, "B@:", NULL);
+		/* after the replacements above: the filler leaves them alone */
+		if (!g_cls_input && g_cls_device && (g_cls_input = objc_allocateClassPair(inpCls, "RodinAVCaptureDeviceInput", 0))) {
+			rodin_add_method(g_cls_input, "videoDevice", (IMP)hook_input_device, "@@:");
+			rodin_add_method(g_cls_input, "clock", (IMP)rodin_host_clock, "^v@:");
+			rodin_add_method(g_cls_input, "portsWithMediaType:sourceDeviceType:sourceDevicePosition:",
+			    (IMP)rodin_input_ports_with, "@@:@@q");
+			objc_registerClassPair(g_cls_input);
+			rodin_fill_from_base(g_cls_input, inpCls);
+		}
 	}
 
 	Class sessCls = objc_lookUpClass("AVCaptureSession");

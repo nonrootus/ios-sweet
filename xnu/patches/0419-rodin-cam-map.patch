@@ -1,0 +1,41 @@
+diff --git a/bsd/dev/rodin_cam.c b/bsd/dev/rodin_cam.c
+index f78e914..24718ea 100644
+--- a/bsd/dev/rodin_cam.c
++++ b/bsd/dev/rodin_cam.c
+@@ -60,7 +60,7 @@
+ #include <vm/vm_kern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+-extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern void clean_dcache64(addr64_t addr, unsigned count, int phys);
+@@ -2647,7 +2647,7 @@ static void
+ cam_log_iommu(const char *name, vm_offset_t *mm, uint32_t pa)
+ {
+ 	if (*mm == 0) {
+-		*mm = ml_io_map(pa, 0x1000u);
++		*mm = ml_io_map_unmappable(pa, 0x1000u, VM_WIMG_IO);
+ 	}
+ 	if (*mm == 0) {
+ 		return;
+@@ -2681,7 +2681,7 @@ cam_log_path(void)
+ 	    cam_rd32(mm_camsv1, SV_INNER_OFF + SV_GRAB_LIN_TAG(1u)),
+ 	    dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], dbg[6], dbg[7], dbg[8]);
+ 	if (mm_larb0 == 0) {
+-		mm_larb0 = ml_io_map(LARB0_PA, 0x1000u);
++		mm_larb0 = ml_io_map_unmappable(LARB0_PA, 0x1000u, VM_WIMG_IO);
+ 	}
+ 	printf("RODIN CAM: ports: larb14 %x %x %x %x %x %x (secure %x %x), larb13 %x %x, display larb0 %x %x\n",
+ 	    cam_rd32(mm_larb14, 0x380u), cam_rd32(mm_larb14, 0x384u), cam_rd32(mm_larb14, 0x388u),
+@@ -3185,7 +3185,8 @@ cam_alloc_dma_buffers(void)
+ 		heap->va[b] = raw_dma_va[b];
+ 		heap->pa[b] = raw_dma_pa[b];
+ 	}
+-	const vm_offset_t tail = ml_io_map_wcomb((vm_offset_t)PANEL_TAIL_PA, 2u * PANEL_TAIL_BUF);
++	/* Not ml_io_map(): that one takes from an 8 MiB map shared by all drivers and panics when it is full (xnu180c) */
++	const vm_offset_t tail = ml_io_map_unmappable((vm_offset_t)PANEL_TAIL_PA, 2u * PANEL_TAIL_BUF, VM_WIMG_WCOMB);
+ 	if (tail != 0) {
+ 		for (volatile uint64_t *q = (volatile uint64_t *)tail; q < (volatile uint64_t *)(tail + 2u * PANEL_TAIL_BUF); q++) {
+ 			*q = 0u;
